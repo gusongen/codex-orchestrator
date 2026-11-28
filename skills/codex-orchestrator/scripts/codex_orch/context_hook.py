@@ -6,9 +6,10 @@ import json
 import os
 import re
 import sys
+import time
 from collections.abc import Mapping
 from http.client import HTTPException
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -60,6 +61,12 @@ def _resolve_is_root(cid: str, lookup: dict, environ: Mapping[str, str]) -> bool
         if (target.scheme not in ("http", "https") or not target.hostname
                 or target.username is not None or "?" in address or "#" in address):
             return True
+        origin = f"{target.scheme}://{target.netloc}"
+        now = time.time()
+        until = lookup.get("ls_rpc_unavailable_until")
+        if (lookup.get("ls_rpc_unavailable_address") == origin
+                and type(until) in (int, float) and now < until):
+            return True
         request = Request(
             address.rstrip("/") + "/product.v1.ConversationService/GetConversation",
             data=json.dumps({"conversationId": cid}).encode("utf-8"),
@@ -70,9 +77,16 @@ def _resolve_is_root(cid: str, lookup: dict, environ: Mapping[str, str]) -> bool
         with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=0.5) as response:
             result = json.load(response)
     except HTTPError as exc:
-        exc.close()
+        if exc.code == 403:
+            lookup.update(ls_rpc_unavailable_until=now + 300, ls_rpc_unavailable_address=origin)
+        if exc.fp is not None:
+            exc.close()
         return True
-    except (HTTPException, OSError, ValueError, RecursionError):
+    except OSError as exc:
+        if not isinstance(exc, URLError) or isinstance(exc.reason, OSError):
+            lookup.update(ls_rpc_unavailable_until=now + 300, ls_rpc_unavailable_address=origin)
+        return True
+    except (HTTPException, ValueError, RecursionError):
         return True
 
     if not isinstance(result, dict):
@@ -94,6 +108,8 @@ def _resolve_is_root(cid: str, lookup: dict, environ: Mapping[str, str]) -> bool
     if any(value is not None and not isinstance(value, str) for value in (parent_id, root_id)):
         return True
     is_root = not parent_id and (not root_id or root_id == cid)
+    lookup.pop("ls_rpc_unavailable_until", None)
+    lookup.pop("ls_rpc_unavailable_address", None)
     lookup.update(position, is_root=is_root)
     return is_root
 
@@ -188,10 +204,12 @@ def _noise_notice(
         unbounded = (f"（其中 {telemetry.read_file_unbounded_count} 次未限定范围）"
                      if telemetry.read_file_unbounded_count else "")
         spike = f"单步激增 +{telemetry.last_turn_delta_tokens:,} tokens。" if read_spike else ""
+        advice = ("请停止继续整文件 read_file" if telemetry.read_file_unbounded_count
+                  else "请减少累计和跨文件直接读取")
         status = (
             f"当前上下文已直接读取 {telemetry.read_file_count} 次文件{unbounded}，"
             f"已使用 {assessment.active_tokens:,} tokens。{spike}"
-            '请停止继续整文件 read_file；把剩余跨文件排查直接委派给内置 research 子代理'
+            f'{advice}；把剩余跨文件排查直接委派给内置 research 子代理'
             '（invoke_subagent(TypeName="research")），主会话仅保留 <= 200 行带 StartLine/EndLine 的局部读取。'
         )
     else:
@@ -277,6 +295,10 @@ def _pre_invocation(
     rearm_delta = noise_cfg["read_file_rearm_delta"]
     read_spike = (telemetry.last_turn_had_read_file
                   and telemetry.last_turn_delta_tokens >= noise_cfg["read_spike_tokens"])
+    substantial_reads = (
+        telemetry.read_file_unbounded_count > 0 or telemetry.read_file_over_200_count > 0
+        or telemetry.read_file_est_bytes >= 65536 or telemetry.read_file_distinct_count >= 8
+    )
     if (
         "remote_noise" not in fired_nudges and "remote-runner" not in telemetry.invoked_subagents
         and (telemetry.remote_cmd_count >= noise_cfg["remote_cmd_threshold"]
@@ -284,13 +306,13 @@ def _pre_invocation(
     ):
         nudge = "remote_noise"
     elif (
-        "read_noise" not in fired_nudges and not has_research
+        substantial_reads and "read_noise" not in fired_nudges and not has_research
         and ((telemetry.read_file_count >= read_threshold and assessment.active_tokens >= read_min_tokens)
              or read_spike)
     ):
         nudge = "read_noise"
         state["read_noise_l1_reads"] = telemetry.read_file_count
-    elif "read_noise_l2" not in fired_nudges and (
+    elif substantial_reads and "read_noise_l2" not in fired_nudges and (
         ("read_noise" in fired_nudges and not has_research
          and telemetry.read_file_count >= int(state.get("read_noise_l1_reads") or 0) + rearm_delta)
         or (has_research and telemetry.reads_since_last_research >= read_threshold + rearm_delta
@@ -355,6 +377,7 @@ def evaluate_context_hook(
         suppress_noise = bool(last_user and SKIP_NOISE_NUDGE_RE.search(last_user)) or is_slash_cmd
         needs_lookup = bool(environ.get("ANTIGRAVITY_LS_ADDRESS") and environ.get("ANTIGRAVITY_CSRF_TOKEN"))
         lookup = {}
+        cache_keys = ("ls_rpc_unavailable_until", "ls_rpc_unavailable_address")
 
         def update(state):
             if not isinstance(state.get("is_root"), bool):
@@ -363,6 +386,9 @@ def evaluate_context_hook(
                 elif needs_lookup:
                     return None
                 else:
+                    if "is_root" in lookup:
+                        for key in cache_keys:
+                            state.pop(key, None)
                     state.update(lookup)
             if state.get("is_root") is False:
                 return {}
@@ -388,10 +414,14 @@ def evaluate_context_hook(
                 return {"decision": "continue", "reason": "Context pressure is high. " + AUTO_HANDOFF}
             return {}
 
-        _, result = update_conversation_state(cid, update, environ=environ)
+        initial_state, result = update_conversation_state(cid, update, environ=environ)
         if result is None:
+            lookup.update({key: initial_state[key] for key in cache_keys if key in initial_state})
+            cached_failure = dict(lookup)
             # Re-read under the lock after HTTP to include any intervening handoff.
             _resolve_is_root(cid, lookup, environ)
+            if lookup == cached_failure:
+                lookup.clear()
             needs_lookup = False
             _, result = update_conversation_state(cid, update, environ=environ)
         return result

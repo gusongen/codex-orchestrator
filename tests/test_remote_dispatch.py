@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import fcntl
 import hashlib
 import io
@@ -18,6 +19,8 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -28,7 +31,7 @@ SHIM = SCRIPTS / "remote_dispatch.sh"
 sys.path.insert(0, str(SCRIPTS))
 
 from codex_orch.remote.controller import RemoteController, main, resolve_cluster_path
-from codex_orch.remote.ssh_transport import RelayError, compute_file_sha256
+from codex_orch.remote.ssh_transport import RelayError, _RELAY_REMOTE, compute_file_sha256
 from codex_orch.remote.gpu_probe import REMOTE_PROBE_SCRIPT, build_probe_request, parse_probe_response, probe_host
 from codex_orch.remote.models import (
     AttemptProbeStatus, ClusterConfig, ConfigError, DispatchManifest, GpuSlotSnapshot, HostConfig,
@@ -155,9 +158,10 @@ class DispatchTests(unittest.TestCase):
         self.manifest = self.root / "manifest.json"
         self.clock = Clock()
         self.transport = FakeClusterTransport(self.clock)
-        env = patch.dict(os.environ, {"PLUGIN_DATA": str(self.root / "plugin"),
+        env = patch.dict(os.environ, {"PLUGIN_DATA": str(self.root / "codex-orchestrator"),
                                      "CODEX_ORCH_DISABLE_DISPATCH_REGISTRY": "0"})
         env.start()
+        os.environ.pop("CODEX_ORCH_PLUGIN_DATA", None)
         self.addCleanup(env.stop)
         self.controller = RemoteController(
             transport=self.transport, clock=self.clock, sleeper=self.clock.advance,
@@ -334,6 +338,25 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual((existing["state"], existing["completed_host"], existing["attempts"]),
                          ("completed", "b", []))
 
+    def test_pull_task_completed_by_existing_marker(self):
+        self.config([self.task("existing", done_markers=["done"])], {"a": self.host()})
+        self.initialize()
+
+        def probe(transport, host, active, *, marker_checks):
+            snapshot = transport.probe(host, active)
+            snapshot.existing_done_tasks = [check["task_id"] for check in marker_checks]
+            return snapshot
+
+        self.controller.probe_fn = probe
+        self.assertEqual(self.tick()["dispatched"], [])
+        self.assertEqual(self.status()["tasks"]["existing"]["attempts"], [])
+        receipt = self.controller.pull(self.run_dir, task_id="existing")
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["pulled"], [
+            {"task_id": "existing", "attempt": 0, "ok": True, "errors": {}},
+        ])
+        self.assertEqual(self.transport.calls[-1][:2], ("pull", "a"))
+
     def test_cross_host_marker_precheck_cascades_before_relay_or_launch(self):
         self.config([
             self.task("upstream", allowed_hosts=["b"], done_markers=["done"]),
@@ -472,8 +495,9 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(list(entries), [str(self.run_dir.resolve())])
         self.assertEqual(stat.S_IMODE(registry.stat().st_mode), 0o600)
         self.assertEqual(entries[str(self.run_dir.resolve())]["task_counts"], {"ready": 1})
-        isolated = self.root / "isolated"
+        isolated = self.root / "isolated" / "codex-orchestrator"
         with patch.dict(os.environ, {"PLUGIN_DATA": str(isolated), "CODEX_ORCH_DISABLE_DISPATCH_REGISTRY": "1"}):
+            os.environ.pop("CODEX_ORCH_PLUGIN_DATA", None)
             self.tick()
             self.assertFalse(isolated.exists())
         self.assertEqual(json.loads(registry.read_text())["runs"], entries)
@@ -897,6 +921,97 @@ class LocalTransportTests(unittest.TestCase):
         self.assertLess(len(os.fsencode(manager.control_path().replace("%C", "0" * 40))), 104)
         self.assertEqual(stat.S_IMODE(manager.sock_dir.stat().st_mode), 0o700)
 
+    def test_controller_control_sockets_are_private_per_run(self):
+        controller = RemoteController()
+        paths = [self.root / name for name in ("run-a", "run-b")]
+        with ThreadPoolExecutor(2) as pool:
+            run_a, run_b = pool.map(controller._transport_for, paths)
+        base = Path(f"/tmp/co-ssh-{os.geteuid()}")
+        self.assertEqual(stat.S_IMODE(base.stat().st_mode), 0o700)
+        sockets = []
+        for path, transport in zip(paths, (run_a, run_b)):
+            manager = transport._sockets
+            self.addCleanup(manager.sock_dir.rmdir)
+            digest = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:10]
+            self.assertEqual(manager.sock_dir, base / digest)
+            self.assertEqual(stat.S_IMODE(manager.sock_dir.stat().st_mode), 0o700)
+            self.assertEqual(RemoteController()._transport_for(path)._sockets.sock_dir, manager.sock_dir)
+            socket = Path(manager.control_path().replace("%C", "0" * 40))
+            self.assertLess(len(os.fsencode(socket)), 104)
+            socket.touch()
+            self.addCleanup(socket.unlink, missing_ok=True)
+            sockets.append(socket)
+        self.assertNotEqual(*sockets)
+
+        def close_socket(argv, **kwargs):
+            option = next(arg for arg in argv if arg.startswith("ControlPath="))
+            Path(option.removeprefix("ControlPath=").replace("%C", "0" * 40)).unlink()
+
+        with patch.object(run_a, "_runner", side_effect=close_socket) as runner:
+            run_a.close_all([self.host])
+            runner.assert_called_once()
+        self.assertTrue(run_a._sockets.sock_dir.is_dir())
+        self.assertFalse(sockets[0].exists())
+        self.assertTrue(sockets[1].exists())
+
+    def test_relay_upload_only_uses_sequential_destination_writes(self):
+        target = self.root / "target"
+        part = target.with_suffix(".part")
+        content = b"good input"
+        digest = hashlib.sha256(content).hexdigest()
+        original_open, original_fdopen, original_fchmod = os.open, os.fdopen, os.fchmod
+        for offset in (0, 4):
+            with self.subTest(offset=offset):
+                part.write_bytes(content[:offset] + b"stale bytes")
+                target.unlink(missing_ok=True)
+                accesses = []
+                descriptors = set()
+
+                def guard_open(path, flags, *args):
+                    access = flags & os.O_ACCMODE
+                    if Path(path) == part:
+                        accesses.append(access)
+                        self.assertIn(access, (os.O_RDONLY, os.O_WRONLY))
+                        if access == os.O_WRONLY:
+                            required = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                            self.assertEqual(flags & required, required)
+                    fd = original_open(path, flags, *args)
+                    if Path(path) == part:
+                        descriptors.add(fd)
+                    else:
+                        descriptors.discard(fd)
+                    return fd
+
+                @contextmanager
+                def guarded_file(fd, mode):
+                    with original_fdopen(fd, mode) as handle:
+                        proxy = Mock(wraps=handle)
+                        proxy.seek.side_effect = AssertionError("Destination seek")
+                        proxy.truncate.side_effect = AssertionError("Destination truncate")
+                        yield proxy
+
+                def guard_fdopen(fd, mode):
+                    if fd in descriptors:
+                        self.assertIn(mode, ("rb", "wb"))
+                        return guarded_file(fd, mode)
+                    return original_fdopen(fd, mode)
+
+                def guard_fchmod(fd, mode):
+                    if fd in descriptors:
+                        raise OSError(errno.ENOTSUP, "chmod unsupported")
+                    return original_fchmod(fd, mode)
+
+                with patch.object(os, "open", side_effect=guard_open), \
+                        patch.object(os, "fdopen", side_effect=guard_fdopen), \
+                        patch.object(os, "fchmod", side_effect=guard_fchmod), \
+                        patch.object(os, "fsync", side_effect=OSError(errno.EINVAL, "fsync unsupported")), \
+                        patch.object(sys, "argv", ["relay", "upload", str(target), str(offset), str(len(content)), digest]), \
+                        patch.object(sys, "stdin", Mock(buffer=io.BytesIO(content[offset:]))):
+                    exec(_RELAY_REMOTE, {})
+                self.assertEqual(target.read_bytes(), content)
+                self.assertFalse(part.exists())
+                self.assertEqual(accesses, [os.O_RDONLY, os.O_WRONLY] if offset else [os.O_WRONLY])
+
     def test_relay_hash_cache_resume_restart_and_limit(self):
         def loopback(argv, **kwargs):
             self.assertFalse(kwargs["shell"])
@@ -1005,6 +1120,45 @@ class LocalTransportTests(unittest.TestCase):
             self.assertEqual(done["skipped_existing"], n == 2)
             self.assertEqual(list(attempt_dir.glob("*done*")), [attempt_dir / "done.json"])
             self.assertEqual((out_dir / "diag_results.json").read_text(), "3,6")
+
+    def test_wrapper_shell_errors_and_ppu_cpu_environment(self):
+        transport = SshTransport(socket_dir=self.root / "sockets")
+        for first_line, enabled, host_value, task_env, expected, exit_code in (
+            ("false", False, {}, {}, "1", 1),
+            ("true", False, {}, {}, "1", 0),
+            ("false", True, {"PYTHONUNBUFFERED": "host"}, {}, "host", 0),
+            ("false", False, {"PYTHONUNBUFFERED": "host"},
+             {"PYTHONUNBUFFERED": "task", "DISPATCH_ALLOW_SHELL_ERRORS": "1"}, "task", 0),
+        ):
+            with self.subTest(first_line=first_line, enabled=enabled, task_env=task_env):
+                host = replace(self.host, accelerator="ppu", env=host_value,
+                               setup_cmd='test -z "$UNSET_DISPATCH_TEST_VARIABLE"')
+                task = TaskSpec("job", "unused", gpus=0, allow_shell_errors=enabled, env=task_env)
+                env, wrapper = transport.build_remote_wrapper(
+                    host=host, task=task, run_id="local", out_dir=str(self.root),
+                    attempt_dir=str(self.root), gpu_ids=[],
+                    rendered_cmd=f"{first_line}\n"
+                                 'printf "%s,%s,%s\n" "$PYTHONUNBUFFERED" "${CUDA_VISIBLE_DEVICES-unset}" '
+                                 '"${PPU_VISIBLE_DEVICES-unset}"',
+                )
+                self.assertTrue(wrapper.startswith("#!/usr/bin/env bash\n"))
+                (self.root / "env.sh").write_text(env)
+                result = subprocess.run(["sh", "-s"], input=wrapper, text=True, timeout=3)
+                self.assertEqual(result.returncode, exit_code)
+                done = json.loads((self.root / "done.json").read_text())
+                self.assertEqual(done["exit_code"], exit_code)
+                self.assertEqual((self.root / "task.log").read_text().splitlines(),
+                                 [] if exit_code else [f"{expected},,"])
+
+    def test_preflight_uses_bash_and_disables_nounset_for_setup(self):
+        def loopback(argv, **kwargs):
+            return subprocess.run(["/bin/sh", "-c", argv[-1]], **kwargs)
+
+        transport = SshTransport(socket_dir=self.root / "sockets", runner=loopback)
+        host = replace(self.host, setup_cmd='[[ -z "$UNSET_DISPATCH_TEST_VARIABLE" ]]')
+        result = transport.run_preflight(host, "printf ready")
+        self.assertTrue(result.ok, result.stderr)
+        self.assertEqual(result.stdout, "ready")
 
     def test_local_probe_cpu_and_nvidia_unsupported_fields(self):
         def execute(host, env=None):
@@ -1127,12 +1281,23 @@ esac
         namespace = {}
         exec(REMOTE_PROBE_SCRIPT, namespace)
         gpu_query = namespace["GPU_QUERY"]
+        compute_query = namespace["COMPUTE_QUERY"]
+        proc = self.root / "proc"
+        for pid in (41, 42):
+            directory = proc / str(pid) / "fd"
+            directory.mkdir(parents=True)
+            (directory / "3").symlink_to("/dev/alixpu_ppu1")
+        device_holders = namespace["gpu_device_holders"]
+        namespace["gpu_device_holders"] = lambda pids, devices: device_holders(pids, devices, proc)
         custom_output = '[{"index": 2, "memory_used_mb": 34}]'
         custom = f"printf '%s' {shlex.quote(custom_output)}"
         for command, responses, expected_calls, expected_slot, warning in (
-            (None, [None, "1, PPU-2, 32768, 1200, 14"],
-             [["nvidia-smi", *gpu_query], ["ppu-smi", *gpu_query]],
-             GpuSlotSnapshot(1, memory_total_mb=32768, memory_used_mb=1200, utilization_pct=14), None),
+            (None, [None, "1, PPU-2, 32768, 1200, 14", "PPU-2, 43, 1200"],
+             [["nvidia-smi", *gpu_query], ["ppu-smi", *gpu_query], ["ppu-smi", *compute_query]],
+             GpuSlotSnapshot(1, 32768, 1200, 14, [41, 43], True), None),
+            (None, [None, "1, PPU-2, 32768, 1200, 14", None],
+             [["nvidia-smi", *gpu_query], ["ppu-smi", *gpu_query], ["ppu-smi", *compute_query]],
+             GpuSlotSnapshot(1, 32768, 1200, 14, [41], True), None),
             (custom, [custom_output],
              [["/bin/sh", "-c", custom]], GpuSlotSnapshot(2, memory_used_mb=34), None),
             (custom, [None], [["/bin/sh", "-c", custom]], GpuSlotSnapshot(2),
@@ -1140,11 +1305,13 @@ esac
         ):
             with self.subTest(command=command, responses=responses):
                 host = self.host(accelerator="ppu", ppu_probe_cmd=command, gpu_ids=(expected_slot.index,))
-                namespace["parse_processes"] = lambda: {}
+                namespace["parse_processes"] = lambda: {41: 41, 42: 20, 43: 43}
                 namespace["capture"] = Mock(side_effect=responses)
                 output = io.StringIO()
                 namespace["print"] = output.write
-                namespace["main"](build_probe_request(host, []))
+                request = build_probe_request(host, [])
+                request["managed_pgids"] = [20]
+                namespace["main"](request)
                 self.assertEqual([call.args[0] for call in namespace["capture"].call_args_list], expected_calls)
                 raw = output.getvalue()
                 self.assertEqual(json.loads(raw).get("probe_warning"), warning)
@@ -1177,6 +1344,7 @@ esac
             ([0], 20, "GPU-1, 901, 2000\nGPU-1, 902, 2000", [902], True),
             ([0], 20, "GPU-1, 901, 2000\nGPU-1, [Not Supported], 2000", [], True),
             ([0], 20, "GPU-1, 21, 2000\nGPU-1, 33, 2000", [33], False),
+            ([0], 20, "GPU-1, 21, 2000\nGPU-1, 901, 2000", [901], True),
             ([0], 20, "GPU-1, [Not Supported], 0", [], False),
             (None, 20, "GPU-1, 901, 2000", [901], True),
             ([0], 40, "GPU-1, 901, 2000", [901], True),
@@ -1197,6 +1365,82 @@ esac
                 self.assertTrue(snapshot.ok)
                 self.assertEqual(snapshot.gpus[0].external_pids, pids)
                 self.assertIs(snapshot.gpus[0].external_busy, busy)
+
+    def test_disconnected_mount_probe_blocks_scheduler_until_recovery(self):
+        namespace = {}
+        exec(REMOTE_PROBE_SCRIPT, namespace)
+        host = self.host(accelerator="cpu", mirror_root=str(self.root / "mirror"), min_disk_free_gb=5)
+        request = build_probe_request(host, [])
+        self.assertEqual(request["mirror_root"], host.mirror_root)
+        namespace["parse_processes"] = lambda: {}
+        remote_os = Mock()
+        namespace["os"] = remote_os
+        remote_os.stat.return_value.st_mode = stat.S_IFDIR
+        available = Mock(f_bavail=10, f_frsize=1024 ** 3)
+        for broken, code, operation in (
+            (host.work_root, errno.ENOTCONN, "stat"),
+            (host.work_root, errno.ESTALE, "statvfs"),
+            (host.mirror_root, errno.ENOTCONN, "stat"),
+        ):
+            with self.subTest(broken=broken, errno=code, operation=operation):
+                remote_os.reset_mock(side_effect=True)
+                remote_os.statvfs.return_value = available
+                failing = getattr(remote_os, operation)
+                healthy = failing.return_value
+
+                def check(candidate):
+                    if str(candidate) == broken:
+                        raise OSError(code, "mount unavailable")
+                    return healthy
+
+                failing.side_effect = check
+                payload = namespace["probe"](request)
+                self.assertEqual([call.args[0] for call in remote_os.stat.call_args_list],
+                                 [Path(host.work_root), Path(host.mirror_root)])
+                self.assertEqual(payload["disk_free_gb"], None if broken == host.work_root else 10)
+                error = f"{errno.errorcode[code]}: {broken}"
+                snapshot = parse_probe_response(host, json.dumps(payload))
+                self.assertTrue(snapshot.ok)
+                self.assertEqual(snapshot.mount_error, error)
+                self.assertFalse(parse_probe_response(host, json.dumps({**payload, "mount_error": 5})).ok)
+
+                cluster, _, specs, state = self.runtime([host], [TaskSpec("job", "true", gpus=0)])
+                _, _, events = reconcile_host_probe(state, cluster, specs, snapshot, 1)
+                self.assertEqual([event.kind for event in events], ["host_mount_error"])
+                runtime = state.hosts[host.id]
+                self.assertEqual((runtime.state, runtime.mount_error), ("mount_error", error))
+                self.assertEqual(HostRuntime.from_dict(runtime.to_dict()).mount_error, error)
+                self.assertIsNone(HostRuntime.from_dict({"state": "ready"}).mount_error)
+                self.assertEqual(plan_dispatches(state, cluster, specs, state.run_id, 1)[0], [])
+                self.assertEqual(reconcile_host_probe(state, cluster, specs, snapshot, 2)[2], [])
+                changed = replace(snapshot, mount_error=error + " changed")
+                self.assertEqual(reconcile_host_probe(state, cluster, specs, changed, 3)[2][0].kind,
+                                 "host_mount_error")
+
+                failing.side_effect = None
+                recovered = parse_probe_response(host, json.dumps(namespace["probe"](request)))
+                self.assertIsNone(recovered.mount_error)
+                for disk_free, cordoned, expected in ((0, False, "disk_full"),
+                                                      (10, True, "cordoned"),
+                                                      (10, False, "ready")):
+                    reconcile_host_probe(state, cluster, specs, snapshot, 4)
+                    runtime.cordoned = cordoned
+                    reconcile_host_probe(state, cluster, specs, replace(recovered, disk_free_gb=disk_free), 5)
+                    self.assertEqual(runtime.state, expected)
+                    self.assertIsNone(runtime.mount_error)
+                    assignments, _ = plan_dispatches(state, cluster, specs, state.run_id, 5)
+                    self.assertEqual(bool(assignments), expected == "ready")
+
+    def test_manifest_inherits_and_overrides_allow_shell_errors(self):
+        manifest = DispatchManifest.from_dict({
+            "defaults": {"allow_shell_errors": True},
+            "tasks": [{"id": "inherited", "cmd": "true"},
+                      {"id": "overridden", "cmd": "true", "allow_shell_errors": False}],
+        })
+        self.assertEqual([task.allow_shell_errors for task in manifest.tasks], [True, False])
+        serialized = manifest.to_dict()
+        self.assertEqual(DispatchManifest.from_dict(serialized), manifest)
+        self.assertFalse(TaskSpec("default", "true").allow_shell_errors)
 
     def test_busy_without_pid_triggers_external_policies_on_leased_gpu(self):
         for policy in ("skip_gpu", "yield_host", "preempt_gpu"):

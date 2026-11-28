@@ -22,8 +22,10 @@ PROBE_ENV_ALLOWLIST = (
 REMOTE_PROBE_SCRIPT = r"""
 import base64
 import csv
+import errno
 import json
 import os
+import stat
 import subprocess
 import sys
 from collections import defaultdict
@@ -91,34 +93,31 @@ def csv_slots(text):
             slots[row[1].strip()] = gpu_slot(index, row[2], row[3], row[4])
     return slots
 
-def count_managed_gpu_holders(processes, lease_pgids, gpu_index, proc_root="/proc"):
-    if not lease_pgids or not os.path.isdir(proc_root):
-        return 0
-    holders = 0
-    devices = (f"/dev/nvidia{gpu_index}", f"/dev/alixpu_ppu{gpu_index}")
-    for pid, pgid in processes.items():
-        if pgid not in lease_pgids and pid not in lease_pgids:
-            continue
+def gpu_device_holders(pids, devices, proc_root="/proc"):
+    for pid in pids:
         directory = f"{proc_root}/{pid}/fd"
         try:
             descriptors = os.listdir(directory)
         except OSError:
             continue
+        held = set()
         for fd in descriptors:
             try:
-                if os.readlink(f"{directory}/{fd}") in devices:
-                    holders += 1
-                    break
+                device = os.readlink(f"{directory}/{fd}")
             except OSError:
                 continue
-    return holders
+            if device in devices:
+                held.add(device)
+        if held:
+            yield pid, held
 
-def nvidia_slots(processes, managed, leased_gpu_pgids):
-    text = capture(["nvidia-smi", *GPU_QUERY])
-    if not text:
-        return [], "nvidia-smi returned no GPU inventory."
-    slots = csv_slots(text)
-    compute = capture(["nvidia-smi", *COMPUTE_QUERY])
+def count_managed_gpu_holders(processes, lease_pgids, gpu_index, proc_root="/proc"):
+    managed_pids = (pid for pid, pgid in processes.items() if pgid in lease_pgids or pid in lease_pgids)
+    devices = {f"/dev/nvidia{gpu_index}", f"/dev/alixpu_ppu{gpu_index}"}
+    return sum(1 for _ in gpu_device_holders(managed_pids, devices, proc_root))
+
+def attribute_compute_apps(slots, compute, processes, managed, leased_gpu_pgids):
+    mapped_managed_pids = defaultdict(set)
     unmapped_by_uuid = defaultdict(list)
     for row in csv.reader((compute or "").splitlines(), skipinitialspace=True):
         if len(row) != 3 or row[0].strip() not in slots:
@@ -126,7 +125,9 @@ def nvidia_slots(processes, managed, leased_gpu_pgids):
         uuid = row[0].strip()
         pid = integer(row[1])
         if pid in processes:
-            if processes[pid] not in managed and pid not in managed:
+            if processes[pid] in managed or pid in managed:
+                mapped_managed_pids[uuid].add(pid)
+            else:
                 slots[uuid]["external_pids"].append(pid)
         else:
             unmapped_by_uuid[uuid].append((pid, count(row[2])))
@@ -136,13 +137,25 @@ def nvidia_slots(processes, managed, leased_gpu_pgids):
         if gpu_index in leased_gpu_pgids:
             active_unmapped = [(pid, used) for pid, used in unmapped_rows if pid or used > 0]
             if active_unmapped:
-                holders = count_managed_gpu_holders(processes, leased_gpu_pgids[gpu_index], gpu_index)
-                unmapped_rows = active_unmapped[holders:]
+                unmapped_processes = {
+                    pid: pgid for pid, pgid in processes.items() if pid not in mapped_managed_pids[uuid]
+                }
+                unmapped_holders = count_managed_gpu_holders(
+                    unmapped_processes, leased_gpu_pgids[gpu_index], gpu_index,
+                )
+                unmapped_rows = active_unmapped[unmapped_holders:]
                 slot["external_busy"] = bool(unmapped_rows)
         else:
             slot["external_busy"] = any(used > 0 for _, used in unmapped_rows)
         slot["external_pids"].extend(pid for pid, _ in unmapped_rows if pid and pid > 0)
         slot["external_pids"] = sorted(set(slot["external_pids"]))
+def nvidia_slots(processes, managed, leased_gpu_pgids):
+    text = capture(["nvidia-smi", *GPU_QUERY])
+    if not text:
+        return [], "nvidia-smi returned no GPU inventory."
+    slots = csv_slots(text)
+    compute = capture(["nvidia-smi", *COMPUTE_QUERY])
+    attribute_compute_apps(slots, compute, processes, managed, leased_gpu_pgids)
     warning = None if compute is not None else "nvidia-smi compute-app inventory is unavailable."
     return list(slots.values()), warning
 
@@ -154,6 +167,7 @@ def ppu_slots(request, processes, managed, leased_gpu_pgids):
             return slots, warning
     output = capture(["/bin/sh", "-c", custom] if custom else ["ppu-smi", *GPU_QUERY])
     slots = []
+    by_uuid = {}
     if output:
         try:
             rows = json.loads(output)
@@ -173,7 +187,23 @@ def ppu_slots(request, processes, managed, leased_gpu_pgids):
                     row.get("external_busy"),
                 ))
         else:
-            slots = list(csv_slots(output).values())
+            by_uuid = csv_slots(output)
+            slots = list(by_uuid.values())
+    if not custom:
+        compute = capture(["ppu-smi", *COMPUTE_QUERY])
+        attribute_compute_apps(by_uuid, compute, processes, managed, leased_gpu_pgids)
+        candidates = slots or [gpu_slot(index) for index in (request["gpu_ids"] or [])]
+        for slot in candidates:
+            slot["external_busy"] |= bool(slot["external_pids"])
+        by_device = {f"/dev/alixpu_ppu{slot['index']}": slot for slot in candidates}
+        external = (pid for pid, pgid in processes.items() if pid not in managed and pgid not in managed)
+        for pid, devices in gpu_device_holders(external, by_device):
+            for device in devices:
+                slot = by_device[device]
+                slot["external_busy"] = True
+                slot["external_pids"] = sorted({*slot["external_pids"], pid})
+        warning = None if slots else "PPU probe returned no GPU inventory. Configured GPU indices were used."
+        return candidates, warning
     if slots:
         return slots, None
     return (
@@ -236,12 +266,17 @@ def disk_free(work_root):
     directory = Path(work_root)
     for candidate in (directory, *directory.parents):
         try:
-            if candidate.is_dir():
-                stats = os.statvfs(candidate)
-                return round(stats.f_bavail * stats.f_frsize / (1024 ** 3), 3)
-        except OSError:
-            continue
-    return None
+            st = os.stat(candidate)
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            stats = os.statvfs(candidate)
+            return round(stats.f_bavail * stats.f_frsize / (1024 ** 3), 3), None
+        except OSError as exc:
+            if exc.errno in (errno.ENOTCONN, errno.ESTALE):
+                return None, f"{errno.errorcode.get(exc.errno, exc.errno)}: {candidate}"
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+                return None, None
+    return None, None
 
 def probe(request):
     processes = parse_processes()
@@ -261,6 +296,10 @@ def probe(request):
         else:
             gpus, warning = ppu_slots(request, processes, managed, leased_gpu_pgids)
     allowed_indices = request["gpu_ids"]
+    free_gb, work_error = disk_free(request["work_root"])
+    mirror_root = request.get("mirror_root")
+    _, mirror_error = disk_free(mirror_root) if mirror_root else (None, None)
+    mount_error = "; ".join(dict.fromkeys(error for error in (work_error, mirror_error) if error))
     result = {
         "gpus": sorted(
             (gpu for gpu in gpus if allowed_indices is None or gpu["index"] in allowed_indices),
@@ -270,7 +309,8 @@ def probe(request):
             attempt["task_id"]: probe_attempt(attempt, live_pgids)
             for attempt in request["attempts"]
         },
-        "disk_free_gb": disk_free(request["work_root"]),
+        "disk_free_gb": free_gb,
+        "mount_error": mount_error or None,
         "existing_done_tasks": sorted({
             entry["task_id"] for entry in request.get("marker_checks") or []
             if entry["done_markers"] and all(
@@ -315,6 +355,7 @@ def build_probe_request(
         "accelerator": host.accelerator,
         "gpu_ids": list(host.gpu_ids) if host.gpu_ids is not None else None,
         "work_root": host.work_root,
+        "mirror_root": host.mirror_root,
         "ppu_probe_cmd": host.ppu_probe_cmd,
         "env": {k: v for k, v in host.env.items() if k in PROBE_ENV_ALLOWLIST},
         "managed_pgids": sorted({
@@ -347,6 +388,9 @@ def parse_probe_response(host: HostConfig, raw_stdout: str) -> HostProbeSnapshot
         raw_attempts = payload.get("attempts", {})
         existing_done_tasks = payload.get("existing_done_tasks", [])
         disk_free_gb = payload.get("disk_free_gb")
+        mount_error = payload.get("mount_error")
+        if mount_error is not None and not isinstance(mount_error, str):
+            return failed
         if not isinstance(raw_gpus, list) or not isinstance(raw_attempts, dict):
             return failed
         if not isinstance(existing_done_tasks, list) or any(
@@ -385,7 +429,7 @@ def parse_probe_response(host: HostConfig, raw_stdout: str) -> HostProbeSnapshot
                 return failed
         return HostProbeSnapshot(
             host_id=host.id, ok=True, disk_free_gb=disk_free_gb, gpus=gpus, attempts=attempts,
-            existing_done_tasks=existing_done_tasks,
+            existing_done_tasks=existing_done_tasks, mount_error=mount_error,
         )
     except (TypeError, ValueError, RecursionError):
         return failed

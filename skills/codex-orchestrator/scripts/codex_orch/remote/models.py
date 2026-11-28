@@ -285,10 +285,13 @@ class TaskSpec(_JsonRecord):
     stall_timeout_s: int | None = None
     env: dict[str, str] = field(default_factory=dict)
     manifest_index: int = 0
+    allow_shell_errors: bool = False
 
     def __post_init__(self) -> None:
         _validate_id(self.id, "task ID")
         self.gpus = _integer(self.gpus, "gpus", 0)
+        if type(self.allow_shell_errors) is not bool:
+            raise ConfigError("allow_shell_errors must be a boolean")
         for name in ("timeout_s", "stall_timeout_s"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
@@ -442,6 +445,7 @@ class HostProbeSnapshot(_JsonRecord):
     gpus: list[GpuSlotSnapshot] = field(default_factory=list)
     attempts: dict[str, AttemptProbeStatus] = field(default_factory=dict)
     existing_done_tasks: list[str] = field(default_factory=list)
+    mount_error: str | None = None
 
     def __post_init__(self) -> None:
         self.gpus = _gpu_snapshots(self.gpus)
@@ -516,6 +520,7 @@ class HostRuntime(_JsonRecord):
     disk_full: bool = False
     gpus: list[GpuSlotSnapshot] = field(default_factory=list)
     draining_since: float | None = None
+    mount_error: str | None = None
 
     def __post_init__(self) -> None:
         self.gpus = _gpu_snapshots(self.gpus)

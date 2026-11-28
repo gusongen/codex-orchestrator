@@ -59,8 +59,32 @@ def compute_file_sha256(path: Path, limit: int | None = None) -> str:
     return digest.hexdigest()
 
 
-_RELAY_REMOTE = r"""
-import hashlib, json, os, shutil, stat, sys, tempfile
+_REMOTE_WRITE = """
+import errno
+import os
+import secrets
+
+def optional_fd_operation(operation, *args):
+    try:
+        operation(*args)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+            raise
+
+def exclusive_writer(path, mode=0o600):
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+
+def temporary_writer(directory):
+    while True:
+        path = os.path.join(directory, ".dispatch-" + secrets.token_hex(8))
+        try:
+            return exclusive_writer(path), path
+        except FileExistsError:
+            continue
+"""
+
+_RELAY_REMOTE = _REMOTE_WRITE + r"""
+import hashlib, json, shutil, stat, sys
 from pathlib import Path
 
 CHUNK = 64 * 1024
@@ -85,12 +109,87 @@ def metadata(path, cap, *, expected=None, prefix=None):
                 result["sha256"] = sha256(handle, size if prefix is None else prefix)
     return result
 
-def regular_reader(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+def regular_reader(path, *, nofollow=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if nofollow:
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise ValueError("Expected a regular input file")
     return os.fdopen(fd, "rb")
+
+def copy_exact(source, target, remaining, digest):
+    while remaining > 0:
+        data = source.read(min(CHUNK, remaining))
+        if not data:
+            raise ValueError("Incomplete relay upload")
+        target.write(data)
+        digest.update(data)
+        remaining -= len(data)
+
+def receive(handle, remaining, digest):
+    copy_exact(sys.stdin.buffer, handle, remaining, digest)
+    if sys.stdin.buffer.read(1):
+        raise ValueError("Relay upload exceeds expected size")
+
+def finish(handle):
+    optional_fd_operation(os.fchmod, handle.fileno(), 0o600)
+    handle.flush()
+    optional_fd_operation(os.fsync, handle.fileno())
+
+def verify_hash(digest, expected_hash):
+    if digest.hexdigest() != expected_hash:
+        raise ValueError("Relay upload hash mismatch")
+
+def publish(path, part, write, verify=None):
+    if path.is_symlink() or part.is_symlink():
+        raise ValueError("Relay destination must not be a symlink")
+    part.unlink(missing_ok=True)
+    fd = exclusive_writer(part)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            write(handle)
+            finish(handle)
+        if verify is not None:
+            verify()
+        os.replace(part, path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+def upload(path, offset, size, expected_hash):
+    if not 0 <= offset <= size:
+        raise ValueError("Invalid relay upload offset")
+    part = path.with_name(path.name + ".part")
+    if path.is_symlink() or part.is_symlink():
+        raise ValueError("Relay destination must not be a symlink")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    if offset == 0:
+        publish(path, part, lambda handle: receive(handle, size, digest),
+                lambda: verify_hash(digest, expected_hash))
+        return
+
+    directory = Path(f"/tmp/codex-dispatch-relay-{os.geteuid()}")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.fstat(dir_fd).st_uid != os.geteuid():
+            raise PermissionError("Relay staging directory is owned by another user")
+        os.fchmod(dir_fd, 0o700)
+    finally:
+        os.close(dir_fd)
+    fd, temporary = temporary_writer(directory)
+    try:
+        with os.fdopen(fd, "wb") as staging, regular_reader(part, nofollow=True) as source:
+            copy_exact(source, staging, offset, digest)
+            receive(staging, size - offset, digest)
+            verify_hash(digest, expected_hash)
+        with regular_reader(temporary, nofollow=True) as staging:
+            publish(path, part, lambda handle: shutil.copyfileobj(staging, handle, CHUNK))
+    finally:
+        os.unlink(temporary)
 
 mode, name, *args = sys.argv[1:]
 path = Path(name)
@@ -119,38 +218,12 @@ elif mode == "download":
             sys.stdout.buffer.write(data)
 elif mode == "upload":
     offset, size, expected_hash = int(args[0]), int(args[1]), args[2]
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    part = Path(name + ".part")
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-    if not offset:
-        flags |= os.O_CREAT
-    fd = os.open(part, flags, 0o600)
-    with os.fdopen(fd, "r+b") as handle:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("Expected a regular staging file")
-        os.fchmod(fd, 0o600)
-        handle.truncate(offset)
-        handle.seek(offset)
-        remaining = size - offset
-        while remaining:
-            data = sys.stdin.buffer.read(min(CHUNK, remaining))
-            if not data:
-                raise ValueError("Incomplete relay upload")
-            handle.write(data)
-            remaining -= len(data)
-        if sys.stdin.buffer.read(1):
-            raise ValueError("Relay upload exceeds expected size")
-        handle.seek(0)
-        if sha256(handle, size) != expected_hash:
-            raise ValueError("Relay upload hash mismatch")
-        handle.flush()
-        os.fsync(fd)
-    os.replace(part, path)
+    upload(path, offset, size, expected_hash)
 elif mode == "stage":
     target = Path(args[0])
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with regular_reader(path) as source:
-        fd, temporary = tempfile.mkstemp(dir=target.parent)
+        fd, temporary = temporary_writer(target.parent)
         try:
             with os.fdopen(fd, "wb") as handle:
                 shutil.copyfileobj(source, handle, CHUNK)
@@ -267,29 +340,29 @@ _DONE_FUNCTION = """write_done() {
 }
 """
 
-_LAUNCH = """
+_LAUNCH = _REMOTE_WRITE + """
 import base64
-import os
+import shutil
 import subprocess
 import sys
-import tempfile
 
 out_dir, attempt_dir = sys.argv[1:]
 os.makedirs(out_dir, exist_ok=True)
 os.makedirs(attempt_dir, exist_ok=True)
 for name, mode in (("env.sh", 0o600), ("run.sh", 0o700)):
     content = base64.b64decode(sys.stdin.buffer.readline().rstrip(b"\\n"), validate=True)
-    fd, temporary = tempfile.mkstemp(dir=attempt_dir)
+    fd, temporary = temporary_writer(attempt_dir)
     try:
         with os.fdopen(fd, "wb") as script:
-            os.fchmod(script.fileno(), mode)
+            optional_fd_operation(os.fchmod, script.fileno(), mode)
             script.write(content)
         os.replace(temporary, os.path.join(attempt_dir, name))
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+shell_bin = shutil.which("bash") or "/bin/sh"
 process = subprocess.Popen(
-    ["/bin/sh", os.path.join(attempt_dir, "run.sh")],
+    [shell_bin, os.path.join(attempt_dir, "run.sh")],
     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     shell=False, start_new_session=True,
 )
@@ -315,7 +388,8 @@ write_script() {
 }
 write_script "$env_data" 600 env.sh
 write_script "$run_data" 700 run.sh
-nohup setsid /bin/sh "$attempt_dir/run.sh" </dev/null >/dev/null 2>&1 &
+shell_bin=$(command -v bash 2>/dev/null || printf '/bin/sh')
+nohup setsid "$shell_bin" "$attempt_dir/run.sh" </dev/null >/dev/null 2>&1 &
 printf '%s\\n' "$!"
 """
 
@@ -341,7 +415,7 @@ except ProcessLookupError:
 """
 
 # Use the same rules for both output copy operations. Match relative paths and basenames.
-_REMOTE_COPY = """
+_REMOTE_COPY = _REMOTE_WRITE + """
 import fnmatch
 import json
 import os
@@ -349,7 +423,6 @@ import shutil
 import stat
 import sys
 import tarfile
-import tempfile
 
 mode, source, target, rules_json = sys.argv[1:]
 rules = json.loads(rules_json)
@@ -411,10 +484,11 @@ else:
             ):
                 raise ValueError("Remote mirror encountered an unsupported file type.")
             # Replace the directory entry rather than writing through existing hard links.
-            fd, temporary = tempfile.mkstemp(dir=destination)
-            os.close(fd)
+            fd, temporary = temporary_writer(destination)
             try:
-                shutil.copy2(src, temporary)
+                with os.fdopen(fd, "wb") as handle, open(src, "rb") as original:
+                    shutil.copyfileobj(original, handle)
+                shutil.copystat(src, temporary)
                 os.replace(temporary, dst)
             finally:
                 if os.path.exists(temporary):
@@ -685,21 +759,24 @@ class SshTransport:
         self, *, host: HostConfig, task: TaskSpec, run_id: str, out_dir: str,
         attempt_dir: str, gpu_ids: Sequence[int], rendered_cmd: str,
     ) -> tuple[str, str]:
-        env_sh = _exports({**host.env, **task.env})
+        task_env = {**host.env, **task.env}
+        env_sh = _exports(task_env)
         gpu_list = ",".join(str(gpu) for gpu in gpu_ids)
         dispatch_env = {
             "DISPATCH_RUN_ID": run_id, "DISPATCH_TASK_ID": task.id,
             "DISPATCH_OUT_DIR": out_dir, "DISPATCH_ATTEMPT_DIR": attempt_dir,
             "DISPATCH_HOST_ID": host.id,
         }
-        if host.accelerator == "nvidia" or (host.accelerator == "ppu" and gpu_ids):
+        if "PYTHONUNBUFFERED" not in task_env:
+            dispatch_env["PYTHONUNBUFFERED"] = "1"
+        if host.accelerator in ("nvidia", "ppu"):
             dispatch_env["CUDA_VISIBLE_DEVICES"] = gpu_list
-        if host.accelerator == "ppu" and gpu_ids:
+        if host.accelerator == "ppu":
             dispatch_env["PPU_VISIBLE_DEVICES"] = gpu_list
 
         env_file = shlex.quote(attempt_dir + "/env.sh")
         run_sh = (
-            "#!/bin/sh\nset -u\n"
+            "#!/usr/bin/env bash\nset -u\n"
             f"if [ -f {env_file} ]; then\n    . {env_file} || exit \"$?\"\nfi\n"
             f"OUT_DIR={shlex.quote(out_dir)}\n"
             f"ATTEMPT_DIR={shlex.quote(attempt_dir)}\n"
@@ -716,9 +793,15 @@ class SshTransport:
 trap 'exit 130' INT
 trap 'exit 143' TERM
 (
+set +u
 """
         if host.setup_cmd:
-            run_sh += f"set -e\n{host.setup_cmd}\nset +e\n"
+            run_sh += f"set -e\n{host.setup_cmd}\n"
+        allow_errors = (
+            bool(getattr(task, "allow_shell_errors", False))
+            or str(task.env.get("DISPATCH_ALLOW_SHELL_ERRORS", "")).strip().lower() in ("1", "true", "yes")
+        )
+        run_sh += "set +e\n" if allow_errors else "set -e\n"
         run_sh += f':\n{rendered_cmd}\n) > "$ATTEMPT_DIR/task.log" 2>&1\n'
         return env_sh, run_sh
 
@@ -772,9 +855,10 @@ trap 'exit 143' TERM
         except ValueError as exc:
             return _result(started, 1, error=str(exc))
         if host.setup_cmd:
-            command += f"set -e\n{host.setup_cmd}\nset +e\n"
+            command += f"set +u\nset -e\n{host.setup_cmd}\nset +e\n"
         return self.run_remote(
-            host, "/bin/sh -s", stdin_data=(command + rendered_cmd + "\n").encode("utf-8"),
+            host, 'shell_bin=$(command -v bash 2>/dev/null || printf /bin/sh); exec "$shell_bin" -s',
+            stdin_data=(command + rendered_cmd + "\n").encode("utf-8"),
             timeout_s=timeout_s,
         )
 

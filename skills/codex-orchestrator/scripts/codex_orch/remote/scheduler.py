@@ -28,7 +28,7 @@ from .models import (
 
 _INFRA_LOG = re.compile(
     r"uncorrectable ECC|NCCL (?:error|failure)|\bbus error\b|"
-    r"transport error|connection reset by peer",
+    r"transport error|connection reset by peer|Transport endpoint is not connected|Stale file handle",
     re.IGNORECASE,
 )
 
@@ -407,6 +407,11 @@ def reconcile_host_probe(
     host_rt.first_probe_failure_at = None
     host_rt.last_ok_at = now
     host_rt.next_probe_at = now
+    if snapshot.mount_error and (host_rt.state != "mount_error" or host_rt.mount_error != snapshot.mount_error):
+        events.append(SchedulerEvent(now, "host_mount_error", host_id=host.id, details={
+            "mount_error": snapshot.mount_error,
+        }))
+    host_rt.mount_error = snapshot.mount_error
     was_disk_full = host_rt.disk_full or host_rt.state == "disk_full"
     host_rt.disk_full = was_disk_full
     if snapshot.disk_free_gb is not None:
@@ -424,6 +429,8 @@ def reconcile_host_probe(
         )
     managed_gpus = {gpu for _, _, attempt in _active_on(state, host.id) for gpu in attempt.gpu_ids}
     _reconcile_external(state, host, host_rt, tasks_by_id, managed_gpus, now, preempts, events)
+    if host_rt.mount_error:
+        host_rt.state = "mount_error"
     if defer_existing_done:
         events.extend(advance_dag_states(state, tasks_by_id, now))
     else:
@@ -501,7 +508,10 @@ def _new_assignment(task: TaskSpec, runtime: TaskRuntime, host: HostConfig, gpu_
 
 
 def _host_ready(host_rt: HostRuntime) -> bool:
-    return host_rt.state == "ready" and host_rt.preflight_ok and not (host_rt.cordoned or host_rt.disk_full)
+    return (
+        host_rt.state == "ready" and host_rt.preflight_ok
+        and not (host_rt.cordoned or host_rt.disk_full or host_rt.mount_error)
+    )
 
 
 def _release_drain(host_rt: HostRuntime, host_id: str, now: float) -> SchedulerEvent:

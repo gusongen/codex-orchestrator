@@ -17,6 +17,7 @@ import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from unittest import mock
 
 
@@ -25,7 +26,7 @@ sys.path.insert(0, str(SCRIPTS))
 from codex_orch import context_telemetry as telemetry
 from codex_orch import handoff
 from codex_orch.context_hook import evaluate_context_hook
-from codex_orch.env import build_child_env, redact_secrets
+from codex_orch.env import build_child_env, plugin_data_dir, redact_secrets
 from codex_orch.host_adapter import is_safe_temp_or_config_path
 from codex_orch.profiles import DEFAULT_CONTEXT_HANDOFF, load_profiles, resolve_context_handoff_config
 sys.path.pop(0)
@@ -151,10 +152,10 @@ class HandoffFixture(unittest.TestCase):
         self.environ = {
             key: value for key, value in os.environ.items()
             if not key.startswith(("ANTIGRAVITY_", "CODEX_HANDOFF_"))
-            and key not in ("CODEX_ORCH_PROFILES_FILE", "CODEX_NOISE_NUDGE")
+            and key not in ("CODEX_ORCH_PROFILES_FILE", "CODEX_NOISE_NUDGE", "CODEX_ORCH_PLUGIN_DATA")
         }
         self.environ.update({
-            "PLUGIN_DATA": str(self.root / "plugin"),
+            "PLUGIN_DATA": str(self.root / "codex-orchestrator"),
             "ANTIGRAVITY_APP_DATA_DIR": str(self.app),
             "ANTIGRAVITY_CONVERSATION_ID": self.cid,
             "ANTIGRAVITY_CSRF_TOKEN": MOCK_CSRF,
@@ -412,8 +413,8 @@ class TelemetryTests(HandoffFixture):
 
     def test_handoff_state_dir_resolution(self):
         for environ, expected in (
-            ({"PLUGIN_DATA": " ~/plugin ", "ANTIGRAVITY_APP_DATA_DIR": str(self.app)},
-             self.root / "plugin" / "handoff_state"),
+            ({"PLUGIN_DATA": " ~/codex-orchestrator ", "ANTIGRAVITY_APP_DATA_DIR": str(self.app)},
+             self.root / "codex-orchestrator" / "handoff_state"),
             ({"PLUGIN_DATA": " ", "ANTIGRAVITY_APP_DATA_DIR": " ~/app "},
              self.app / "plugin_data" / "codex-orchestrator" / "handoff_state"),
             ({}, Path("/tmp/codex-orchestrator/handoff-state")),
@@ -422,6 +423,55 @@ class TelemetryTests(HandoffFixture):
                     mock.patch.object(telemetry, "ensure_private_dir", side_effect=lambda path: path) as ensure:
                 self.assertEqual(telemetry.handoff_state_dir(environ), expected)
                 ensure.assert_called_once_with(expected)
+
+    def test_plugin_data_precedence_and_ml_child_environment(self):
+        home_data = self.root / ".gemini" / "antigravity"
+        home_data.mkdir(parents=True)
+        foreign = self.root / "plugin_data" / "agy-powertools"
+        fallback = Path("/tmp/codex-orchestrator")
+        override = self.root / "override"
+        local_home = {"HOME": f" {self.root} ", "PLUGIN_DATA": f" {foreign} "}
+        with mock.patch.object(Path, "home", side_effect=AssertionError("Host home consulted")):
+            self.assertEqual(plugin_data_dir({}), fallback / "plugin-data")
+            self.assertEqual(plugin_data_dir({"PLUGIN_DATA": str(foreign)}), fallback / "plugin-data")
+            self.assertEqual(plugin_data_dir(local_home), home_data / "plugin_data" / "codex-orchestrator")
+            self.assertEqual(plugin_data_dir({**local_home, "ANTIGRAVITY_APP_DATA_DIR": f" {self.app} "}),
+                             self.app / "plugin_data" / "codex-orchestrator")
+            own = foreign.with_name("codex-orchestrator")
+            env = {**local_home, "PLUGIN_DATA": f" {own} ", "ANTIGRAVITY_APP_DATA_DIR": str(self.app)}
+            self.assertEqual(plugin_data_dir(env), own)
+            env.update(PLUGIN_DATA=str(foreign), CODEX_ORCH_PLUGIN_DATA=f" {override} ")
+            self.assertEqual(plugin_data_dir(env), override)
+            with mock.patch.object(telemetry, "ensure_private_dir", side_effect=lambda path: path):
+                self.assertEqual(telemetry.handoff_state_dir(env), override / "handoff_state")
+                self.assertEqual(telemetry.handoff_state_dir({"PLUGIN_DATA": str(foreign)}),
+                                 fallback / "handoff-state")
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(Path, "home", return_value=self.root):
+            self.assertEqual(plugin_data_dir(), home_data / "plugin_data" / "codex-orchestrator")
+        keys = ("CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_EXE VIRTUAL_ENV CUDA_VISIBLE_DEVICES "
+                "PPU_VISIBLE_DEVICES OMP_NUM_THREADS OPENBLAS_NUM_THREADS MKL_NUM_THREADS HF_HOME TORCH_HOME").split()
+        ml_env = {key: str(index) for index, key in enumerate(keys)}
+        self.assertEqual(build_child_env({
+            **ml_env, "ANTIGRAVITY_CSRF_TOKEN": MOCK_CSRF, "HF_TOKEN": "private", "SSH_AUTH_SOCK": "private",
+        }), ml_env)
+
+    def test_view_file_tracks_distinct_paths_and_large_spans_across_checkpoint(self):
+        self.write_transcript(planner(100, calls=[
+            tool_call("view_file", file_path="/project/a.txt", offset=10, limit=50),
+            tool_call("view_file", AbsolutePath="/project/b.txt", StartLine=5, EndLine=205),
+            tool_call("read_file", Path="/project/a.txt", EndLine=200),
+        ]), planner(200))
+        result = telemetry.read_transcript_telemetry(self.transcript)
+        self.assertEqual(result.read_file_count, 3)
+        self.assertEqual(result.read_file_duplicate_count, 1)
+        self.assertEqual(result.read_file_distinct_count, 2)
+        self.assertEqual(result.read_file_over_200_count, 1)
+        self.assertEqual(result.read_file_unbounded_count, 0)
+        self.assertTrue(result.last_turn_had_read_file)
+        self.write_transcript(planner(100, calls=[tool_call("view_file", Path="/project/a", limit=201)]),
+                              checkpoint(2), planner(200))
+        result = telemetry.read_transcript_telemetry(self.transcript)
+        self.assertEqual((result.read_file_distinct_count, result.read_file_over_200_count), (0, 0))
 
     def test_telemetry_preserves_planner_tokens_behind_large_tool_output(self):
         response = planner(320000, model="gemini-4-hydrogen-high")
@@ -545,7 +595,7 @@ class TelemetryTests(HandoffFixture):
         ))
         self.write_transcript(*remote_turns)
         activity = telemetry.read_transcript_telemetry(self.transcript)
-        self.assertEqual((activity.remote_cmd_count, activity.remote_turn_streak), (8, 8))
+        self.assertEqual((activity.remote_cmd_count, activity.remote_turn_streak), (7, 0))
 
         excluded_commands = [
             tool_call("run_command", CommandLine=json.dumps(f'./{script} "ssh host"'))
@@ -567,7 +617,7 @@ class TelemetryTests(HandoffFixture):
         non_remote["toolCalls"] = non_remote.pop("tool_calls")
         self.write_transcript(*remote_turns, non_remote)
         activity = telemetry.read_transcript_telemetry(self.transcript)
-        self.assertEqual((activity.remote_cmd_count, activity.remote_turn_streak), (8, 0))
+        self.assertEqual((activity.remote_cmd_count, activity.remote_turn_streak), (7, 0))
         self.assertEqual(activity.read_file_count, 2)
         self.assertEqual(activity.invoked_subagents, ("remote-runner", "research"))
 
@@ -579,6 +629,11 @@ class TelemetryTests(HandoffFixture):
     def test_remote_activity_uses_shell_command_position(self):
         for expected, commands in (
             (0, (
+                "FOO=1 timeout 30 rsync -avz a b",
+                "rsync --exclude host: a b",
+                "rsync --chown user:group a b",
+                "rsync -avf host: a b",
+                "rsync -e rsh a b",
                 "cat ~/.ssh/config",
                 "rg ssh README.md",
                 "kubectl get pods -l app=exec",
@@ -593,11 +648,19 @@ class TelemetryTests(HandoffFixture):
                 'rg ssh "unterminated',
             )),
             (1, (
+                "ossutil ls oss://bucket",
+                "hz_dlc status job",
+                "dlc get job",
+                "srun hostname",
+                "scancel 123",
+                "rsync -avze 'ssh -p 2222' a b",
+                "rsync --rsh=/usr/bin/ssh a b",
+                "rsync a rsync://host/module",
+                "rsync a user@host:/target",
                 "kubectl -n training exec worker -- date",
                 "kubectl --namespace=training --context prod exec -it pod -- bash",
                 "docker -H tcp://host:2375 exec -it ctr bash",
                 "cd /tmp && /usr/bin/ssh host date",
-                "FOO=1 timeout 30 rsync -avz a b",
                 "if command true; then time ! nohup ssh host; fi",
                 "pwd\nenv -i -u LANG -C /tmp -S ignored FOO=1 sudo -u user BAR=2 scp a host:",
                 "timeout --kill-after 1 -s TERM 30 nice -n 5 stdbuf -o L squeue",
@@ -765,6 +828,9 @@ class EngineTests(HandoffFixture):
             self.assertFalse(discovered[0]["controller_alive"])
             self.assertNotIn(MOCK_CSRF, json.dumps(discovered))
             self.assertEqual(handoff.collect_dispatch_runs_snapshot(environ={}), [])
+            self.assertEqual(handoff.collect_dispatch_runs_snapshot(
+                environ={"CODEX_ORCH_PLUGIN_DATA": f" {registry.parent} ", "ANTIGRAVITY_CSRF_TOKEN": MOCK_CSRF},
+            ), discovered)
             explicit = handoff.collect_dispatch_runs_snapshot(
                 dispatch_run_dirs=[active, terminal], environ=self.environ,
             )
@@ -871,7 +937,7 @@ class EngineTests(HandoffFixture):
         result = self.invoke("validate", "--packet", self.packet, shim=True)
         self.assertTrue(result["valid"])
         self.assertEqual(result["sections"], list(range(1, 9)))
-        maximum = (valid + "x" * (16384 - len(valid.encode("utf-8")))).encode("utf-8")
+        maximum = (valid + "x" * (24576 - len(valid.encode("utf-8")))).encode("utf-8")
         self.packet.write_bytes(maximum)
         self.assertTrue(self.invoke("validate", "--packet", self.packet)["valid"])
         for case, content, message in (
@@ -879,8 +945,8 @@ class EngineTests(HandoffFixture):
             ("short section", self.packet_text(section2="Short"), "section 2 must have at least 10"),
             ("comment", valid + "\n<!-- fill this in -->", "unresolved HTML comments or placeholders"),
             ("placeholder", valid + "\n<TODO>", "unresolved HTML comments or placeholders"),
-            ("too small", "x" * 399, "400–16384 bytes"),
-            ("too large", valid.ljust(16385, "x"), "400–16384 bytes"),
+            ("too small", "x" * 399, "400–24576 bytes"),
+            ("too large", valid.ljust(24577, "x"), "400–24576 bytes"),
             ("missing working file", self.packet_text(section6=f"Open `{self.root / 'missing.py'}` now."),
              "Referenced path does not exist"),
             ("missing artifact", self.packet_text(section7=f"See [evidence]({self.root / 'missing.json'})."),
@@ -905,6 +971,82 @@ class EngineTests(HandoffFixture):
         result = self.invoke("validate", "--packet", self.packet, shim=True)
         self.assertTrue(result["valid"], result)
         self.assertEqual(result["referenced_paths"], [str(real_path)])
+
+    def test_packet_accepts_chinese_text_and_only_validates_local_concrete_paths(self):
+        workspace = self.root / "codex workspace"
+        workspace.mkdir()
+        spaced = workspace / "real.py"
+        spaced.touch()
+        bare = self.root / "plain.py"
+        bare.touch()
+        content = self.packet_text(
+            section3="中" * 6500,
+            section6=f'查看{bare}:7，确认 "{spaced}" 和 `{spaced}:12-34`。',
+            section7=f"参见 [artifact]({spaced.as_uri()}#L2-L3)。"
+                     f"忽略 {self.root}/runs/{{a,b}}/state.json、{self.root}/run*/out、"
+                     f"{self.root}/run?/out 和 {self.root}/<run>/out。"
+                     "远程在 /mnt/cpfs/run/state.json、ulanqab:/shared/result 和 user@host:/shared/result。"
+                     f"运行 `{self.root}/remote_dispatch.sh status --run-dir /tmp/not-local` 或 "
+                     "`bash ./remote_dispatch.sh status --run-dir /tmp/not-local`。",
+        )
+        self.packet.write_text(content, encoding="utf-8")
+        valid, errors, info = handoff.validate_handoff_packet(self.packet, environ=self.environ)
+        self.assertTrue(valid, errors)
+        self.assertGreater(info["size_bytes"], 20000)
+        self.assertLess(info["size_bytes"], 24576)
+        self.assertEqual(info["referenced_paths"], sorted(map(str, (bare, spaced))))
+
+        missing_home = Path.home() / "codex-handoff-missing" / "file.py"
+        for reference, roots in (
+            ("file:///mnt/cpfs/codex-handoff-missing", ()),
+            ("/mnt/cpfs/codex-handoff-missing/file.py", ("/mnt/cpfs/codex-handoff-missing",)),
+            (str(missing_home), ()),
+        ):
+            with self.subTest(reference=reference):
+                self.packet.write_text(self.packet_text(section6=f"Check `{reference}`."), encoding="utf-8")
+                valid, errors, _ = handoff.validate_handoff_packet(self.packet, workspaces=roots, environ=self.environ)
+                self.assertFalse(valid)
+                self.assertTrue(any("Referenced path does not exist" in error for error in errors), errors)
+
+    def test_secret_diagnostics_report_only_line_numbers_and_categories(self):
+        clean = self.packet_text()
+        first_line = clean.count("\n") + 2
+        for suffix, expected, leaked in (
+            ("Bearer fixture-token-123", f"line {first_line} (token/credential pattern)", "fixture-token-123"),
+            (MOCK_CSRF, f"line {first_line} (CSRF token)", MOCK_CSRF),
+            ("Authorization:\n  Basic YWJjZA==", f"line {first_line} (token/credential pattern)", "YWJjZA=="),
+        ):
+            with self.subTest(expected=expected):
+                self.packet.write_text(clean + "\n" + suffix, encoding="utf-8")
+                valid, errors, _ = handoff.validate_handoff_packet(self.packet, environ=self.environ)
+                self.assertFalse(valid)
+                self.assertIn("unredacted secret", errors[0])
+                self.assertIn(expected, errors[0])
+                self.assertNotIn(leaked, errors[0])
+
+    def test_handoff_parses_flat_and_nested_conversation_metadata(self):
+        attempt = "attempt:123456789abc"
+        tags = [attempt, "chain:existing-chain", "hop:2"]
+        for response in (
+            {"conversationMetadata": {"conversationId": "next", "tags": tags}},
+            {"conversationMetadata": {"conversationId": "next", "metadata": {"tags": tags}}},
+        ):
+            with self.subTest(response=response):
+                conversation = handoff._conversation(response)
+                self.assertEqual(handoff._chain_position(self.cid, conversation, {}), ("existing-chain", 2))
+                with mock.patch.object(handoff, "_rpc", return_value={"conversations": [response]}):
+                    self.assertEqual(handoff._reconcile_create(attempt, self.cid, self.environ), "next")
+
+    def test_non_git_bootstrap_uses_workspace_verification_and_preserves_step_three(self):
+        self.service()
+        for mode in ("pause", "auto"):
+            with self.subTest(mode=mode):
+                result = self.create("--dry-run", "--workspace", self.workspace, "--resume-mode", mode,
+                                     "--out-dir", self.root / mode)
+                prompt = Path(result["fallback_prompt_path"]).read_text(encoding="utf-8")
+                self.assertNotIn("git rev-parse HEAD", prompt)
+                self.assertNotIn("git status --short", prompt)
+                self.assertIn(f"\n2. 核对当前工作目录及第 9 节快照中记录的工作区路径。\n3. {mode}", prompt)
 
     def test_validate_and_create_reject_missing_path_references(self):
         missing_uri_path = self.root / "missing fixture.py"
@@ -968,7 +1110,7 @@ class EngineTests(HandoffFixture):
             tool_call("invoke_subagent", TypeName="Research"),
         ]))
         expected_activity = {
-            "remote_cmd_count": 2, "remote_turn_streak": 1,
+            "remote_cmd_count": 1, "remote_turn_streak": 1,
             "read_file_count": 1, "invoked_subagents": ["research"],
         }
         self.assertEqual(self.invoke("inspect")["effective_mode"], "propose")
@@ -1383,6 +1525,68 @@ class HookTests(HandoffFixture):
         self.assertTrue(message.startswith(f"[codex-context-handoff:{nudge}] "), message)
         for fragment in fragments:
             self.assertIn(fragment, message)
+
+    def test_compliant_read_slices_suppress_both_nudges_until_cumulative_threshold(self):
+        def slices(count, distinct, length=50):
+            return [tool_call("view_file", file_path=f"/project/file-{index % distinct}", limit=length)
+                    for index in range(count)]
+
+        self.write_transcript(planner(80000, calls=slices(6, 6)))
+        self.assertEqual(self.hook(), {})
+        self.write_transcript(planner(80000, calls=slices(12, 6)))
+        self.save_state(checkpoint_epoch=0, fired_nudges=["read_noise"], read_noise_l1_reads=6)
+        self.assertEqual(self.hook(), {})
+        for calls in (slices(8, 8), slices(6, 1, 200)):
+            self.save_state()
+            self.write_transcript(planner(80000, calls=calls))
+            message = self.message(self.hook())["systemMessage"]
+            self.assertIn("read_noise]", message)
+            self.assertIn("累计和跨文件", message)
+            self.assertNotIn("整文件 read_file", message)
+
+    def test_ls_rpc_backoff_is_address_scoped_and_cleared_on_success(self):
+        self.write_transcript(planner(100))
+        for failure in (HTTPError("http://127.0.0.1:1", 403, "Forbidden", {}, None),
+                        URLError(ConnectionRefusedError(errno.ECONNREFUSED, "fixture")),
+                        TimeoutError("fixture timeout"), PermissionError(errno.EPERM, "fixture")):
+            with self.subTest(failure=type(failure).__name__):
+                self.save_state()
+                self.environ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:1"
+                with mock.patch("codex_orch.context_hook.build_opener") as opener, \
+                        mock.patch("codex_orch.context_hook.time.time", return_value=1000) as clock:
+                    rpc = opener.return_value.open
+                    rpc.side_effect = [failure, failure, io.BytesIO(b'{"conversationMetadata":{"id":"fixture"}}')]
+                    self.assertEqual(self.hook(), {})
+                    self.assertEqual(self.state()["ls_rpc_unavailable_until"], 1300)
+                    self.assertEqual(self.state()["ls_rpc_unavailable_address"], "http://127.0.0.1:1")
+                    self.environ["ANTIGRAVITY_LS_ADDRESS"] = "http://127.0.0.1:1/prefix"
+                    self.assertEqual(self.hook(), {})
+                    self.assertEqual(rpc.call_count, 1)
+                    clock.return_value = 1300
+                    self.assertEqual(self.hook(), {})
+                    self.assertEqual(rpc.call_count, 2)
+                    self.assertEqual(self.state()["ls_rpc_unavailable_until"], 1600)
+                    self.environ["ANTIGRAVITY_LS_ADDRESS"] = "https://127.0.0.1:2"
+                    self.assertEqual(self.hook(), {})
+                    self.assertEqual(rpc.call_count, 3)
+                    state = self.state()
+                    self.assertTrue(state["is_root"])
+                    self.assertNotIn("ls_rpc_unavailable_until", state)
+                    self.assertNotIn("ls_rpc_unavailable_address", state)
+
+    def test_ls_rpc_redirect_and_malformed_json_retry_without_backoff(self):
+        self.write_transcript(planner(100))
+        self.environ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:1"
+        with mock.patch("codex_orch.context_hook.build_opener") as opener:
+            rpc = opener.return_value.open
+            rpc.side_effect = [HTTPError("http://127.0.0.1:1", 302, "Redirect", {}, None),
+                               io.BytesIO(b"malformed"), io.BytesIO(b'{"conversationId":"fixture"}')]
+            for _ in range(2):
+                self.assertEqual(self.hook(), {})
+                self.assertNotIn("ls_rpc_unavailable_until", self.state())
+            self.assertEqual(self.hook(), {})
+            self.assertEqual(rpc.call_count, 3)
+            self.assertTrue(self.state()["is_root"])
 
     def test_remote_noise_by_count_or_streak_once_per_checkpoint(self):
         remote_turn = self.noise_plan(remote=1)

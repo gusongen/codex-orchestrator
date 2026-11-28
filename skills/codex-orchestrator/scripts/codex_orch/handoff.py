@@ -26,25 +26,35 @@ from .context_telemetry import (
     save_conversation_state,
     update_conversation_state,
 )
-from .env import build_child_env, ensure_private_dir, plugin_data_dir, redact_secrets
+from .env import build_child_env, ensure_private_dir, plugin_data_dir, redact_secrets, secret_pattern_offsets
 from .remote.models import TERMINAL_TASK_STATES
 
 _HANDOFFS = Path("/tmp/codex-orchestrator/handoffs")
 _SERVICE = "product.v1.ConversationService"
 _TIERS = ("pro", "flash", "flash_lite")
 _MIN_PACKET_BYTES = 400
-_MAX_PACKET_BYTES = 16384
+_MAX_PACKET_BYTES = 24576
 _SECTIONS = re.compile(r"^##[ \t]+(?:(\d+)\.[ \t]+)?[^\n]*", re.MULTILINE)
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _PATH_SUFFIX = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$")
-_LOCAL_PATH = r"(?:file://(?=/)|~(?=/))?/(?!/)"
+_LOCAL_PATH = r"(?:file://(?=/)|~(?=/)|[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.-]+)?:)?/(?!/)"
+_CJK_PUNCTUATION = "，。；：、（）【】《》“”‘’！？"
+_TRAILING_PUNCTUATION = _CJK_PUNCTUATION + ".,;:!)]\"'"
+_PATH_TEMPLATE = re.compile(r"\{[^{}]*,[^{}]*\}|[*?]|<[^<>]+>")
 _PATH_REFERENCE = re.compile(
     r"\[[^\]\n]*\]\((?:<(" + _LOCAL_PATH + r"[^>\n]+)>|("
     + _LOCAL_PATH + r"(?:[^()\n]|\([^()\n]*\))+))\)"
-    r"|`(" + _LOCAL_PATH + r"[^`\n]+)`"
-    r"|(?<![\w.:/\\~?=&%#@-])(" + _LOCAL_PATH + r"[^\s`<>\[\](),;:]+"
+    r"|`([^`\n]+)`"
+    r'|"(' + _LOCAL_PATH + r'[^"\n]+)"'
+    r"|(?<![A-Za-z0-9_.:/\\~?=&%#@-])(" + _LOCAL_PATH
+    + r"(?:\{[^{}\s]*,[^{}\s]*\}|<[^<>\s]+>|[^\s`<>\"\[\](),;:" + _CJK_PUNCTUATION + r"])+"
     r"(?::\d+(?:-\d+)?)?)"
 )
+_PATH_START = re.compile(_LOCAL_PATH)
+_REMOTE_PREFIXES = ("/mnt/", "/root/", "/home/", "/data/", "/opt/conda/", "/workspace/")
+_HOST_PATH = re.compile(r"^[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.-]+)?:/")
+_COMMAND_ARGS = re.compile(r"\s-(?:-\S*|\w)|\s(?:[;&|<>]|\$\()|\s(?:/|~/)")
+
 _ARTIFACTS = ("summary.json", "parallel-summary.json", "verification.json",
               "changes.patch", "spec.md", "contract.md", "corpus")
 _ID = re.compile(r"[A-Za-z0-9_.-]+")
@@ -152,18 +162,42 @@ def _workspace_errors(workspace):
     return errors
 
 
-def _referenced_paths(text):
+def _referenced_paths(text, workspaces=()):
+    local_roots = (Path.home(), *(Path(os.path.abspath(Path(root).expanduser())) for root in workspaces))
     for match in _PATH_REFERENCE.finditer(text):
-        angle, linked, quoted, bare = match.groups()
-        path = bare.rstrip(".!?*\"'") if bare else (angle or linked or quoted).strip()
-        path = _PATH_SUFFIX.sub("", path)
-        if path.startswith("file://"):
-            path = unquote(path[len("file://"):])
-        elif path.startswith("/"):
-            first_segment, _, remainder = path[1:].partition("/")
-            if not remainder.strip("/") or any(char.isspace() for char in first_segment):
+        angle, linked, backticked, quoted, bare = match.groups()
+        reference = (angle or linked or backticked or quoted or bare).strip()
+        if not _PATH_START.match(reference):
+            continue
+        if bare:
+            reference = reference.rstrip(_TRAILING_PUNCTUATION)
+        reference = _PATH_SUFFIX.sub("", reference)
+        explicit_uri = reference.startswith("file://")
+        host_path = _HOST_PATH.match(reference) if not explicit_uri else None
+        if host_path:
+            reference = reference[host_path.end() - 1:]
+        if explicit_uri:
+            reference = unquote(reference[len("file://"):])
+        if _PATH_TEMPLATE.search(reference):
+            continue
+
+        path = Path(reference).expanduser()
+        if not explicit_uri and reference.startswith("/"):
+            _, _, remainder = reference[1:].partition("/")
+            if not remainder.strip("/") and (bare or not any(char.isspace() for char in reference)):
                 continue
-        yield Path(path).expanduser()
+            if (host_path or reference.startswith(_REMOTE_PREFIXES)) and not any(
+                Path(os.path.abspath(path)).is_relative_to(root) for root in local_roots
+            ):
+                continue
+        if backticked and any(char.isspace() for char in reference) and not path.exists():
+            command, *arguments = reference.split(maxsplit=1)
+            if arguments and (_COMMAND_ARGS.search(reference)
+                              or re.search(r"\.(?:sh|py|bash|zsh|pl)$", command)
+                              or os.access(Path(command).expanduser(), os.X_OK)
+                              and Path(command).expanduser().is_file()):
+                continue
+        yield path
 
 
 def _validate_packet(packet_path, workspaces, environ):
@@ -183,8 +217,19 @@ def _validate_packet(packet_path, workspaces, environ):
     if "<!--" in text or re.search(r"<(?:REPLACE_ME|TODO)>", text, re.IGNORECASE):
         errors.append("Packet contains unresolved HTML comments or placeholders")
     token = environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
-    if redact_secrets(text) != text or (len(token) >= 8 and token in text):
-        errors.append("Packet contains an unredacted secret")
+    redacted = redact_secrets(text)
+    token_offsets = [match.start() for match in re.finditer(re.escape(token), text)] if token else []
+    has_secret = redacted != text or bool(token_offsets)
+    if has_secret:
+        pattern_offsets = list(secret_pattern_offsets(text))
+        if redacted != text and not pattern_offsets:
+            start = next((i for i, pair in enumerate(zip(text, redacted)) if pair[0] != pair[1]),
+                         min(len(text), len(redacted)))
+            pattern_offsets.append(start)
+        locations = {(text.count("\n", 0, offset) + 1, "token/credential pattern") for offset in pattern_offsets}
+        locations.update((text.count("\n", 0, offset) + 1, "CSRF token") for offset in token_offsets)
+        diagnostics = ", ".join(f"line {number} ({rule})" for number, rule in sorted(locations))
+        errors.append("Packet contains an unredacted secret: " + diagnostics)
 
     # Ignore headings and references embedded in comments when checking content.
     clean = _COMMENT.sub("", text)
@@ -206,7 +251,10 @@ def _validate_packet(packet_path, workspaces, environ):
         elif len(sections[number]) < 10:
             errors.append(f"Packet section {number} must have at least 10 characters of content")
 
-    paths = sorted(set(_referenced_paths(sections.get("6", "") + "\n" + sections.get("7", ""))))
+    if has_secret:
+        return errors, info, text
+    references = sections.get("6", "") + "\n" + sections.get("7", "")
+    paths = sorted(set(_referenced_paths(references, workspaces)))
     info["referenced_paths"] = [str(path) for path in paths]
     for path in paths:
         if not path.exists():
@@ -353,14 +401,17 @@ def _dispatch_json(path):
 
 
 def collect_dispatch_runs_snapshot(
-    *, dispatch_run_dirs: Sequence[str | Path] = (), app_data_dir: str = "",
+    *, dispatch_run_dirs: Sequence[str | Path] = (), app_data_dir: str | Path = "",
     environ: Mapping[str, str] | None = None, max_entries: int = 8,
 ) -> list[dict]:
     env = os.environ if environ is None else environ
     entries = {}
-    if env.get("PLUGIN_DATA") or app_data_dir or env.get("ANTIGRAVITY_APP_DATA_DIR"):
-        context = {**env, "ANTIGRAVITY_APP_DATA_DIR": app_data_dir} if app_data_dir else env
-        registry = _dispatch_json(plugin_data_dir(context) / "dispatch_runs.json")
+    if app_data_dir:
+        env = {**env, "ANTIGRAVITY_APP_DATA_DIR": os.fspath(app_data_dir)}
+    if any(env.get(key, "").strip() for key in (
+        "CODEX_ORCH_PLUGIN_DATA", "PLUGIN_DATA", "ANTIGRAVITY_APP_DATA_DIR",
+    )):
+        registry = _dispatch_json(plugin_data_dir(env) / "dispatch_runs.json")
         for entry in _object(registry.get("runs")).values():
             if isinstance(entry, dict) and isinstance(entry.get("run_dir"), str) and entry["run_dir"]:
                 try:
@@ -469,7 +520,7 @@ def normalize_handoff_title(raw_title: str, hop_index: int) -> str:
 
 def build_bootstrap_prompt(*, packet_path: Path, manifest_path: Path, prev_conversation_id: str,
                            prev_transcript_path: str, chain_id: str, hop_index: int,
-                           max_hops: int, resume_mode: str) -> str:
+                           max_hops: int, resume_mode: str, has_git_workspace: bool = True) -> str:
     if resume_mode == "auto":
         action = (
             "auto：遵守第 1 节约束，立即执行第 2 节的 Immediate Next Atomic Action，无需重复确认；"
@@ -477,6 +528,10 @@ def build_bootstrap_prompt(*, packet_path: Path, manifest_path: Path, prev_conve
         )
     else:
         action = "pause：用不超过 5 行中文确认就绪状态并说明第 8 节待决事项，然后等待用户确认。"
+    verification = (
+        "在 3 秒内运行 `git rev-parse HEAD` 和 `git status --short`，与第 9 节快照核对。"
+        if has_git_workspace else "核对当前工作目录及第 9 节快照中记录的工作区路径。"
+    )
     return (
         f"[Codex Orchestrator Session Handoff — Chain {chain_id} · Hop {hop_index}/{max_hops}]\n"
         f"上一会话：conversation://{prev_conversation_id}\n\n"
@@ -485,7 +540,7 @@ def build_bootstrap_prompt(*, packet_path: Path, manifest_path: Path, prev_conve
         "若第 1 轮只需 1–2 个片段，必须用 `StartLine`/`EndLine` 限定范围，或用 `rg`/`python3` 提取。"
         '若需理解 >= 3 个代码或数据文件，第 1 轮必须并行派发内置 `research` 子代理（`invoke_subagent(TypeName="research")`）。'
         f"只在需要时查询 `{prev_transcript_path or '上一会话 transcript（路径未记录）'}` 的相关片段。\n"
-        "2. 在 3 秒内运行 `git rev-parse HEAD` 和 `git status --short`，与第 9 节快照核对。\n"
+        f"2. {verification}\n"
         f"3. {action}\n"
         + json.dumps({"prev_conversation_id": prev_conversation_id,
                       "prev_transcript_path": prev_transcript_path, "chain_id": chain_id,
@@ -541,7 +596,7 @@ def _rpc(method, payload, environ):
 
 
 def _conversation(response):
-    conversation = response.get("conversation", response)
+    conversation = response.get("conversationMetadata", response.get("conversation", response))
     if not isinstance(conversation, dict) or not conversation:
         raise ValueError("Invalid ConversationService conversation")
     return conversation
@@ -552,7 +607,7 @@ def _object(value):
 
 
 def _chain_position(cid, source, state):
-    position = chain_position_from_tags(_object(source.get("metadata")).get("tags"))
+    position = chain_position_from_tags(_object(source.get("metadata")).get("tags", source.get("tags")))
     saved_chain = state.get("chain_id")
     saved_hop = state.get("hop_index")
     chain = position.get("chain_id", saved_chain if _safe_id(saved_chain) else cid[:8] or "manual")
@@ -580,7 +635,10 @@ def _reconcile_create(attempt_tag, cid, environ):
     conversations = result.get("conversations")
     if isinstance(conversations, list):
         for row in conversations:
-            conversation = _object(_object(row).get("conversation", row))
+            try:
+                conversation = _conversation(_object(row))
+            except ValueError:
+                continue
             tags = _object(conversation.get("metadata")).get("tags", conversation.get("tags"))
             if tags is not None and (not isinstance(tags, list) or attempt_tag not in tags):
                 continue
@@ -775,6 +833,7 @@ def _create(args, environ, packet_text, cid):
         packet_path=packet_path, manifest_path=manifest_path, prev_conversation_id=cid,
         prev_transcript_path=transcript, chain_id=chain, hop_index=hop, max_hops=max_hops,
         resume_mode=args.resume_mode,
+        has_git_workspace=any(w.get("is_git_repo") for w in snapshot["workspaces"]),
     ), environ)
     receipt = dict(manifest, receipt_path=str(receipt_path), model_used=model, model_fallback_applied=False)
     if args.dry_run:

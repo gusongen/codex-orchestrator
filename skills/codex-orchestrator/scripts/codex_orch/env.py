@@ -3,7 +3,7 @@ from __future__ import annotations
 import errno
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 
@@ -12,6 +12,9 @@ _PRESERVED_KEYS = frozenset("""
     SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE
     HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
     GIT_CEILING_DIRECTORIES GIT_TERMINAL_PROMPT
+    CONDA_PREFIX CONDA_DEFAULT_ENV CONDA_EXE VIRTUAL_ENV
+    CUDA_VISIBLE_DEVICES PPU_VISIBLE_DEVICES OMP_NUM_THREADS OPENBLAS_NUM_THREADS MKL_NUM_THREADS
+    HF_HOME TORCH_HOME
     OPENAI_API_KEY OPENAI_BASE_URL OPENAI_ORG_ID OPENAI_PROJECT OPENAI_API_BASE
 """.split())
 _PRESERVED_PREFIXES = ("LC_", "XDG_", "PYTHON", "CODEX_", "TEST_CODEX_")
@@ -34,10 +37,23 @@ def plugin_data_dir(
     environ: Mapping[str, str] | None = None, *, fallback_subdir: str = "plugin-data",
 ) -> Path:
     env = os.environ if environ is None else environ
-    if env.get("PLUGIN_DATA"):
-        return Path(env["PLUGIN_DATA"]).expanduser()
-    if env.get("ANTIGRAVITY_APP_DATA_DIR"):
-        return Path(env["ANTIGRAVITY_APP_DATA_DIR"]).expanduser() / "plugin_data" / "codex-orchestrator"
+    override = env.get("CODEX_ORCH_PLUGIN_DATA", "").strip()
+    if override:
+        return Path(override).expanduser()
+    plugin_data = env.get("PLUGIN_DATA", "").strip()
+    if plugin_data:
+        candidate = Path(plugin_data).expanduser()
+        if candidate.name == "codex-orchestrator":
+            return candidate
+    app_data = env.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if app_data:
+        return Path(app_data).expanduser() / "plugin_data" / "codex-orchestrator"
+    explicit_home = env.get("HOME", "").strip()
+    home = Path.home() if environ is None else (Path(explicit_home).expanduser() if explicit_home else None)
+    if home is not None:
+        antigravity = home / ".gemini" / "antigravity"
+        if antigravity.is_dir():
+            return antigravity / "plugin_data" / "codex-orchestrator"
     return Path("/tmp/codex-orchestrator") / fallback_subdir
 
 
@@ -74,3 +90,11 @@ def build_child_env(
 
 def redact_secrets(text: str) -> str:
     return _SECRET.sub("[REDACTED]", _URL_CREDENTIALS.sub("://[REDACTED]@", text))
+
+
+
+def secret_pattern_offsets(text: str) -> Iterator[int]:
+    """Yield only the starting offsets of credential patterns, without exposing their values."""
+    for pattern in (_SECRET, _URL_CREDENTIALS):
+        for match in pattern.finditer(text):
+            yield match.start()

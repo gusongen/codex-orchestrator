@@ -22,6 +22,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "allow_shell_errors": {
+          "type": "boolean"
+        },
         "priority": {
           "type": "integer"
         },
@@ -194,6 +197,9 @@
         ],
         "additionalProperties": false,
         "properties": {
+          "allow_shell_errors": {
+            "type": "boolean"
+          },
           "id": {
             "type": "string",
             "description": "A manifest task ID."

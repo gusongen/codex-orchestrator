@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TypeVar
 
-from .env import ensure_private_dir
+from .env import ensure_private_dir, plugin_data_dir
 
 T = TypeVar("T")
 _SUBAGENT_BOOTSTRAP_RE = re.compile(r"\[Message\]\s+timestamp=\S+\s+sender=([A-Za-z0-9_.-]+)\b")
@@ -49,6 +49,8 @@ class TranscriptTelemetry:
     last_turn_delta_tokens: int = 0
     last_turn_had_read_file: bool = False
     reads_since_last_research: int = 0
+    read_file_distinct_count: int = 0
+    read_file_over_200_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -131,6 +133,20 @@ _CONTAINER_VALUE_OPTIONS = {
     )),
 }
 
+_RSYNC_VALUE_OPTIONS = frozenset("""
+    --address --backup-dir --block-size --bwlimit --checksum-choice --chmod --chown
+    --compare-dest --compress-choice --compress-level --contimeout --copy-as --copy-dest
+    --debug --exclude --exclude-from --files-from --filter --groupmap --iconv --include
+    --include-from --info --link-dest --log-file --log-file-format --max-alloc --max-delete
+    --max-size --min-size --modify-window --out-format --outbuf --partial-dir
+    --password-file --port --protocol --read-batch --remote-option --rsync-path --skip-compress
+    --sockopts --stderr --stop-after --stop-at --suffix --temp-dir --timeout --usermap
+    --write-batch --only-write-batch
+""".split())
+_RSYNC_SHORT_VALUE_OPTION = re.compile(r"^-[A-Za-z]*?([BefMT@])(.*)$")
+_RSYNC_REMOTE_PATH = re.compile(r"^(?:[^/@:\s]+@)?(?:[\w.-]+|\[[0-9a-fA-F:]+\]):")
+_RSYNC_SSH = re.compile(r"(?:^|[ /])ssh(?:\s|$)")
+
 
 def _shell_segments(cmd: str) -> Iterator[list[str]]:
     lexer = shlex.shlex(cmd, posix=True, punctuation_chars=_SHELL_SEPARATORS)
@@ -188,8 +204,10 @@ def _is_remote_segment(words: list[str]) -> bool:
             continue
 
         # Orchestrator helpers and shells running scripts are outside this command allowlist.
-        if head in ("ssh", "scp", "rsync", "sbatch", "squeue"):
+        if head in ("ssh", "scp", "sbatch", "squeue", "ossutil", "hz_dlc", "dlc", "srun", "scancel"):
             return True
+        if head == "rsync":
+            return _is_remote_rsync(words[index:])
         if head in _CONTAINER_VALUE_OPTIONS:
             index = _skip_options(words, index, _CONTAINER_VALUE_OPTIONS[head])
             return index < len(words) and words[index] == "exec"
@@ -197,13 +215,34 @@ def _is_remote_segment(words: list[str]) -> bool:
     return False
 
 
+def _is_remote_rsync(args: list[str]) -> bool:
+    options = True
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if options and arg == "--":
+            options = False
+        elif options and arg.startswith("-"):
+            option, _, value = arg.partition("=")
+            short_option = _RSYNC_SHORT_VALUE_OPTION.match(arg)
+            if short_option:
+                option, value = short_option.groups()
+            if option in ("e", "--rsh") or short_option or option in _RSYNC_VALUE_OPTIONS:
+                if not value and "=" not in arg and index < len(args):
+                    value = args[index]
+                    index += 1
+                if option in ("e", "--rsh") and _RSYNC_SSH.search(value):
+                    return True
+        elif arg.startswith("rsync://") or _RSYNC_REMOTE_PATH.match(arg):
+            return True
+    return False
+
+
 def _is_remote_tool_call(name: str, args: Mapping[str, object]) -> bool:
     if name == "run_command":
         cmd = _unquote_tool_arg(args.get("CommandLine", args.get("command", "")))
         return any(_is_remote_segment(segment) for segment in _shell_segments(cmd))
-    if name == "manage_task":
-        action = _unquote_tool_arg(args.get("Action", args.get("action", ""))).strip().lower()
-        return action == "status"
     return False
 
 
@@ -241,14 +280,18 @@ def _read_line_arg(args: Mapping[str, object], *keys: str) -> int | None:
     return None
 
 
-def _read_size_estimate(path: str, args: Mapping[str, object]) -> tuple[bool, int]:
+def _read_span(args: Mapping[str, object]) -> int | None:
     end = _read_line_arg(args, "EndLine", "end_line")
-    limit = _read_line_arg(args, "limit")
     if end is not None:
         start = _read_line_arg(args, "StartLine", "start_line", "offset")
-        return False, max(1, end - (1 if start is None else start) + 1) * 60
-    if limit is not None:
-        return False, max(1, limit) * 60
+        return end - (1 if start is None else start) + 1
+    return _read_line_arg(args, "limit")
+
+
+def _read_size_estimate(path: str, args: Mapping[str, object]) -> tuple[bool, int]:
+    span = _read_span(args)
+    if span is not None:
+        return False, max(1, span) * 60
     try:
         if os.path.isfile(path):
             return True, os.path.getsize(path)
@@ -292,6 +335,22 @@ def _payload_marks_child(payload: Mapping[str, object], cid: str) -> bool:
     return False
 
 
+def is_child_payload(payload: Mapping[str, object]) -> bool:
+    cid = payload.get("conversationId") or payload.get("conversation_id") or ""
+    if _payload_marks_child(payload, cid):
+        return True
+    transcript = payload.get("transcriptPath") or payload.get("transcript_path")
+    if isinstance(transcript, str) and os.path.isfile(transcript):
+        try:
+            with open(transcript, "rb") as stream:
+                for line in stream:
+                    if line.strip():
+                        return _is_subagent_bootstrap_row(_parse_transcript_row(line) or {})
+        except (OSError, ValueError):
+            pass
+    return False
+
+
 def read_transcript_telemetry(
     transcript_path: str | Path | None, *, tail_bytes: int = 262144
 ) -> TranscriptTelemetry:
@@ -307,6 +366,7 @@ def read_transcript_telemetry(
     plugin_doc_read_count = reads_since_last_research = last_turn_delta_tokens = 0
     last_turn_had_read_file = prev_turn_had_read_file = False
     prev_active_tokens = None
+    read_file_over_200_count = 0
     seen_read_paths: set[str] = set()
     invoked_subagents: dict[str, None] = {}
     is_subagent = False
@@ -319,6 +379,7 @@ def read_transcript_telemetry(
     def commit_pending_calls() -> None:
         nonlocal remote_cmd_count, remote_turn_streak, read_file_count, reads_since_last_research
         nonlocal read_file_duplicate_count, read_file_unbounded_count, read_file_est_bytes
+        nonlocal read_file_over_200_count
         nonlocal plugin_doc_read_count, prev_turn_had_read_file
         turn_has_tools = turn_has_remote = False
         for pos, call in enumerate(pending_calls):
@@ -332,7 +393,7 @@ def read_transcript_telemetry(
             if _is_remote_tool_call(call_name, args):
                 remote_cmd_count += 1
                 turn_has_remote = True
-            elif call_name == "read_file" and pos not in errored_indices:
+            elif call_name in ("read_file", "view_file") and pos not in errored_indices:
                 read_path = _read_path(args)
                 if _is_plugin_doc_path(read_path):
                     plugin_doc_read_count += 1
@@ -344,6 +405,7 @@ def read_transcript_telemetry(
                         read_file_duplicate_count += read_path in seen_read_paths
                         seen_read_paths.add(read_path)
                     unbounded, estimated_bytes = _read_size_estimate(read_path, args)
+                    read_file_over_200_count += (_read_span(args) or 0) > 200
                     read_file_unbounded_count += unbounded
                     read_file_est_bytes += estimated_bytes
             elif call_name == "invoke_subagent":
@@ -408,6 +470,7 @@ def read_transcript_telemetry(
                         last_turn_had_read_file = prev_turn_had_read_file = False
                         prev_active_tokens = None
                         seen_read_paths.clear()
+                        read_file_over_200_count = 0
                         invoked_subagents.clear()
                     index = row.get("step_index", row.get("stepIndex", row.get("index")))
                     if in_tail and type(index) is int:
@@ -431,7 +494,7 @@ def read_transcript_telemetry(
                             continue
                         pending_calls = tool_calls
                         pending_has_read = any(
-                            isinstance(call, dict) and call.get("name") == "read_file"
+                            isinstance(call, dict) and call.get("name") in ("read_file", "view_file")
                             for call in pending_calls
                         )
                     elif (pending_has_read and kind == "GENERIC"
@@ -479,6 +542,8 @@ def read_transcript_telemetry(
         last_turn_delta_tokens=last_turn_delta_tokens,
         last_turn_had_read_file=last_turn_had_read_file,
         reads_since_last_research=reads_since_last_research,
+        read_file_distinct_count=len(seen_read_paths),
+        read_file_over_200_count=read_file_over_200_count,
     )
 
 
@@ -539,15 +604,9 @@ def evaluate_context_band(
 
 
 def handoff_state_dir(environ: Mapping[str, str] | None = None, *, create: bool = True) -> Path:
-    source = os.environ if environ is None else environ
-    plugin_data = source.get("PLUGIN_DATA", "").strip()
-    app_data = source.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
-    if plugin_data:
-        path = Path(plugin_data).expanduser() / "handoff_state"
-    elif app_data:
-        path = Path(app_data).expanduser() / "plugin_data" / "codex-orchestrator" / "handoff_state"
-    else:
-        path = Path("/tmp/codex-orchestrator/handoff-state")
+    fallback = Path("/tmp/codex-orchestrator/handoff-state")
+    plugin_data = plugin_data_dir(environ, fallback_subdir=fallback.name)
+    path = fallback if plugin_data == fallback else plugin_data / "handoff_state"
     if create:
         return ensure_private_dir(path)
     info = path.lstat()

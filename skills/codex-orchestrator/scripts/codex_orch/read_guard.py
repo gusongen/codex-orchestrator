@@ -5,13 +5,10 @@ import os
 import re
 import sys
 
-from .context_telemetry import (
-    _is_subagent_bootstrap_row,
-    _parse_transcript_row,
-    _payload_marks_child,
-    _read_line_arg,
-    _read_path,
-)
+from itertools import islice
+from pathlib import Path
+
+from .context_telemetry import _read_line_arg, _read_path, is_child_payload
 
 SKIP_READ_GUARD_RE = re.compile(
     r"全文读取|完整读取|直接读全文|跳过读文件护栏|read\s+full|skip\s+read\s+guard|"
@@ -26,6 +23,8 @@ _BINARY_EXTENSIONS = frozenset("""
 """.split())
 _DISABLED_VALUES = {"0", "off", "false", "no"}
 _LINE_COUNT_MAX_BYTES = 2 * 1024 * 1024
+_SHORT_FILE_MAX_BYTES = 65536
+_MAX_SLICE_BYTES = 32768
 
 
 def _positive_env_int(environ, name, default):
@@ -36,17 +35,20 @@ def _positive_env_int(environ, name, default):
     return value if value > 0 else default
 
 
-def _is_child(payload):
-    cid = payload.get("conversationId") or payload.get("conversation_id") or ""
-    if _payload_marks_child(payload, cid):
-        return True
-    transcript = payload.get("transcriptPath") or payload.get("transcript_path")
-    if isinstance(transcript, str) and os.path.isfile(transcript):
-        with open(transcript, "rb") as stream:
-            for line in stream:
-                if line.strip():
-                    return _is_subagent_bootstrap_row(_parse_transcript_row(line) or {})
-    return False
+def _is_exempt_path(path, environ):
+    real_path = Path(os.path.realpath(path))
+    normalized = Path(path).absolute()
+    gemini = Path(environ.get("HOME") or Path.home()).expanduser() / ".gemini"
+    roots = ["/tmp/codex-orchestrator", "/private/tmp/codex-orchestrator"]
+    for candidate, base in ((normalized, gemini), (real_path, gemini.resolve())):
+        if candidate.is_relative_to(base):
+            parts = candidate.relative_to(base).parts
+            if len(parts) >= 2 and parts[1] == "brain":
+                roots.append(base / parts[0] / "brain")
+    app_data = environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if app_data:
+        roots.append(Path(app_data).expanduser() / "brain")
+    return any(real_path.is_relative_to(os.path.realpath(root)) for root in roots)
 
 
 def evaluate_read_guard(payload, *, environ=None):
@@ -70,40 +72,60 @@ def evaluate_read_guard(payload, *, environ=None):
         user_input = payload.get("lastUserInput") or payload.get("last_user_input")
         if isinstance(user_input, str) and SKIP_READ_GUARD_RE.search(user_input):
             return allow
-        if _is_child(payload):
+        if is_child_payload(payload):
             return allow
         path = _read_path(args)
-        if "/handoff/" in path or path.endswith("/handoff"):
+        if "/handoff/" in path or path.endswith("/handoff") or _is_exempt_path(path, source):
             return allow
         if os.path.splitext(path)[1].lower() in _BINARY_EXTENSIONS:
             return allow
         if (_read_line_arg(args, "ByteOffset", "byte_offset") or 0) > 0:
             return allow
 
-        max_span = _positive_env_int(source, "CODEX_READ_GUARD_MAX_SPAN_LINES", 450)
-        start = _read_line_arg(args, "StartLine", "start_line", "offset")
-        start = 1 if start is None else start
-        end = _read_line_arg(args, "EndLine", "end_line")
-        limit = _read_line_arg(args, "limit")
-        if 0 < (limit or 0) <= max_span or (end is not None and 0 < end - start + 1 <= max_span):
-            return allow
-
-        max_bytes = _positive_env_int(source, "CODEX_READ_GUARD_MAX_BYTES", 20480)
         if not os.path.isfile(path):
             return allow
         size = os.path.getsize(path)
-        if size <= max_bytes:
+        max_span = _positive_env_int(source, "CODEX_READ_GUARD_MAX_SPAN_LINES", 450)
+        max_bytes = _positive_env_int(source, "CODEX_READ_GUARD_MAX_BYTES", 20480)
+        max_slice = _positive_env_int(source, "CODEX_READ_GUARD_MAX_SLICE_BYTES", _MAX_SLICE_BYTES)
+        start = _read_line_arg(args, "StartLine", "start_line", "offset")
+        start = max(1, start if start is not None else 1)
+        end = _read_line_arg(args, "EndLine", "end_line")
+        limit = _read_line_arg(args, "limit")
+        if end is None and limit is not None:
+            end = start + limit - 1
+        bounded = end is not None and 0 < end - start + 1 <= max_span
+        if bounded and size <= max_slice:
+            return allow
+        if not bounded and size <= max_bytes:
             return allow
 
         line_count = ""
-        with open(path, "rb") as stream:
-            if size <= _LINE_COUNT_MAX_BYTES:
-                try:
-                    line_count = f"，{sum(1 for _ in stream):,} 行"
-                except OSError:
-                    pass
+        slice_reason = ""
+        if size <= _LINE_COUNT_MAX_BYTES:
+            with open(path, "rb") as stream:
+                if bounded:
+                    slice_bytes = 0
+                    for line in islice(stream, start - 1, end):
+                        slice_bytes += len(line)
+                        if slice_bytes > max_slice:
+                            break
+                    else:
+                        return allow
+                    slice_reason = f"所选片段超过 {max_slice:,} 字节。"
+                else:
+                    count = longest = 0
+                    for line in stream:
+                        count += 1
+                        longest = max(longest, len(line))
+                    line_count = f"，{count:,} 行"
+                    if (size <= _SHORT_FILE_MAX_BYTES and count <= min(max_span, 200)
+                            and longest <= 1024 and size <= max(max_bytes, count * 512)):
+                        return allow
+        elif bounded:
+            slice_reason = f"无法确认所选片段不超过 {max_slice:,} 字节。"
         reason = (
-            f"`{os.path.basename(path)}` 大小为 {size / 1024:.1f} KB{line_count}。"
+            f"`{os.path.basename(path)}` 大小为 {size / 1024:.1f} KB{line_count}。{slice_reason}"
             f"请用 StartLine/EndLine 限定范围（单次 <= {max_span} 行），"
             "或用 rg 或简短的 python3 命令提取所需片段或统计摘要。"
             '若需系统理解多个文件或大模块，请直接委派内置 research 子代理（invoke_subagent(TypeName="research")）。'

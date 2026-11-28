@@ -95,7 +95,7 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertIsInstance(plugin, dict)
         self.assertEqual(plugin["name"], "codex-orchestrator")
         self.assertEqual(plugin["displayName"], "Codex Orchestrator")
-        self.assertEqual(plugin["version"], "4.0.0")
+        self.assertEqual(plugin["version"], "4.0.1")
         self.assertEqual(json.loads(PROFILES.read_text(encoding="utf-8"))["version"], plugin["version"])
         self.assertEqual(plugin["logo"], "assets/logo.svg")
         self.assertTrue((ROOT / plugin["logo"]).is_file())
@@ -353,7 +353,7 @@ class AntigravityPluginTests(unittest.TestCase):
                 "深度调研 / 红队辩论 / 实验核查",
             ),
             RULES: ("Communication Charter v3.2", "Dynamic Structure Routing", charter.name),
-            ROOT / "README.md": ("v4.0.0", "Communication Charter v3.2", charter.name),
+            ROOT / "README.md": ("v4.0.1", "Communication Charter v3.2", charter.name),
             SKILLS / "codex-orchestrator" / "SKILL.md": ("Communication Charter v3.2", charter.name),
             SKILLS / "impl" / "SKILL.md": ("Communication Charter v3.2", "lightweight route", charter.name),
             SKILLS / "review" / "SKILL.md": ("Communication Charter v3.2", "review", charter.name),
@@ -446,7 +446,7 @@ class AntigravityPluginTests(unittest.TestCase):
                 tool_call("write_file", "/tmp/codex-orchestrator/test/helper.py"),
                 "allow",
             ),
-            ("outside temp", tool_call("write_file", "/tmp/outside.py"), "deny"),
+            ("outside temp", tool_call("write_file", "/tmp/outside.py"), "allow"),
             ("outside macOS temp", tool_call("write_file", "/var/folders/xx/outside.py"), "deny"),
             ("code in .gemini", tool_call("write_file", "/workspace/.gemini/evil.py"), "deny"),
             (
@@ -503,6 +503,107 @@ class AntigravityPluginTests(unittest.TestCase):
                 self.assertEqual(response["decision"], decision)
                 if decision == "deny":
                     self.assertRegex(response["reason"], r"run_codex\.sh implement.*codex-worker")
+
+
+    def test_read_guard_bounds_bytes_and_exempts_only_configured_roots(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch.read_guard import evaluate_read_guard
+
+        def decision(path, env=None, **args):
+            payload = {"toolCall": {"name": "read_file", "args": {"Path": str(path), **args}}}
+            return evaluate_read_guard(payload, environ=env or {})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            chinese = root / "notes.md"
+            chinese.write_text(("中" * 63 + "\n") * 150, encoding="utf-8")
+            self.assertEqual(chinese.stat().st_size, 28500)
+            self.assertEqual(decision(chinese)["decision"], "allow")
+
+            jsonl = root / "data.jsonl"
+            jsonl.write_bytes((b'{"text":"' + b"x" * 1988 + b'"}\n') * 20)
+            self.assertEqual(jsonl.stat().st_size, 40000)
+            self.assertEqual(decision(jsonl)["decision"], "deny")
+            bounded = decision(jsonl, StartLine=1, EndLine=20)
+            self.assertEqual(bounded["decision"], "deny")
+            self.assertIn("32,768", bounded["reason"])
+            self.assertIn("rg", bounded["reason"])
+            self.assertEqual(decision(jsonl, StartLine=5, EndLine=10)["decision"], "allow")
+            self.assertEqual(decision(jsonl, {"CODEX_READ_GUARD_MAX_SLICE_BYTES": "41000"},
+                                      limit=20)["decision"], "allow")
+
+            huge = root / "huge.txt"
+            with huge.open("wb") as stream:
+                stream.truncate(2 * 1024 * 1024 + 1)
+            with mock.patch("codex_orch.read_guard.open", create=True) as open_guard:
+                self.assertEqual(decision(huge)["decision"], "deny")
+                self.assertEqual(decision(huge, EndLine=20)["decision"], "deny")
+                open_guard.assert_not_called()
+
+            env = {"HOME": str(root), "ANTIGRAVITY_APP_DATA_DIR": str(root / "app")}
+            for parent, expected in (
+                (root / "app" / "brain", "allow"),
+                (root / "app" / "brain-other", "deny"),
+                (root / ".gemini" / "antigravity-cli" / "brain", "allow"),
+                (root / ".gemini" / "antigravity-cli" / "brain-other", "deny"),
+            ):
+                with self.subTest(parent=parent):
+                    parent.mkdir(parents=True)
+                    target = parent / "data.jsonl"
+                    target.write_bytes(jsonl.read_bytes())
+                    self.assertEqual(decision(target, env)["decision"], expected)
+
+            orchestrator = Path("/tmp/codex-orchestrator")
+            orchestrator.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=orchestrator) as handoff_dir:
+                target = Path(handoff_dir) / "last_message.md"
+                target.write_bytes(chinese.read_bytes())
+                with mock.patch("codex_orch.read_guard.open", create=True) as open_guard:
+                    for spelling in (target, target.resolve()):
+                        self.assertEqual(decision(spelling)["decision"], "allow")
+                    open_guard.assert_not_called()
+
+    def test_delegate_guard_child_aliases_and_temp_override(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch.host_adapter import evaluate_guard_payload
+
+        def decision(payload, env=None, host="antigravity"):
+            return evaluate_guard_payload(payload, environ=env or {}, host=host)["decision"]
+
+        def write(path, **fields):
+            return {"toolCall": {"name": "write_file", "args": {"AbsolutePath": path}}, **fields}
+
+        disabled = {"CODEX_GUARD_ALLOW_TMP_SCRIPTS": " 0 "}
+        self.assertEqual(decision(write("/tmp/run_test.sh")), "allow")
+        self.assertEqual(decision(write("/tmp/run_test.sh"), disabled), "deny")
+        self.assertEqual(decision(write("/tmp/codex-orchestrator/run_test.sh"), disabled), "allow")
+        self.assertEqual(decision(write("/var/folders/xx/run_test.sh")), "deny")
+        self.assertEqual(decision(write("/project/run_test.sh", lastUserInput="/swarm",
+                                        metadata={"isSubagent": True})), "allow")
+        self.assertEqual(decision(write("/project/run_test.sh", last_user_input="skip codex")), "allow")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "transcript.jsonl"
+            path.write_text(json.dumps({
+                "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "stepIndex": 0,
+                "content": "[Message] timestamp=2026-01-01T00:00:00Z sender=root-conversation",
+            }), encoding="utf-8")
+            self.assertEqual(decision(write("/project/run_test.sh", transcript_path=str(path))), "allow")
+
+        env = {**disabled, "ANTIGRAVITY_APP_DATA_DIR": "/tmp/app-config"}
+        self.assertEqual(decision(write("/tmp/app-config/brain/run_test.sh"), env), "allow")
+        self.assertEqual(decision(write("/tmp/app-config/brain-other/run_test.sh"), env), "deny")
+        lines = "\n".join(f"line {index}" for index in range(20))
+        for host in ("antigravity", "gemini-cli"):
+            for name, args, expected in (
+                ("replace", {"old_string": lines, "new_string": lines}, "allow"),
+                ("replace", {"old_string": lines, "new_string": "replacement"}, "deny"),
+                ("write_file", {"Append": True, "content": lines}, "deny"),
+            ):
+                with self.subTest(host=host, name=name, expected=expected):
+                    args = {"file_path": "/project/run_test.sh", **args}
+                    self.assertEqual(decision({"tool_name": name, "tool_input": args}, host=host), expected)
+                    self.assertEqual(decision({"toolCall": {"name": name, "args": args}}, host=host), expected)
 
 
     def test_cross_host_guard_adapter(self):
