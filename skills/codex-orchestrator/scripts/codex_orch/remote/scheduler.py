@@ -60,6 +60,15 @@ class PreemptAction(_JsonRecord):
     pgid: int | None
     gpu_ids: list[int]
     reason: str
+    external_job_id: str | None = None
+
+    @property
+    def target(self) -> int | str | None:
+        if self.external_job_id:
+            return self.external_job_id
+        if type(self.pgid) is int and self.pgid > 1:
+            return self.pgid
+        return None
 
 
 @dataclass
@@ -175,6 +184,7 @@ def _finish_failure(
 def _preempt(task_id: str, attempt: TaskAttempt, reason: str) -> PreemptAction:
     return PreemptAction(
         task_id, attempt.attempt, attempt.host_id, attempt.pgid, list(attempt.gpu_ids), reason,
+        external_job_id=attempt.external_job_id,
     )
 
 
@@ -200,6 +210,11 @@ def _reconcile_attempt(
     # An omitted observation says nothing about process liveness.
     if status is None or (status.attempt is not None and status.attempt != attempt.attempt):
         return
+    if status.job_state is not None:
+        if status.job_state == "queued" or attempt.job_state == "queued":
+            attempt.last_activity_at = now
+            attempt.last_log_change_at = now
+        attempt.job_state = status.job_state
     log_line = next((line.strip()[:120] for line in reversed(status.log_tail.splitlines()) if line.strip()), "")
     log_tail_changed = bool(log_line and log_line != attempt.last_log_line)
     if status.log_tail:
@@ -641,7 +656,7 @@ def plan_dispatches(
         for host_id, host in cluster.hosts.items():
             host_rt = state.hosts[host_id]
             if (
-                host.backend != "ssh_host" or not _host_ready(host_rt)
+                not _host_ready(host_rt)
                 or host_rt.draining_for not in (None, task.id)
                 or not host_matches_task_static(host, task)[0]
                 or (task.host_affinity == "require_dep_host" and host_id != dep_host)
@@ -720,14 +735,17 @@ def _record_attempt(state: RunState, assignment: DispatchAssignment, now: float)
 
 def mark_dispatch_started(
     state: RunState, assignment: DispatchAssignment, now: float, *, pgid: int | None = None,
+    external_job_id: str | None = None,
 ) -> SchedulerEvent:
     attempt = _record_attempt(state, assignment, now)
     attempt.pgid = pgid
+    attempt.external_job_id = external_job_id
     state.tasks[assignment.task_id].state = "running"
     _release_task_drains(state, assignment.task_id, now)
     return SchedulerEvent(
         now, "task_started", assignment.task_id, assignment.host_id,
-        {"attempt": assignment.attempt, "gpu_ids": list(assignment.gpu_ids), "pgid": pgid},
+        {"attempt": assignment.attempt, "gpu_ids": list(assignment.gpu_ids), "pgid": pgid,
+         **({"external_job_id": external_job_id} if external_job_id else {})},
     )
 
 

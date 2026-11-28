@@ -22,7 +22,21 @@
         "additionalProperties": false,
         "properties": {
           "backend": {"type": "string", "enum": ["ssh_host", "batch_cli"]},
-          "backend_config": {"type": "object", "additionalProperties": true},
+          "backend_config": {
+            "type": "object",
+            "description": "Generic execution backend settings. The properties below apply to batch_cli.",
+            "additionalProperties": true,
+            "properties": {
+              "adapter_argv": {
+                "type": "array", "items": {"type": "string"},
+                "description": "Non-empty list of non-empty strings containing the adapter executable and fixed arguments. Required for batch_cli execution."
+              },
+              "timeout_s": {"type": "number", "description": "Positive adapter subprocess timeout in seconds. Defaults to 60."},
+              "max_concurrent_jobs": {"type": "integer", "description": "Positive number of virtual slots when no GPU inventory is provided. Defaults to 1."},
+              "env": {"type": "object", "additionalProperties": {"type": "string"}},
+              "config": {"type": "object", "additionalProperties": true, "description": "Opaque adapter configuration."}
+            }
+          },
           "yield_max_busy_gpus": {"type": ["integer", "null"]},
           "gpu_cooldown_s": {"type": "integer"},
           "max_drain_wait_s": {"type": ["integer", "null"]},

@@ -97,7 +97,7 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertIsInstance(plugin, dict)
         self.assertEqual(plugin["name"], "codex-orchestrator")
         self.assertEqual(plugin["displayName"], "Codex Orchestrator")
-        self.assertEqual(plugin["version"], "4.1.1")
+        self.assertEqual(plugin["version"], "4.2.0")
         self.assertEqual(json.loads(PROFILES.read_text(encoding="utf-8"))["version"], plugin["version"])
         self.assertEqual(plugin["logo"], "assets/logo.svg")
         self.assertTrue((ROOT / plugin["logo"]).is_file())
@@ -355,7 +355,7 @@ class AntigravityPluginTests(unittest.TestCase):
                 "深度调研 / 红队辩论 / 实验核查",
             ),
             RULES: ("Communication Charter v3.2", "Dynamic Structure Routing", charter.name),
-            ROOT / "README.md": ("v4.1.0", "Communication Charter v3.2", charter.name),
+            ROOT / "README.md": ("v4.2.0", "Communication Charter v3.2", charter.name),
             SKILLS / "codex-orchestrator" / "SKILL.md": ("Communication Charter v3.2", charter.name),
             SKILLS / "impl" / "SKILL.md": ("Communication Charter v3.2", "lightweight route", charter.name),
             SKILLS / "review" / "SKILL.md": ("Communication Charter v3.2", "review", charter.name),
@@ -390,7 +390,7 @@ class AntigravityPluginTests(unittest.TestCase):
             link = root / "co"
             link.symlink_to("target")
             self.assertIn("{run|parallel|dispatch|handoff}", self._run([str(link), "--help"]))
-            self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.1.1")
+            self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.2.0")
             for subcommand, script in (
                 ("run", "run_codex.sh"), ("parallel", "run_codex_parallel.sh"),
                 ("dispatch", "remote_dispatch.sh"), ("handoff", "handoff.sh"),

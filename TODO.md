@@ -1,9 +1,9 @@
 # Codex Orchestrator — Backlog & TODO
 
-## Phase 2 Batch Execution (`v4.2` — Planned)
+## Batch Execution (`v4.2.0` — Shipped)
 
-- [ ] Implement the `pai_dlc` adapter for the reserved `batch_cli` execution backend, covering submission, status polling, log retrieval, cancellation, and artifact receipts.
-- [ ] Verify reconnect and recovery across controller restarts and validate receipt interoperability against a real batch job.
+- [x] Implement the generic `batch_cli` Protocol v1 for submission, status, logs, cancellation, cross-backend relays, and artifact receipts.
+- [ ] Validate the protocol against a production installation of an external adapter.
 
 ## Lightweight Cross-Hop Control and CLI Integration (`v4.1.0` — Shipped)
 

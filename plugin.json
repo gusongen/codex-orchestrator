@@ -2,7 +2,7 @@
   "name": "codex-orchestrator",
   "displayName": "Codex Orchestrator",
   "description": "Dual-Brain orchestration plugin for Google Antigravity (v4.0) with the /dispatch remote multi-server GPU/PPU master scheduler, slim cold start, read-noise guards, verified patch custody, opt-in cross-model TDD, and native session handoff.",
-  "version": "4.1.1",
+  "version": "4.2.0",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/yukki555/codex-orchestrator",
   "suggestedPrompts": [

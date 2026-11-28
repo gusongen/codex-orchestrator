@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -137,6 +138,28 @@ class HostConfig(_JsonRecord):
             raise ValidationError(f"Invalid execution backend: {self.backend!r}")
         if not isinstance(self.backend_config, dict):
             raise ValidationError("backend_config must be an object")
+        if self.backend == "batch_cli":
+            config = self.backend_config
+            if "adapter_argv" in config:
+                argv = config["adapter_argv"]
+                if not isinstance(argv, list) or not argv or any(
+                    not isinstance(arg, str) or not arg for arg in argv
+                ):
+                    raise ValidationError("backend_config.adapter_argv must be a non-empty array of non-empty strings")
+            if "timeout_s" in config:
+                timeout = config["timeout_s"]
+                if type(timeout) not in (int, float) or not 0 < timeout <= sys.float_info.max:
+                    raise ValidationError("backend_config.timeout_s must be a positive finite number")
+            if "max_concurrent_jobs" in config:
+                _integer(config["max_concurrent_jobs"], "backend_config.max_concurrent_jobs", 1)
+            if "config" in config and not isinstance(config["config"], dict):
+                raise ValidationError("backend_config.config must be an object")
+            if "env" in config:
+                env = config["env"]
+                if not isinstance(env, dict) or any(
+                    not isinstance(key, str) or not isinstance(value, str) for key, value in env.items()
+                ):
+                    raise ValidationError("backend_config.env must map strings to strings")
         if self.backend == "ssh_host" or self.ssh_target != "":
             if (not isinstance(self.ssh_target, str) or not VALID_SSH_TARGET_RE.fullmatch(self.ssh_target)
                     or self.ssh_target.startswith("-")):
@@ -447,6 +470,7 @@ class AttemptProbeStatus(_JsonRecord):
     attempt: int | None = None
     log_size: int | None = None
     log_mtime: float | None = None
+    job_state: str | None = None
 
 
 @dataclass
@@ -460,6 +484,8 @@ class HostProbeSnapshot(_JsonRecord):
     attempts: dict[str, AttemptProbeStatus] = field(default_factory=dict)
     existing_done_tasks: list[str] = field(default_factory=list)
     mount_error: str | None = None
+    warning: str | None = None
+    error: str | None = None
 
     def __post_init__(self) -> None:
         self.gpus = _gpu_snapshots(self.gpus)
@@ -492,6 +518,8 @@ class TaskAttempt(_JsonRecord):
     cancel_reason: str | None = None
     last_log_line: str = ""
     last_log_change_at: float | None = None
+    external_job_id: str | None = None
+    job_state: str | None = None
 
 
 @dataclass
@@ -538,6 +566,7 @@ class HostRuntime(_JsonRecord):
     draining_since: float | None = None
     next_preflight_at: float | None = None
     preflight_failures: int = 0
+    preflight_error: str | None = None
     mount_error: str | None = None
 
     def __post_init__(self) -> None:

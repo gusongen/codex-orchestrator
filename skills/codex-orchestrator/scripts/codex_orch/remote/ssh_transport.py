@@ -244,6 +244,7 @@ class SshResult:
     timed_out: bool = False
     error: str | None = None
     members: list[dict[str, Any]] = field(default_factory=list)
+    unsupported: bool = False
 
 
 def build_ssh_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -646,12 +647,28 @@ class SshTransport:
     ) -> dict[str, Any]:
         limit = DEFAULT_RELAY_MAX_BYTES if max_bytes is None else max_bytes
         started = time.monotonic()
-        source_error = "relay_source_unreachable"
+        size, digest = self._relay_source(src_host, src_path, limit, timeout_s)
         upload_error = "relay_upload_failed"
+        target = self._relay_rpc(
+            dst_host, "target", dst_path, size, digest,
+            timeout_s=self._remaining(started, timeout_s), reason=upload_error,
+        )
+        receipt = {"ok": True, "size": size, "sha256": digest, "downloaded_bytes": 0, "uploaded_bytes": 0}
+        if target.get("size") == size and target.get("sha256") == digest:
+            return {**receipt, "cache_hit": True}
+
+        receipt["downloaded_bytes"] = self._cache_relay(
+            src_host, src_path, local_cache_path, size, digest, limit, started, timeout_s,
+        )
+        offset = self._upload_relay(dst_host, dst_path, local_cache_path, size, digest, target, started, timeout_s)
+        return {**receipt, "cache_hit": False, "uploaded_bytes": size - offset}
+
+    def _relay_source(self, host, src_path, limit, timeout_s):
+        source_error = "relay_source_unreachable"
         size_error = "relay_exceeds_max_bytes"
         source = self._relay_rpc(
-            src_host, "source", src_path, limit,
-            timeout_s=self._remaining(started, timeout_s), reason=source_error,
+            host, "source", src_path, limit,
+            timeout_s=timeout_s, reason=source_error,
         )
         if source.get("exists") is False or source.get("is_file") is False:
             raise RelayError("Relay source is missing or is not a regular file.",
@@ -663,26 +680,42 @@ class SshTransport:
             raise RelayError("Relay source exceeds the byte limit.", reason=size_error, retryable=False)
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise RelayError("Relay source returned an invalid hash.", reason=source_error, retryable=True)
-        target = self._relay_rpc(
-            dst_host, "target", dst_path, size, digest,
-            timeout_s=self._remaining(started, timeout_s), reason=upload_error,
-        )
-        receipt = {"ok": True, "size": size, "sha256": digest, "downloaded_bytes": 0, "uploaded_bytes": 0}
-        if target.get("size") == size and target.get("sha256") == digest:
-            return {**receipt, "cache_hit": True}
+        return size, digest
 
+    def _cache_relay(self, host, src_path, local_cache_path, size, digest, limit, started, timeout_s):
         try:
             ensure_private_dir(local_cache_path.parent)
             if (local_cache_path.is_symlink() or not local_cache_path.is_file()
                     or local_cache_path.stat().st_size != size
                     or compute_file_sha256(local_cache_path) != digest):
-                receipt["downloaded_bytes"] = self._download_relay(
-                    src_host, src_path, local_cache_path, size, digest, limit, started, timeout_s,
+                return self._download_relay(
+                    host, src_path, local_cache_path, size, digest, limit, started, timeout_s,
                 )
         except OSError as exc:
             raise RelayError("Could not stage the relay locally.",
                              reason="relay_local_staging_failed", retryable=True) from exc
 
+        return 0
+
+    def download_relay_file(self, host, src_path, local_cache_path, max_bytes, *, timeout_s=300.0):
+        limit = DEFAULT_RELAY_MAX_BYTES if max_bytes is None else max_bytes
+        started = time.monotonic()
+        size, digest = self._relay_source(host, src_path, limit, timeout_s)
+        self._cache_relay(host, src_path, local_cache_path, size, digest, limit, started, timeout_s)
+
+    def upload_relay_file(self, host, dst_path, local_cache_path, *, timeout_s=300.0):
+        started = time.monotonic()
+        size = local_cache_path.stat().st_size
+        digest = compute_file_sha256(local_cache_path)
+        target = self._relay_rpc(
+            host, "target", dst_path, size, digest,
+            timeout_s=self._remaining(started, timeout_s), reason="relay_upload_failed",
+        )
+        if target.get("size") != size or target.get("sha256") != digest:
+            self._upload_relay(host, dst_path, local_cache_path, size, digest, target, started, timeout_s)
+
+    def _upload_relay(self, host, dst_path, local_cache_path, size, digest, target, started, timeout_s):
+        upload_error = "relay_upload_failed"
         part = target.get("part", {})
         offset = part.get("size", 0)
         try:
@@ -691,7 +724,7 @@ class SshTransport:
             with local_cache_path.open("rb") as handle:
                 handle.seek(offset)
                 sent = self._relay_stream(
-                    dst_host, _python_command(_RELAY_REMOTE, "upload", dst_path,
+                    host, _python_command(_RELAY_REMOTE, "upload", dst_path,
                                               str(offset), str(size), digest),
                     stdin=handle, stdout=subprocess.DEVNULL, timeout_s=self._remaining(started, timeout_s),
                 )
@@ -699,7 +732,7 @@ class SshTransport:
                 raise RelayError("Relay upload or target verification failed.", reason=upload_error, retryable=True)
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             raise RelayError("Relay upload failed.", reason=upload_error, retryable=True) from exc
-        return {**receipt, "cache_hit": False, "uploaded_bytes": size - offset}
+        return offset
 
     def _download_relay(self, host, src_path, cache, size, digest, limit, started, timeout_s) -> int:
         partial = cache.with_name(cache.name + ".part")

@@ -13,7 +13,7 @@ Use `scripts/remote_dispatch.sh` from the installed `codex-orchestrator` skill d
 1. **Prepare inventory and manifest.** Keep `clusters.json` outside the plugin repo.
    Resolve it with `--cluster`, then `$CODEX_ORCH_CLUSTER_CONFIG`, then `~/.config/codex-orchestrator/clusters.json`.
    Use [the inventory example](../codex-orchestrator/references/cluster-inventory-example.json).
-   Use `backend: "ssh_host"` for SSH workers. `backend: "batch_cli"` and its `backend_config` are reserved for Phase 2.
+   Use `backend: "ssh_host"` for SSH workers. For batch workers, set `backend: "batch_cli"` and `backend_config.adapter_argv` to an external [Protocol v1 adapter](../codex-orchestrator/references/batch-cli-adapter-contract.md).
    Set `external_gpu_policy: "yield_gpu"` to yield busy GPUs while continuing to use eligible GPUs on the host. Use `yield_max_busy_gpus` to cap the tolerated busy GPU count.
    Write host-agnostic `jobs.json` with `{python}`, `{repo_dir}`, `{cache_dir}`, `{out_dir}`, and optional `{inputs_dir}`.
    Set `requires_tags`, `depends_on`, `done_markers`, `stall_timeout_s`, and `relay_inputs` as needed. Use `pull_to_local` for automatic retrieval and `pull_excludes` to omit bulky files.

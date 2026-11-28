@@ -203,7 +203,7 @@ class DispatchTests(unittest.TestCase):
     def events(self):
         return [json.loads(line) for line in (self.run_dir / "events.jsonl").read_text().splitlines()]
 
-    def test_backend_inventory_validation_and_runtime_reservation(self):
+    def test_batch_backend_without_adapter_fails_preflight_cleanly(self):
         self.config([self.task("job")], {"batch": {
             "work_root": "/batch", "backend": "batch_cli", "backend_config": {"queue": "training"},
         }})
@@ -211,9 +211,8 @@ class DispatchTests(unittest.TestCase):
         backend = backend_for_host(host, self.transport)
         self.assertIsInstance(backend, BatchCliBackendStub)
         self.assertIsInstance(backend, ExecutionBackend)
-        self.assertFalse(backend.preflight("").ok)
-        with self.assertRaisesRegex(NotImplementedError, "Phase 2"):
-            backend.probe([])
+        self.assertEqual(backend.preflight("").exit_code, 6)
+        self.assertFalse(backend.probe([]).ok)
         with self.assertRaises(ValidationError):
             BatchCliBackendStub(HostConfig("a", "worker@a", "/work"))
         self.assertTrue(self.controller.validate(self.cluster, self.manifest)["ok"])
@@ -222,7 +221,7 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(plan["eligible_hosts"], {"job": ["batch"]})
         result = self.controller.start_detached(self.run_dir, self.cluster, self.manifest)
         self.assertEqual(result["exit_code"], 6)
-        self.assertIn("v4.2", result["error"])
+        self.assertIn("batch_cli host requires backend_config.adapter_argv", result["error"])
         self.assertEqual(self.status()["hosts"]["batch"]["state"], "preflight_failed")
         self.clock.advance(600)
         self.tick()
@@ -231,6 +230,257 @@ class DispatchTests(unittest.TestCase):
         self.config([self.task("job")], {"a": {"work_root": "/work"}})
         self.assertEqual(json.loads(self.shim("validate", "--cluster", self.cluster, "--manifest",
                                              self.manifest, expected=2))["exit_code"], 2)
+
+    def batch_host(self, **options):
+        adapter = self.root / "mock adapter.py"
+        adapter.write_text(r"""
+import json
+import os
+import sys
+from pathlib import Path
+
+root, action = Path(sys.argv[1]), sys.argv[2]
+request = json.load(sys.stdin)
+assert request['action'] == action and request['protocol_version'] == '1'
+assert request['config'] == {'opaque': ['配置', {'setting': False}]}
+assert os.environ['MOCK_ADAPTER_ENV'] == 'enabled'
+with (root / 'adapter-calls.jsonl').open('a') as output:
+    output.write(json.dumps(request) + '\n')
+controls = json.loads((root / 'adapter-controls.json').read_text())
+response = {'ok': True}
+if controls.get('mode') == 'malformed':
+    print('Bearer secret12345')
+    sys.exit(0)
+if controls.get('mode') == 'nonzero':
+    print('Bearer secret12345', file=sys.stderr)
+    sys.exit(17)
+if controls.get('mode') == 'error':
+    response = {'ok': False, 'error': 'Bearer secret12345'}
+elif action == 'preflight' and controls.get('offline'):
+    response = {'ok': False, 'error': 'storage unavailable'}
+elif action == 'probe':
+    response.update(disk_free_gb=500, attempts={}, existing_done_tasks=[])
+    for attempt in request['active_attempts']:
+        task = attempt['task_id']
+        assert attempt['external_job_id'] == 'job/' + task and attempt['pgid'] is None
+        assert isinstance(attempt['done_markers'], list)
+        state = controls.get(task, 'pending')
+        response['attempts'][task] = dict(
+            job_state=state, attempt=attempt['attempt'],
+            log_tail='iteration 1\n' if state == 'running' else '',
+        )
+elif action == 'submit':
+    response['job_id'] = 'job/' + request['task_id']
+elif action == 'pull':
+    dest = Path(request['local_dest_dir'])
+    assert dest.is_dir()
+    (dest / 'metric.txt').write_text(controls.get('artifact', 'original'))
+elif action == 'relay_pull':
+    if controls.get('unsupported'):
+        response = {'ok': False, 'unsupported': True}
+    else:
+        Path(request['local_cache_path']).write_text('batch artifact')
+elif action == 'relay_push':
+    (root / 'staged.txt').write_text(Path(request['local_cache_path']).read_text())
+print(json.dumps(response))
+""")
+        self.batch_controls()
+        return {
+            "backend": "batch_cli", "work_root": "/batch",
+            "backend_config": {
+                "adapter_argv": [sys.executable, "-B", str(adapter), str(self.root)],
+                "env": {"MOCK_ADAPTER_ENV": "enabled"}, "max_concurrent_jobs": 2,
+                "config": {"opaque": ["配置", {"setting": False}]},
+            },
+            **options,
+        }
+
+    def batch_controls(self, **controls):
+        (self.root / "adapter-controls.json").write_text(json.dumps(controls))
+
+    def adapter_calls(self, action):
+        return [entry for line in (self.root / "adapter-calls.jsonl").read_text().splitlines()
+                if (entry := json.loads(line))["action"] == action]
+
+    def test_batch_lifecycle_and_immutable_receipts(self):
+        self.config([self.task("job", stall_timeout_s=5, done_markers=["done"], pull_to_local=True)],
+                    {"batch": self.batch_host(mirror_root="/mirror", vars={"project": "/source"})},
+                    sync={"local_dir": str(self.root), "remote_var": "project"})
+        args = ("--cluster", self.cluster, "--manifest", self.manifest)
+        self.assertTrue(json.loads(self.shim("validate", *args))["ok"])
+        plan = json.loads(self.shim("plan", *args, "--live-probe"))
+        self.assertEqual([gpu["index"] for gpu in plan["host_gpu_summary"]["batch"]["gpus"]], [0, 1])
+        with patch.object(self.controller, "_spawn", return_value=987654):
+            started = self.controller.start_detached(self.run_dir, self.cluster, self.manifest, sync=True)
+        self.assertEqual(started["dispatched"][0]["external_job_id"], "job/job")
+        self.assertEqual(self.adapter_calls("sync")[0]["remote_dir"], "/source")
+        self.assertEqual(self.adapter_calls("preflight")[0]["rendered_cmd"], "")
+        self.assertTrue(any(call["marker_checks"] for call in self.adapter_calls("probe")))
+        self.assertEqual(next(event for event in self.events() if event["kind"] == "task_started")
+                         ["details"]["external_job_id"], "job/job")
+        for _ in range(2):
+            self.tick(30)
+            self.assertEqual(self.status()["tasks"]["job"]["attempts"][-1]["job_state"], "queued")
+        self.assertEqual(self.status()["tasks"]["job"]["state"], "running")
+        self.batch_controls(job="running")
+        self.tick(30)
+        self.assertEqual(self.controller.logs(self.run_dir, "job")["log_tail"], "iteration 1\n")
+        self.batch_controls(job="succeeded")
+        self.tick(1)
+        self.assertTrue(self.status()["terminal"])
+        self.assertEqual(self.adapter_calls("mirror")[0]["remote_mirror_dir"], "/mirror/offline/job")
+        receipt = self.controller.receipt(self.run_dir, "job", artifacts=["metric.txt"])
+        self.assertEqual(receipt["version"], 2)
+        manifests = self.run_dir / "transfer-manifests"
+        original = next(manifests.glob("*.json"))
+        body = original.read_bytes()
+        self.assertEqual(hashlib.sha256(body).hexdigest(), original.stem)
+        generation = json.loads(body)["generation"]
+        saved_file = self.run_dir / "transfers" / generation / "files" / "metric.txt"
+        self.batch_controls(job="succeeded", artifact="updated")
+        pulled = self.controller.pull(self.run_dir, task_id="job")
+        self.assertTrue(pulled["ok"])
+        self.assertEqual(original.read_bytes(), body)
+        self.assertEqual(saved_file.read_text(), "original")
+        self.assertEqual((self.run_dir / "results/job/metric.txt").read_text(), "updated")
+        self.assertEqual(len(list(manifests.glob("*.json"))), 2)
+        current, legacy = [json.loads((self.run_dir / name).read_text())
+                           for name in ("state.v4.2.json", "state.json")]
+        attempt = current["tasks"]["job"]["attempts"][0]
+        self.assertEqual((attempt["external_job_id"], attempt["job_state"]), ("job/job", "succeeded"))
+        stripped = {"external_job_id", "job_state", "last_log_line", "last_log_change_at"}
+        self.assertEqual(set(attempt) - set(legacy["tasks"]["job"]["attempts"][0]), stripped)
+        self.assertEqual(set(current["hosts"]["batch"]) - set(legacy["hosts"]["batch"]),
+                         {"mount_error", "next_preflight_at", "preflight_failures", "preflight_error"})
+
+    def test_batch_cancel_and_stop_use_external_job_id(self):
+        self.config([self.task("one"), self.task("two")], {"batch": self.batch_host()})
+        self.initialize()
+        self.assertEqual(len(self.tick()["dispatched"]), 2)
+        self.assertTrue(self.controller.cancel(self.run_dir, task_id="one")["ok"])
+        stopped = self.controller.stop(self.run_dir, kill_remote=True)
+        self.assertTrue(stopped["ok"])
+        self.assertEqual(stopped["cancelled_tasks"], ["two"])
+        self.assertEqual([call["job_id"] for call in self.adapter_calls("cancel")], ["job/one", "job/two"])
+        self.assertEqual(self.transport.calls, [])
+
+    def test_batch_and_ssh_dag_relay_in_both_directions_after_auto_resume(self):
+        self.config([self.task("source", allowed_hosts=["a"])],
+                    {"a": self.host(count=1), "batch": self.batch_host()})
+        self.initialize()
+        self.tick()
+        self.tick(2)
+        self.assertTrue(self.status()["terminal"])
+        additional = self.root / "additional.json"
+        additional.write_text(json.dumps([
+            self.task("batch_job", allowed_hosts=["batch"], depends_on=["source"], relay_inputs=[
+                {"from_task": "source", "rel_path": "data.txt", "target_rel_path": "input.txt"},
+            ]),
+            self.task("final", allowed_hosts=["a"], depends_on=["batch_job"], relay_inputs=[
+                {"from_task": "batch_job", "rel_path": "data.txt", "target_rel_path": "input.txt"},
+            ]),
+        ]))
+
+        def download(host, source, cache, max_bytes):
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text("SSH artifact")
+
+        def upload(host, target, cache):
+            self.assertEqual(cache.read_text(), "batch artifact")
+
+        with patch.object(self.controller, "_spawn", return_value=os.getpid()) as spawn:
+            self.assertTrue(self.controller.add_tasks(self.run_dir, additional, auto_resume=True)["controller_alive"])
+            spawn.assert_called_once()
+        (self.run_dir / "controller.pid").unlink()
+        with patch.object(self.transport, "download_relay_file", side_effect=download, create=True) as downloader, \
+                patch.object(self.transport, "upload_relay_file", side_effect=upload, create=True) as uploader, \
+                patch.object(self.transport, "stage_local_input", return_value=True, create=True) as stage:
+            self.assertEqual(self.tick()["dispatched"][0]["task_id"], "batch_job")
+            downloader.assert_called_once()
+            self.assertEqual((self.root / "staged.txt").read_text(), "SSH artifact")
+            self.assertTrue(self.adapter_calls("relay_push")[0]["stage_dst_path"].endswith("/input.txt"))
+            self.batch_controls(batch_job="succeeded")
+            self.assertEqual(self.tick(2)["dispatched"][0]["task_id"], "final")
+            uploader.assert_called_once()
+            stage.assert_called_once()
+            self.assertTrue(self.adapter_calls("relay_pull")[0]["remote_src_path"].endswith("/data.txt"))
+            self.tick(2)
+        self.assertTrue(self.status()["terminal"])
+
+    def test_batch_preflight_backoff_recovers(self):
+        self.config([self.task("job")], {"batch": self.batch_host()})
+        self.batch_controls(offline=True)
+        self.initialize()
+        self.tick(59)
+        self.assertEqual(len(self.adapter_calls("preflight")), 1)
+        self.tick(1)
+        host = self.status()["hosts"]["batch"]
+        self.assertEqual((host["preflight_failures"], host["next_preflight_at"]), (2, self.clock() + 180))
+        self.batch_controls()
+        self.tick(179)
+        self.assertEqual(len(self.adapter_calls("preflight")), 2)
+        self.assertEqual(self.tick(1)["dispatched"][0]["external_job_id"], "job/job")
+        self.assertEqual(self.status()["hosts"]["batch"]["preflight_failures"], 0)
+
+    def test_batch_adapter_errors_redaction_and_argv_expansion(self):
+        config = self.batch_host()
+        argv = config["backend_config"]["adapter_argv"]
+        argv[2] = "~/mock adapter.py"
+        argv[3] = "~/"
+        self.config([self.task("job")], {"batch": config})
+        backend = backend_for_host(load_cluster_config(self.cluster).hosts["batch"], None)
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            self.assertTrue(backend.preflight("").ok)
+            for mode, exit_code, message in (
+                ("malformed", 6, "invalid JSON"), ("nonzero", 17, "[REDACTED]"),
+                ("error", 6, "[REDACTED]"),
+            ):
+                with self.subTest(mode=mode):
+                    self.batch_controls(mode=mode)
+                    result = backend.preflight("")
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.exit_code, exit_code)
+                    self.assertIn(message, result.error)
+                    self.assertNotIn("secret12345", result.error + result.stderr + result.stdout)
+            self.batch_controls(unsupported=True)
+            result = backend.relay_pull("/source", self.root / "cache", 100)
+            self.assertFalse(result.ok)
+            self.assertTrue(result.unsupported)
+
+    def test_batch_backend_config_validation(self):
+        for key, value in (
+            ("adapter_argv", []), ("adapter_argv", [""]), ("adapter_argv", "adapter"),
+            ("timeout_s", True), ("timeout_s", float("inf")), ("timeout_s", 0),
+            ("max_concurrent_jobs", 1.5), ("max_concurrent_jobs", False),
+            ("config", []), ("env", {"NAME": 3}),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValidationError, key):
+                HostConfig("batch", work_root="/batch", backend="batch_cli", backend_config={key: value})
+
+    def test_controller_resumes_legacy_state_files_in_order(self):
+        self.config([self.task("job", 20, allowed_hosts=["a"])])
+        self.initialize()
+        self.tick()
+        current = self.run_dir / "state.v4.2.json"
+        intermediate = self.run_dir / "state.v4.1.json"
+        data = json.loads(current.read_text())
+        for host in data["hosts"].values():
+            host.pop("preflight_error")
+        for attempt in data["tasks"]["job"]["attempts"]:
+            attempt.pop("external_job_id")
+            attempt.pop("job_state")
+            attempt["last_log_line"] = "v4.1 log"
+        intermediate.write_text(json.dumps(data))
+        self.tick()
+        self.assertEqual(self.status()["tasks"]["job"]["attempts"][0]["last_log_line"], "")
+        current.unlink()
+        self.tick()
+        self.assertEqual(self.status()["tasks"]["job"]["attempts"][0]["last_log_line"], "v4.1 log")
+        current.unlink()
+        intermediate.unlink()
+        self.tick(20)
+        self.assertTrue(self.status()["terminal"])
+        self.assertTrue(current.is_file())
 
     def test_ssh_backend_delegates_protocol_operations(self):
         host = HostConfig("a", "worker@a", "/work")
@@ -596,7 +846,7 @@ class DispatchTests(unittest.TestCase):
         hosts, dispatched = tables.split("\nDISPATCHED\n", 1)
         self.assertEqual(hosts.splitlines()[0].split(), ["HOST", "STATE", "FREE", "LEASED", "DISK_GB", "DRAINING_FOR"])
         self.assertEqual([row.split() for row in dispatched.splitlines()],
-                         [["TASK_ID", "HOST", "GPUS", "ATTEMPT", "PGID"], ["job", "a", "0", "1", "2001"]])
+                         [["TASK_ID", "HOST", "GPUS", "ATTEMPT", "JOB_HANDLE"], ["job", "a", "0", "1", "2001"]])
 
         payload = self.root / "additional.json"
         payload.write_text(json.dumps([self.task("added", depends_on=["job"])]))
@@ -1249,7 +1499,8 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(signal.getsignal(signal.SIGTERM), before)
         self.assertFalse((self.run_dir / "controller.pid").exists())
         self.assertFalse(self.status()["controller_alive"])
-        self.assertIn(("close", ["a", "b"]), self.transport.calls)
+        self.assertIn(("close", ["a"]), self.transport.calls)
+        self.assertIn(("close", ["b"]), self.transport.calls)
         self.clock.advance(20)
         self.assertEqual(self.controller.run_loop(self.run_dir, max_ticks=1), 0)
         self.assertTrue(self.status()["terminal"])

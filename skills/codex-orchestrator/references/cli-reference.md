@@ -153,3 +153,7 @@ SCRIPTS=~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/sc
 ```
 
 Never print, inspect, or log `~/.codex/auth.json` or API keys.
+
+## External batch adapters
+
+Set `backend: "batch_cli"` and `backend_config.adapter_argv` for a batch host. Use `plan --live-probe` to inspect its reported capacity, then use the same `start`, `status`, `logs`, `cancel`, `pull`, and `receipt` commands as for SSH hosts. Dispatch output shows the external job ID in the job handle column. A queued job can wait past its log-stall limit. The task's wall-clock timeout still applies. See the [Protocol v1 adapter contract](batch-cli-adapter-contract.md).
