@@ -1071,7 +1071,7 @@ class RemoteController:
     ) -> int:
         return self._run_loop(run_dir, poll_interval_s, max_ticks, detached=False)
 
-    def _run_loop(self, run_dir, poll_interval_s, max_ticks, *, detached):
+    def _run_loop(self, run_dir, poll_interval_s, max_ticks, *, detached, caffeinate=False):
         _poll_interval(poll_interval_s)
         if max_ticks is not None and max_ticks < 0:
             raise ValidationError("The maximum tick count must be nonnegative.")
@@ -1097,6 +1097,8 @@ class RemoteController:
                 owner = _pid(run_dir)
                 if _alive(owner) and not (detached and owner in (pid, os.getppid())):
                     raise ValidationError("A controller is already running.")
+                _write_json(run_dir / "controller.json",
+                            {"poll_interval_s": float(poll_interval_s), "caffeinate": bool(caffeinate)})
                 _atomic_text(run_dir / "controller.pid", f"{pid}\n")
                 registered = True
                 self._summary(run_dir, cluster, state)
@@ -1163,6 +1165,8 @@ class RemoteController:
             else:
                 self._initialize(run_dir, cluster, manifest, cluster_path, manifest_path,
                                  local_dir, skip_preflight)
+            _write_json(run_dir / "controller.json",
+                        {"poll_interval_s": float(poll_interval_s), "caffeinate": bool(caffeinate)})
             tick = self._tick_receipt(run_dir, True, True, None, retry_preflight_now=resume)
             hosts = tick["host_gpu_summary"]
             with _locked(run_dir):
@@ -1193,9 +1197,10 @@ class RemoteController:
         entry = (
             "import sys; sys.path.insert(0, sys.argv[1]); "
             "from codex_orch.remote.controller import _detached_main; "
-            "sys.exit(_detached_main(sys.argv[2], float(sys.argv[3])))"
+            "sys.exit(_detached_main(sys.argv[2], float(sys.argv[3]), sys.argv[4] == '1'))"
         )
-        command = [sys.executable, "-I", "-B", "-c", entry, str(scripts), str(run_dir), str(interval)]
+        command = [sys.executable, "-I", "-B", "-c", entry, str(scripts), str(run_dir),
+                   str(interval), str(int(bool(caffeinate)))]
         if caffeinate and shutil.which("caffeinate"):
             command = ["caffeinate", "-i", *command]
         fd = os.open(run_dir / "controller.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
@@ -1317,11 +1322,22 @@ class RemoteController:
                     result["warning"] = BatchCliBackendStub.unavailable
                 elif auto_resume and not is_run_terminal(state):
                     try:
-                        pid = self._spawn(run_dir, 20.0, False)
+                        settings = _read_json(run_dir / "controller.json")
+                    except (OSError, ValueError):
+                        settings = {}
+                    if not isinstance(settings, dict):
+                        settings = {}
+                    poll_interval_s = settings.get("poll_interval_s", 20.0)
+                    if (type(poll_interval_s) not in (float, int)
+                            or not 0 < poll_interval_s <= sys.float_info.max):
+                        poll_interval_s = 20.0
+                    caffeinate = settings.get("caffeinate") is True
+                    try:
+                        (run_dir / "stop.flag").unlink(missing_ok=True)
+                        pid = self._spawn(run_dir, float(poll_interval_s), caffeinate)
                     except OSError as exc:
                         result["warning"] = f"Tasks were added, but the controller could not restart: {exc}"
                     else:
-                        (run_dir / "stop.flag").unlink(missing_ok=True)
                         _atomic_text(run_dir / "controller.pid", f"{pid}\n")
                         summary = self._summary(run_dir, cluster, state)
                 else:
@@ -1628,9 +1644,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
-def _detached_main(run_dir: str, interval: float) -> int:
+def _detached_main(run_dir: str, interval: float, caffeinate: bool = False) -> int:
     try:
-        return RemoteController()._run_loop(Path(run_dir), interval, None, detached=True)
+        return RemoteController()._run_loop(Path(run_dir), interval, None, detached=True, caffeinate=caffeinate)
     except Exception as exc:
         _emit({"ok": False, "error": str(exc)[:2048], "exit_code": 1}, "json")
         return 1

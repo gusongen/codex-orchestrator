@@ -569,7 +569,7 @@ def preflight_host(options, target, is_git, out):
         dirty = git_checked(repo, "status", "--porcelain", "--untracked-files=all")
         if dirty:
             raise UsageError("host verification requires a clean checkout; use --worktree for isolation")
-    if not (argv or cli_allowed or contract_allowed or protected or options.tdd):
+    if not (argv or cli_allowed or contract_allowed or protected or options.tdd or options.worktree):
         return None
     if not isolated:
         try:
@@ -1381,6 +1381,19 @@ def announce(summary, preview, schema_error, event_errors, stderr_tail):
         print("--- last_message ---")
         print(preview, end="" if preview.endswith("\n") else "\n")
     failed = summary["status"] != "ok" or summary["exit_code"] != 0
+    if failed and isinstance(verification, dict) and verification.get("ok") is not True:
+        record = verification
+        if "stderr_tail" not in record and "stdout_tail" not in record:
+            record = verification.get("green") or verification.get("red") or verification
+        error = verification.get("error") or record.get("error")
+        if error:
+            print(f"verification_error: {env.redact_secrets(error)}")
+        for stream in ("stderr", "stdout"):
+            lines = [line for line in record.get(f"{stream}_tail", "").splitlines() if line.strip()]
+            if lines:
+                print(f"--- verification ({stream} tail) ---")
+                print(env.redact_secrets("\n".join(lines[-15:] if facts_only else lines)))
+                break
     if failed and event_errors:
         print("--- event_errors ---")
         diagnostics = [line[:500] for line in event_errors[-5:]] if facts_only else event_errors

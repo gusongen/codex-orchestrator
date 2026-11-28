@@ -97,7 +97,7 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertIsInstance(plugin, dict)
         self.assertEqual(plugin["name"], "codex-orchestrator")
         self.assertEqual(plugin["displayName"], "Codex Orchestrator")
-        self.assertEqual(plugin["version"], "4.1.0")
+        self.assertEqual(plugin["version"], "4.1.1")
         self.assertEqual(json.loads(PROFILES.read_text(encoding="utf-8"))["version"], plugin["version"])
         self.assertEqual(plugin["logo"], "assets/logo.svg")
         self.assertTrue((ROOT / plugin["logo"]).is_file())
@@ -390,7 +390,7 @@ class AntigravityPluginTests(unittest.TestCase):
             link = root / "co"
             link.symlink_to("target")
             self.assertIn("{run|parallel|dispatch|handoff}", self._run([str(link), "--help"]))
-            self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.1.0")
+            self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.1.1")
             for subcommand, script in (
                 ("run", "run_codex.sh"), ("parallel", "run_codex_parallel.sh"),
                 ("dispatch", "remote_dispatch.sh"), ("handoff", "handoff.sh"),
@@ -1820,8 +1820,15 @@ class CodexWrapperTests(CodexTestCase):
         self._run_wrapper(
             "run_codex.sh", "implement", "--dir", ROOT, "--prompt", "Inspect the target.", "--worktree",
         )
-        self.assertIn("--worktree", self._read_json(self.out / "codex-argv.json"))
-        self.assertIs(self._read_json(self.out / "summary.json")["worktree"], True)
+        argv = self._read_json(self.out / "codex-argv.json")
+        summary = self._read_json(self.out / "summary.json")
+        worker = argv[argv.index("-C") + 1]
+        self.assertNotEqual(Path(worker).resolve(), ROOT.resolve())
+        self.assertEqual(Path(worker), Path(summary["worktree_dir"]))
+        self.assertNotIn("--worktree", argv)
+        self.assertIs(summary["worktree"], True)
+        self.assertIs(summary["worktree_preserved"], False)
+        self.assertIs(summary["patch"]["custody_verified"], True)
 
     def test_run_codex_rejects_self_hosting_add_dir_with_worktree(self):
         self._run_wrapper(
@@ -2825,18 +2832,35 @@ class AppTests(unittest.TestCase):
         self.assertIn("[facts preview:", preview)
         self.assertNotIn(receipt["summary"], result.stdout)
 
+    def test_implement_worktree_without_verification_exports_patch_and_cleans_up(self):
+        self._stub_action("(target / 'A.txt').write_text('isolated change\\n')\n")
+        summary = self._implement("--worktree")
+        self.assertIs(summary["worktree"], True)
+        self.assertIs(summary["worktree_preserved"], False)
+        self.assertFalse(Path(summary["worktree_dir"]).exists())
+        self.assertEqual(self._git(self.repo, "worktree", "list", "--porcelain").count(b"worktree "), 1)
+        self.assertEqual((self.repo / "A.txt").read_text(encoding="utf-8"), "base A.txt\n")
+        patch = summary["patch"]
+        self.assertIs(patch["custody_verified"], True)
+        self.assertEqual(patch["changed_files"], ["A.txt"])
+        patch_file = Path(patch["patch_file"])
+        self.assertEqual(patch_file.name, "changes.patch")
+        self._git(self.repo, "apply", "--check", patch_file)
+
     def test_implement_keep_worktree_prints_shell_quoted_patch_hint(self):
         self.out = self.temp / "artifact path"
         self._stub_action("(target / 'A.txt').write_text('kept workspace\\n')\n")
         result = self._run_wrapper(
             "run_codex.sh", "implement", "--dir", self.repo, "--prompt", "Update A.txt.",
-            "--worktree", "--keep-worktree", "--allowed-path", "A.txt",
+            "--worktree", "--keep-worktree",
         )
         summary = self._read_json(self.out / "summary.json")
         worker = Path(summary["worktree_dir"])
         self.addCleanup(self._remove_worker, worker)
         self.assertIs(summary["worktree_preserved"], True)
         self.assertTrue(worker.is_dir())
+        self.assertIn(b"\ndetached\n", self._git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertIs(summary["patch"]["custody_verified"], True)
         self.assertIn(f"worktree_dir: {worker}", result.stdout)
         hint = next(line.removeprefix("Apply the patch with ") for line in result.stdout.splitlines()
                     if line.startswith("Apply the patch with "))
@@ -2920,6 +2944,23 @@ class AppTests(unittest.TestCase):
         self.assertEqual(proof["candidate_tree_oid"], summary["patch"]["final_tree_oid"])
         self.assertIn("credentials stripped", proof["stdout_tail"])
         self.assertIn("AssertionError: 1 != 2", proof["stderr_tail"])
+
+    def test_facts_mode_prints_bounded_redacted_verification_failure_tail(self):
+        diagnostics = [f"verification diagnostic {index:02d}" for index in range(20)]
+        diagnostics.append("https://user:fixture-password@example.invalid/check")
+        for stream in ("stderr", "stdout"):
+            with self.subTest(stream=stream):
+                self.out = self.temp / stream
+                output = "\n\n".join(diagnostics)
+                argv = [sys.executable, "-B", "-c", f"import sys; print({output!r}, file=sys.{stream}); sys.exit(1)"]
+                result = self._run_wrapper(
+                    "run_codex.sh", "implement", "--dir", self.repo, "--prompt", "Check the workspace.",
+                    "--verify-cmd", json.dumps(argv), "--stdout-mode", "facts", exit_code=6,
+                )
+                tail = result.stdout.split(f"--- verification ({stream} tail) ---\n", 1)[1].splitlines()[:15]
+                self.assertEqual(tail, [*diagnostics[-15:-1], "https://[REDACTED]@example.invalid/check"])
+                self.assertNotIn(diagnostics[-16], result.stdout)
+                self.assertNotIn("fixture-password", result.stdout)
 
     def test_host_verification_cleans_up_background_grandchild_after_success(self):
         lock_path = self.temp / "verify-grandchild.lock"

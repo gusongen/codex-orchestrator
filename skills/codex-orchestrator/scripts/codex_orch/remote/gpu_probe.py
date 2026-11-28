@@ -39,6 +39,14 @@ COMPUTE_QUERY = [
     "--query-compute-apps=gpu_uuid,pid,used_gpu_memory",
     "--format=csv,noheader,nounits",
 ]
+PPU_QUERY = [
+    "--query-ppu=index,uuid,memory.total,memory.used,utilization.ppu",
+    "--format=csv,noheader,nounits",
+]
+PPU_COMPUTE_QUERY = [
+    "--query-compute-apps=ppu_uuid,pid,used_memory",
+    "--format=csv,noheader,nounits",
+]
 
 def capture(argv):
     try:
@@ -165,9 +173,32 @@ def ppu_slots(request, processes, managed, leased_gpu_pgids):
         slots, warning = nvidia_slots(processes, managed, leased_gpu_pgids)
         if slots:
             return slots, warning
-    output = capture(["/bin/sh", "-c", custom] if custom else ["ppu-smi", *GPU_QUERY])
+        output = capture(["ppu-smi", *PPU_QUERY])
+        by_uuid = csv_slots(output) if output else {}
+        if not by_uuid:
+            output = capture(["ppu-smi", *GPU_QUERY])
+            by_uuid = csv_slots(output) if output else {}
+        if by_uuid:
+            compute = capture(["ppu-smi", *PPU_COMPUTE_QUERY])
+            if compute is None:
+                compute = capture(["ppu-smi", *COMPUTE_QUERY])
+            attribute_compute_apps(by_uuid, compute, processes, managed, leased_gpu_pgids)
+        slots = list(by_uuid.values())
+        candidates = slots or [gpu_slot(index) for index in (request["gpu_ids"] or [])]
+        for slot in candidates:
+            slot["external_busy"] |= bool(slot["external_pids"])
+        by_device = {f"/dev/alixpu_ppu{slot['index']}": slot for slot in candidates}
+        external = (pid for pid, pgid in processes.items() if pid not in managed and pgid not in managed)
+        for pid, devices in gpu_device_holders(external, by_device):
+            for device in devices:
+                slot = by_device[device]
+                slot["external_busy"] = True
+                slot["external_pids"] = sorted({*slot["external_pids"], pid})
+        warning = None if slots else "PPU probe returned no GPU inventory. Configured GPU indices were used."
+        return candidates, warning
+
+    output = capture(["/bin/sh", "-c", custom])
     slots = []
-    by_uuid = {}
     if output:
         try:
             rows = json.loads(output)
@@ -187,23 +218,7 @@ def ppu_slots(request, processes, managed, leased_gpu_pgids):
                     row.get("external_busy"),
                 ))
         else:
-            by_uuid = csv_slots(output)
-            slots = list(by_uuid.values())
-    if not custom:
-        compute = capture(["ppu-smi", *COMPUTE_QUERY])
-        attribute_compute_apps(by_uuid, compute, processes, managed, leased_gpu_pgids)
-        candidates = slots or [gpu_slot(index) for index in (request["gpu_ids"] or [])]
-        for slot in candidates:
-            slot["external_busy"] |= bool(slot["external_pids"])
-        by_device = {f"/dev/alixpu_ppu{slot['index']}": slot for slot in candidates}
-        external = (pid for pid, pgid in processes.items() if pid not in managed and pgid not in managed)
-        for pid, devices in gpu_device_holders(external, by_device):
-            for device in devices:
-                slot = by_device[device]
-                slot["external_busy"] = True
-                slot["external_pids"] = sorted({*slot["external_pids"], pid})
-        warning = None if slots else "PPU probe returned no GPU inventory. Configured GPU indices were used."
-        return candidates, warning
+            slots = list(csv_slots(output).values())
     if slots:
         return slots, None
     return (

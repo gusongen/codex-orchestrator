@@ -404,11 +404,36 @@ class DispatchTests(unittest.TestCase):
                 patch("sys.stdout", new_callable=io.StringIO) as stdout:
             self.assertEqual(main(["add-tasks", "--run-dir", str(self.run_dir), "--tasks", str(tasks),
                                    "--auto-resume"]), 0)
-        spawn.assert_called_once()
+        spawn.assert_called_once_with(self.run_dir, 20.0, False)
         result = json.loads(stdout.getvalue())
         self.assertTrue(result["controller_alive"])
         self.assertEqual(result["added_tasks"], ["two"])
         self.assertFalse((self.run_dir / "stop.flag").exists())
+
+    def test_add_tasks_auto_resume_reuses_controller_settings(self):
+        self.config([self.task("job")], {"a": self.host()})
+        with patch.object(self.controller, "_spawn", return_value=os.getpid()):
+            self.controller.start_detached(self.run_dir, self.cluster, self.manifest,
+                                           poll_interval_s=2.5, caffeinate=True)
+        self.assertEqual(json.loads((self.run_dir / "controller.json").read_text()),
+                         {"poll_interval_s": 2.5, "caffeinate": True})
+        (self.run_dir / "controller.pid").unlink()
+        stop_flag = self.run_dir / "stop.flag"
+        stop_flag.write_text("stop")
+        tasks = self.root / "additional.json"
+        tasks.write_text(json.dumps({"tasks": [self.task("two")]}))
+
+        def restart(*args):
+            self.assertFalse(stop_flag.exists())
+            return os.getpid()
+
+        with patch("codex_orch.remote.controller.RemoteController", return_value=self.controller), \
+                patch.object(self.controller, "_spawn", side_effect=restart) as spawn, \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(main(["add-tasks", "--run-dir", str(self.run_dir), "--tasks", str(tasks),
+                                   "--auto-resume"]), 0)
+        spawn.assert_called_once_with(self.run_dir, 2.5, True)
+        self.assertTrue(json.loads(stdout.getvalue())["controller_alive"])
 
     def test_transfer_manifest_and_receipt_bytes_survive_later_pulls(self):
         self.config([self.task("job")], {"a": self.host()})
@@ -1623,6 +1648,9 @@ esac
         exec(REMOTE_PROBE_SCRIPT, namespace)
         gpu_query = namespace["GPU_QUERY"]
         compute_query = namespace["COMPUTE_QUERY"]
+        ppu_query = ["--query-ppu=index,uuid,memory.total,memory.used,utilization.ppu",
+                     "--format=csv,noheader,nounits"]
+        ppu_compute_query = ["--query-compute-apps=ppu_uuid,pid,used_memory", "--format=csv,noheader,nounits"]
         proc = self.root / "proc"
         for pid in (41, 42):
             directory = proc / str(pid) / "fd"
@@ -1632,13 +1660,25 @@ esac
         namespace["gpu_device_holders"] = lambda pids, devices: device_holders(pids, devices, proc)
         custom_output = '[{"index": 2, "memory_used_mb": 34}]'
         custom = f"printf '%s' {shlex.quote(custom_output)}"
+        inventory = "1, PPU-2, 32768, 1200, 14"
+        apps = "PPU-2, 43, 1200"
+        probe_calls = [["nvidia-smi", *gpu_query], ["ppu-smi", *ppu_query]]
+        native_calls = [*probe_calls, ["ppu-smi", *ppu_compute_query]]
+        legacy_inventory_calls = [*probe_calls, ["ppu-smi", *gpu_query]]
         for command, responses, expected_calls, expected_slot, warning in (
-            (None, [None, "1, PPU-2, 32768, 1200, 14", "PPU-2, 43, 1200"],
-             [["nvidia-smi", *gpu_query], ["ppu-smi", *gpu_query], ["ppu-smi", *compute_query]],
+            (None, [None, inventory, apps], native_calls,
              GpuSlotSnapshot(1, 32768, 1200, 14, [41, 43], True), None),
-            (None, [None, "1, PPU-2, 32768, 1200, 14", None],
-             [["nvidia-smi", *gpu_query], ["ppu-smi", *gpu_query], ["ppu-smi", *compute_query]],
+            (None, [None, None, inventory, None, apps],
+             [*legacy_inventory_calls, ["ppu-smi", *ppu_compute_query], ["ppu-smi", *compute_query]],
+             GpuSlotSnapshot(1, 32768, 1200, 14, [41, 43], True), None),
+            (None, [None, "unusable inventory", inventory, ""],
+             [*legacy_inventory_calls, ["ppu-smi", *ppu_compute_query]],
              GpuSlotSnapshot(1, 32768, 1200, 14, [41], True), None),
+            (None, [None, inventory, ""], native_calls,
+             GpuSlotSnapshot(1, 32768, 1200, 14, [41], True), None),
+            (None, [None, None, None], legacy_inventory_calls,
+             GpuSlotSnapshot(1, external_pids=[41], external_busy=True),
+             "PPU probe returned no GPU inventory. Configured GPU indices were used."),
             (custom, [custom_output],
              [["/bin/sh", "-c", custom]], GpuSlotSnapshot(2, memory_used_mb=34), None),
             (custom, [None], [["/bin/sh", "-c", custom]], GpuSlotSnapshot(2),
