@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -243,6 +243,7 @@ class SshResult:
     duration_s: float
     timed_out: bool = False
     error: str | None = None
+    members: list[dict[str, Any]] = field(default_factory=list)
 
 
 def build_ssh_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -496,7 +497,7 @@ else:
 """
 
 
-def _extract_tar(archive_file: io.BufferedIOBase, dest_dir: Path, limit: int) -> None:
+def _extract_tar(archive_file: io.BufferedIOBase, dest_dir: Path, limit: int) -> list[Path]:
     root = dest_dir.resolve()
     with tarfile.open(fileobj=archive_file, mode="r:") as archive:
         entries = {}
@@ -543,6 +544,8 @@ def _extract_tar(archive_file: io.BufferedIOBase, dest_dir: Path, limit: int) ->
                     os.replace(temporary.name, target)
                 finally:
                     Path(temporary.name).unlink(missing_ok=True)
+
+    return sorted(target for target, member in entries.items() if member.isfile())
 
 
 def _byte_limit(max_mb: int) -> int:
@@ -958,10 +961,17 @@ set +u
                         if ssh.poll() is None:
                             ssh.kill()
                 stderr = _read_capture(errors)
-                if code == 0:
+                result = _result(started, code, stderr=stderr)
+                if result.ok:
                     archive.seek(0)
-                    _extract_tar(archive, local_dest_dir, limit)
-                return _result(started, code, stderr=stderr)
+                    root = local_dest_dir.resolve()
+                    result.members = [
+                        {"relative_path": path.relative_to(root).as_posix(), "size_bytes": path.stat().st_size,
+                         "sha256": compute_file_sha256(path)}
+                        for path in _extract_tar(archive, root, limit)
+                    ]
+                    result.members.sort(key=lambda item: item["relative_path"])
+                return result
             except subprocess.TimeoutExpired:
                 return _timeout_result(
                     started, subprocess.TimeoutExpired("ssh", timeout_s, stderr=_read_capture(errors)),

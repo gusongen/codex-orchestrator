@@ -36,7 +36,8 @@ _TAIL_CHARS = 8000
 
 _ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _COLLECTION_ERROR = re.compile(
-    r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|ERROR collecting)\b", re.IGNORECASE
+    r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|ERROR collecting|unittest\.loader\._FailedTest)\b"
+    r"|Failed to import test module:", re.IGNORECASE
 )
 _UNITTEST_COLLECTED = re.compile(r"(?m)^\s*Ran (\d+) tests?\b")
 _UNITTEST_SUMMARY = re.compile(r"(?m)^\s*(?:OK|FAILED)(?: \(([^()\n]*)\))?\s*$")
@@ -132,7 +133,7 @@ def _validate_contract(contract: object) -> None:
 
 
 def load_trusted_contract(
-    repo_root: Path, base_oid: str, *, contract_path: str | Path | None = None
+    repo_root: Path, base_oid: str | None, *, contract_path: str | Path | None = None
 ) -> tuple[dict, str]:
     source = f"git:{base_oid}:{CONTRACT_FILENAME}"
     try:
@@ -312,6 +313,8 @@ def _run_verify_command(argv: list[str], worktree: Path, cwd: Path, timeout_s: i
         key: value for key, value in build_child_env().items()
         if not _CREDENTIAL_KEY.search(key) and redact_secrets(value) == value
     }
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        env.setdefault(key, "1")
     env["PWD"] = str(cwd)
     env["GIT_CEILING_DIRECTORIES"] = str(worktree.parent)
     deadline = time.monotonic() + timeout_s
@@ -403,6 +406,40 @@ def run_host_verification(
     return result
 
 
+def run_non_git_verification(
+    target_root: Path,
+    *,
+    snapshot_digest: str,
+    verify_argv: Sequence[str],
+    out_path: Path,
+    timeout_s: int,
+    policy_source: str,
+    protected_violations: Sequence[str],
+    allowed_violations: Sequence[str],
+) -> dict:
+    started = time.monotonic()
+    result = {
+        "ok": False, "non_git": True, "base_oid": None,
+        "candidate_tree_oid": snapshot_digest, "reconstructed_tree_oid": snapshot_digest,
+        "argv": list(verify_argv), "cwd_rel": ".", "policy_source": policy_source,
+        "protected_violations": list(protected_violations), "allowed_violations": list(allowed_violations),
+        "exit_code": 125, "timed_out": False, "stdout_tail": "", "stderr_tail": "",
+    }
+    try:
+        if protected_violations or allowed_violations:
+            result["exit_code"] = 5
+            raise ValueError("verification blocked by the workspace path policy")
+        if not _is_argv(result["argv"]) or timeout_s <= 0:
+            raise ValueError("verification requires a non-empty argv list and a positive timeout")
+        code, timed_out, stdout, stderr = _run_verify_command(result["argv"], target_root, target_root, timeout_s)
+        result.update(ok=code == 0, exit_code=code, timed_out=timed_out, stdout_tail=stdout, stderr_tail=stderr)
+    except (OSError, ValueError, RuntimeError) as exc:
+        result["stderr_tail"] = redact_secrets(_error_text(exc))[-_TAIL_CHARS:]
+    result["duration_s"] = round(time.monotonic() - started, 3)
+    _atomic_write(out_path, (json.dumps(result, indent=2) + "\n").encode("utf-8"))
+    return result
+
+
 def analyze_test_outcome(exit_code: int, stdout: str, stderr: str, *, allow_skips: bool = False) -> dict:
     output = _ANSI_CSI.sub("", f"{stdout}\n{stderr}")
     collection_error = bool(_COLLECTION_ERROR.search(output))
@@ -419,7 +456,10 @@ def analyze_test_outcome(exit_code: int, stdout: str, stderr: str, *, allow_skip
         counts = {key: int(count) for key, count in re.findall(r"\b(\w+)=(\d+)\b", summary)}
         skipped = counts.get("skipped", 0)
         failed = counts.get("failures", 0)
-        collection_error |= bool(counts.get("errors", 0))
+        if collected is not None and collected > 0 and not collection_error:
+            failed += counts.get("errors", 0)
+        else:
+            collection_error |= bool(counts.get("errors", 0))
 
     for line in output.splitlines():
         line = line.strip(" =")

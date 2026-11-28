@@ -1,6 +1,6 @@
-# Session Handoff Packet Template (`v3.7`)
+# Session Handoff Packet Template (`v4.1`)
 
-Write your draft Handoff Packet (`1.5K–3.5K` tokens; hard bounds `400 B – 16 KB`, with a `<= 16 KB` draft budget (16,384 bytes)) following all 8 sections below before invoking `handoff.sh create`. Compress prior-hop history into current facts, decisions, and pitfalls before adding current evidence. Remove every `<!-- ... -->` comment before submission (`handoff.sh` fails closed on unresolved placeholders, missing sections, nonexistent paths in Sections 6–7, or unredacted secrets). Section `## 9. Deterministic Runtime Snapshot` is collected and appended automatically by `handoff.sh`.
+Write your draft Handoff Packet (`1.5K–3.5K` tokens; hard bounds `400 B – 24 KB`, with a `<= 24 KB` draft budget (24,576 bytes)) following all 8 sections below before invoking `handoff.sh create`. Compress prior-hop history into current facts, decisions, and pitfalls before adding current evidence. Remove every `<!-- ... -->` comment before submission (`handoff.sh` fails closed on unresolved placeholders, missing sections, nonexistent paths in Sections 6–7, or unredacted secrets). Section `## 9. Deterministic Runtime Snapshot` is collected and appended automatically by `handoff.sh`.
 
 ```markdown
 ## 1. Objective & Immutable Constraints
@@ -19,8 +19,20 @@ Write your draft Handoff Packet (`1.5K–3.5K` tokens; hard bounds `400 B – 16
 ## 3. Verified Facts & Evidence Anchors
 - Separate confirmed facts from hypotheses. Cite exact `file:line`, commit SHAs, command exit codes, and measured metrics.
 
+### Concept Glossary（术语人话表）
+
+Optional and recommended for multi-hop research. Pair each new experiment or model codename with a plain Chinese explanation of its physical meaning or structural role so every successor can interpret it.
+
+### Current Milestone Stack（当前有效基线栈）
+
+Optional and recommended for multi-hop research. List the active baseline components and their verified artifact or receipt pointers. Link the relevant `codex-rsi` receipt or series when available.
+
 ## 4. Architecture & Decisions Locked
 - Record settled design decisions and *why* each was chosen so the successor does not re-litigate closed tradeoffs.
+
+### Occam Check（复杂度自检）
+
+Optional and recommended after at least 3 consecutive research hops. In 1–2 sentences, state whether added structural complexity produced a measured gain over simpler baselines and which components can be simplified or removed. Flag any comparison that still needs verification.
 
 ## 5. Dead Ends & Do-Not-Repeat Pitfalls
 - List failed approaches, root causes of resolved bugs, and environment quirks (e.g., missing local packages, non-default SSH ports, API limitations) so the successor never repeats them.

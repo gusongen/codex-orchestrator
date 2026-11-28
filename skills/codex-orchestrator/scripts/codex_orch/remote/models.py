@@ -28,7 +28,7 @@ SAFE_SSH_OPTION_KEYS = frozenset({
     "Compression", "IPQoS", "ForwardAgent", "IdentitiesOnly", "TCPKeepAlive",
 })
 DEFAULT_PULL_EXCLUDES = ("*.pt", "*.pth", "*.ckpt", "*.npy", "*.bin", "*.safetensors")
-TERMINAL_TASK_STATES = frozenset({"completed", "failed", "blocked_dep", "cancelled"})
+TERMINAL_TASK_STATES = frozenset({"completed", "failed", "blocked_dep", "cancelled", "stalled"})
 _BUILTINS = frozenset({
     "task_id", "run_id", "out_dir", "attempt_dir", "gpu_ids", "num_gpus",
     "host_id", "work_root", "inputs_dir",
@@ -103,8 +103,8 @@ class _JsonRecord:
 @dataclass
 class HostConfig(_JsonRecord):
     id: str
-    ssh_target: str
-    work_root: str
+    ssh_target: str = ""
+    work_root: str = ""
     ssh_port: int = 22
     ssh_options: tuple[str, ...] = ()
     max_ssh_concurrency: int = 2
@@ -125,15 +125,27 @@ class HostConfig(_JsonRecord):
     vars: dict[str, str] = field(default_factory=dict)
     max_concurrent_cpu_tasks: int = 1
     ppu_probe_cmd: str | None = None
+    backend: str = "ssh_host"
+    backend_config: dict[str, Any] = field(default_factory=dict)
+    yield_max_busy_gpus: int | None = None
+    gpu_cooldown_s: int = 120
+    max_drain_wait_s: int | None = 900
 
     def __post_init__(self) -> None:
         _validate_id(self.id, "host ID")
-        if (
-            not isinstance(self.ssh_target, str)
-            or not VALID_SSH_TARGET_RE.fullmatch(self.ssh_target)
-            or self.ssh_target.startswith("-")
-        ):
-            raise ValidationError(f"Invalid SSH target: {self.ssh_target!r}")
+        if self.backend not in ("ssh_host", "batch_cli"):
+            raise ValidationError(f"Invalid execution backend: {self.backend!r}")
+        if not isinstance(self.backend_config, dict):
+            raise ValidationError("backend_config must be an object")
+        if self.backend == "ssh_host" or self.ssh_target != "":
+            if (not isinstance(self.ssh_target, str) or not VALID_SSH_TARGET_RE.fullmatch(self.ssh_target)
+                    or self.ssh_target.startswith("-")):
+                raise ValidationError(f"Invalid SSH target: {self.ssh_target!r}")
+        self.gpu_cooldown_s = _integer(self.gpu_cooldown_s, "gpu_cooldown_s", 0)
+        for name in ("yield_max_busy_gpus", "max_drain_wait_s"):
+            value = getattr(self, name)
+            if value is not None:
+                _integer(value, name, 1)
         self.ssh_port = _integer(self.ssh_port, "ssh_port", 1, 65535)
         if isinstance(self.ssh_options, str):
             raise ValidationError("ssh_options must be an array of strings")
@@ -144,7 +156,7 @@ class HostConfig(_JsonRecord):
             _validate_path(self.mirror_root, "mirror_root", absolute=True)
         if self.accelerator not in ("nvidia", "ppu", "cpu"):
             raise ValidationError(f"Invalid accelerator: {self.accelerator!r}")
-        if self.external_gpu_policy not in ("skip_gpu", "preempt_gpu", "yield_host", "ignore"):
+        if self.external_gpu_policy not in ("skip_gpu", "preempt_gpu", "yield_gpu", "yield_host", "ignore"):
             raise ValidationError(f"Invalid external GPU policy: {self.external_gpu_policy!r}")
         if self.gpu_ids is not None:
             self.gpu_ids = tuple(_integer(index, "GPU index", 0) for index in self.gpu_ids)
@@ -283,6 +295,8 @@ class TaskSpec(_JsonRecord):
     retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
     timeout_s: int | None = None
     stall_timeout_s: int | None = None
+    log_stall_grace_s: int | None = None
+    max_drain_wait_s: int | None = None
     env: dict[str, str] = field(default_factory=dict)
     manifest_index: int = 0
     allow_shell_errors: bool = False
@@ -292,7 +306,7 @@ class TaskSpec(_JsonRecord):
         self.gpus = _integer(self.gpus, "gpus", 0)
         if type(self.allow_shell_errors) is not bool:
             raise ConfigError("allow_shell_errors must be a boolean")
-        for name in ("timeout_s", "stall_timeout_s"):
+        for name in ("timeout_s", "stall_timeout_s", "log_stall_grace_s", "max_drain_wait_s"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
                 raise ConfigError(f"{name} must be a positive integer")
@@ -476,6 +490,8 @@ class TaskAttempt(_JsonRecord):
     last_log_size: int | None = None
     last_log_mtime: float | None = None
     cancel_reason: str | None = None
+    last_log_line: str = ""
+    last_log_change_at: float | None = None
 
 
 @dataclass
@@ -520,6 +536,8 @@ class HostRuntime(_JsonRecord):
     disk_full: bool = False
     gpus: list[GpuSlotSnapshot] = field(default_factory=list)
     draining_since: float | None = None
+    next_preflight_at: float | None = None
+    preflight_failures: int = 0
     mount_error: str | None = None
 
     def __post_init__(self) -> None:

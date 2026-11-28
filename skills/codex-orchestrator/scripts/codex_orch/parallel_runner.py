@@ -151,6 +151,8 @@ def usage():
     isolation.add_argument("--shared-dir", action="store_true",
                            help="run directly in each task directory (implement defaults to "
                                 "managed worktrees in Git repositories with a valid HEAD)")
+    parser.add_argument("--allow-shared-non-git", action="store_true",
+                        help="allow concurrent implement tasks without Git worktrees")
     parser.add_argument("--keep-worktrees", action="store_true",
                         help="preserve successful worktrees as well as failed worktrees")
     parser.add_argument("--dirty-policy", choices=("fail", "head"), default="fail",
@@ -185,9 +187,12 @@ def git_path(output):
 
 
 def repo_for(path):
-    root = git(path, "rev-parse", "--show-toplevel", check=False)
-    if root.returncode == 0 and git(path, "rev-parse", "--verify", "HEAD", check=False).returncode == 0:
-        return git_path(root.stdout).resolve()
+    try:
+        root = git(path, "rev-parse", "--show-toplevel", check=False)
+        if root.returncode == 0 and git(path, "rev-parse", "--verify", "HEAD", check=False).returncode == 0:
+            return git_path(root.stdout).resolve()
+    except FileNotFoundError:
+        pass
     return None
 
 
@@ -323,10 +328,10 @@ def prepare_tasks(options, out_dir, verify_requested):
             root = repo_for(target)
             if options.worktree and root is None:
                 raise ValueError("--worktree requires a Git work tree with a valid HEAD")
-            if options.shared_dir or (mode != "implement" and not options.worktree):
+            if root is None:
+                isolation = "none" if mode == "implement" else "shared-dir"
+            elif options.shared_dir or (mode != "implement" and not options.worktree):
                 isolation = "shared-dir"
-            elif root is None:
-                isolation = "shared-dir-non-git"
             else:
                 isolation = "managed-worktree"
             if root is not None and root not in repos:
@@ -383,6 +388,10 @@ def prepare_tasks(options, out_dir, verify_requested):
             "external_add_dirs": [str(path) for path in add_dirs
                                   if isolation != "managed-worktree" or not path.is_relative_to(root)],
         })
+    non_git_writes = sum(task["mode"] == "implement" and task["git_root"] is None for task in tasks)
+    if non_git_writes >= 2 and options.max_parallel > 1 and not options.allow_shared_non_git:
+        raise ValueError("multiple non-Git implement tasks require --allow-shared-non-git, "
+                         "a single implement task, or serial execution with --max-parallel 1")
     if verify_requested and not any(task["isolation"] == "managed-worktree" for task in tasks):
         raise ValueError("combined verification requires at least one managed Git worktree")
     return tasks, verification_commands
@@ -552,6 +561,7 @@ def run_one(task, run_codex, options, table):
     except (ValueError, OSError, RuntimeError) as exc:
         errors.append(error_text(exc))
 
+    worker_error_count = len(errors)
     wall = round(time.monotonic() - start, 3)
     changed_files = (data.get("modified_files") or []) if worktree is None else []
     patch_file = None
@@ -559,6 +569,10 @@ def run_one(task, run_codex, options, table):
     base_oid = task["base_oid"]
     final_tree_oid = reconstructed_tree_oid = None
     custody_verified = False
+    if task["isolation"] == "none" and isinstance(data.get("patch"), dict):
+        changed_files = data["patch"].get("changed_files", [])
+        patch_file = data["patch"].get("patch_file")
+        patch_bytes = data["patch"].get("patch_bytes", 0)
     policies = {}
     violation_status = None
     if task["worktree_registered"] and task_out_ready:
@@ -599,6 +613,12 @@ def run_one(task, run_codex, options, table):
 
     if errors and returncode == 0:
         returncode = 1
+    status = data.get("status")
+    if errors and (len(errors) != worker_error_count or status not in (
+        "paused_quota", "timeout", "stall_timeout", "schema_error", "cancelled",
+        "verification_failed", "tdd_red_failed", "protected_path_violation", "scope_violation",
+    )):
+        status = "error"
     data.update({
         "task": task["name"],
         "isolation": task["isolation"],
@@ -608,9 +628,7 @@ def run_one(task, run_codex, options, table):
         "effort": data.get("effort", task["overrides"]["effort"]),
         "speed": data.get("speed", task["overrides"]["speed"]),
         "verbosity": data.get("verbosity", task["overrides"]["verbosity"]),
-        "status": violation_status or (
-            "error" if errors else data.get("status", "ok" if returncode == 0 else "error")
-        ),
+        "status": violation_status or status or ("ok" if returncode == 0 else "error"),
         "exit_code": returncode,
         "duration_s": data.get("duration_s", wall),
         "wrapper_wall_s": wall,
@@ -741,7 +759,7 @@ def print_summary(summary, path):
     print(f"wall_duration_s: {summary['wall_duration_s']} "
           f"(sum_workers_s={summary['sum_worker_duration_s']})")
     print(f"parallel_summary: {path}")
-    print(f"merge_ok: {str(summary['merge_ok']).lower()}")
+    print(f"merge_ok: {json.dumps(summary['merge_ok'])}")
     for check in summary["merge_check"]:
         status = "ok" if check["ok"] else "error"
         print(f"merge_check: {status} {check['git_root']} "
@@ -800,10 +818,10 @@ def main():
         results = [future.result() for future in futures]
     groups = patch_groups(tasks, results, include_empty=verify_requested)
     checks, trees = check_merges(groups, worktrees, snapshot=verify_requested)
-    merge_ok = all(check["ok"] for check in checks)
+    merge_ok = all(check["ok"] for check in checks) if checks else None
     failed_groups = {(task["git_root"], task["base_oid"]) for task, result in zip(tasks, results)
                      if result["exit_code"] != 0}
-    all_ok = merge_ok and all(not check["error"] for check in checks) and not failed_groups
+    all_ok = (merge_ok is not False) and all(not check["error"] for check in checks) and not failed_groups
     summary = {
         "status": "ok" if all_ok else "error",
         "mode": options.mode,
@@ -820,7 +838,9 @@ def main():
         summary["ownership_table_injected"] = True
     exit_code = 0 if all_ok else 1
     for status in ("protected_path_violation", "scope_violation"):
-        if any(result["status"] == status and result["exit_code"] == 5 for result in results):
+        if any(result["status"] == status and result["exit_code"] == 5
+               and (result.get("protected_violations") or result.get("allowed_violations"))
+               for result in results):
             summary["status"], exit_code = status, 5
             break
     if verify_requested:

@@ -218,7 +218,7 @@ def _validate_packet(packet_path, workspaces, environ):
         errors.append("Packet contains unresolved HTML comments or placeholders")
     token = environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
     redacted = redact_secrets(text)
-    token_offsets = [match.start() for match in re.finditer(re.escape(token), text)] if token else []
+    token_offsets = [match.start() for match in re.finditer(re.escape(token), text)] if len(token) >= 8 else []
     has_secret = redacted != text or bool(token_offsets)
     if has_secret:
         pattern_offsets = list(secret_pattern_offsets(text))
@@ -528,6 +528,11 @@ def build_bootstrap_prompt(*, packet_path: Path, manifest_path: Path, prev_conve
         )
     else:
         action = "pause：用不超过 5 行中文确认就绪状态并说明第 8 节待决事项，然后等待用户确认。"
+    if hop_index >= 3 and hop_index % 3 == 0:
+        action += (
+            "（每 3 跳节奏提醒：推进下一步前，先向用户输出 <= 15 行的《当前研究主线与里程碑状态速览》，"
+            "含新增术语人话说明与复杂度自检。）"
+        )
     verification = (
         "在 3 秒内运行 `git rev-parse HEAD` 和 `git status --short`，与第 9 节快照核对。"
         if has_git_workspace else "核对当前工作目录及第 9 节快照中记录的工作区路径。"

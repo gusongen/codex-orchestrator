@@ -51,7 +51,7 @@ def classify_quota_error(events_text: str, stderr_text: str) -> bool:
 def _read_process_table() -> dict[int, tuple[int, int, str]] | None:
     try:
         result = subprocess.run(
-            ["ps", "-Ao", "pid=,ppid=,pgid=,lstart="], env={**os.environ, "LC_ALL": "C"},
+            ["ps", "-Ao", "pid=,ppid=,pgid=,stat=,lstart="], env={**os.environ, "LC_ALL": "C"},
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, timeout=2.0, check=False,
         )
@@ -63,7 +63,9 @@ def _read_process_table() -> dict[int, tuple[int, int, str]] | None:
     table = {}
     for line in result.stdout.splitlines():
         try:
-            pid, ppid, pgid, lstart = line.split(None, 3)
+            pid, ppid, pgid, state, lstart = line.split(None, 4)
+            if state.startswith("Z"):
+                continue
             table[int(pid)] = (int(ppid), int(pgid), lstart.strip())
         except ValueError:
             continue
@@ -269,25 +271,37 @@ def run_supervised(
                 reader.start()
                 readers.append(reader)
 
+            root_was_alive = True
             while True:
                 if received_signal is not None or not errors.empty():
                     break
                 root_alive = proc.poll() is None
-                # A sampled descendant can keep the output pipes open after the root exits.
-                if not root_alive and (observed_descendants or not any(reader.is_alive() for reader in readers)):
-                    break
                 with activity_lock:
                     now = time.monotonic()
                     idle_s = now - last_activity_mono
+                if now - last_snapshot >= 0.5 or (root_was_alive and not root_alive):
+                    table = _read_process_table()
+                    if table is None:
+                        observed_descendants = {
+                            pid: identity for pid, identity in observed_descendants.items()
+                            if _target_exists(os.kill, pid)
+                        }
+                    else:
+                        observed_descendants = _matching_descendants(observed_descendants, table)
+                        for pid in (proc.pid, *observed_descendants):
+                            observed_descendants.update(_snapshot_descendants(pid, table))
+                    last_snapshot = time.monotonic()
+                root_was_alive = root_alive
+                # Wait for EOF from a clean exit unless a live descendant is holding the pipes.
+                if not root_alive and (observed_descendants or not any(reader.is_alive() for reader in readers)
+                                       or _target_exists(os.killpg, proc.pid)):
+                    break
                 if timeout_s > 0 and now - start_mono >= timeout_s:
                     timed_out = True
                     break
                 if stall_timeout_s > 0 and idle_s >= stall_timeout_s:
                     timed_out = stall_timed_out = True
                     break
-                if root_alive and now - last_snapshot >= 0.5:
-                    observed_descendants.update(_snapshot_descendants(proc.pid))
-                    last_snapshot = time.monotonic()
                 time.sleep(0.02)
         finally:
             if _process_needs_cleanup(proc) or observed_descendants:

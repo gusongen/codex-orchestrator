@@ -2,11 +2,13 @@
 
 import json
 import shlex
+from pathlib import Path
 
 
 RESEARCH_SCHEMA = {
     "type": "object",
     "properties": {
+        "verdict": {"type": "string", "enum": ["analysis_ready", "needs_more_evidence", "blocked"]},
         "status": {"type": "string"},
         "summary": {"type": "string"},
         "claims": {
@@ -24,12 +26,13 @@ RESEARCH_SCHEMA = {
         },
         "knowledge_gaps": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["status", "summary", "claims", "knowledge_gaps"],
+    "required": ["verdict", "status", "summary", "claims", "knowledge_gaps"],
 }
 
 CRITIQUE_SCHEMA = {
     "type": "object",
     "properties": {
+        "verdict": {"type": "string", "enum": ["sound", "needs_revision", "flawed", "blocked"]},
         "status": {"type": "string"},
         "summary": {"type": "string"},
         "challenges": {
@@ -45,11 +48,29 @@ CRITIQUE_SCHEMA = {
             },
         },
     },
-    "required": ["status", "summary", "challenges"],
+    "required": ["verdict", "status", "summary", "challenges"],
 }
 
 
+def normalize_result(result, schema, *list_fields):
+    if (isinstance(result, dict)
+            and result.get("verdict") in schema["properties"]["verdict"]["enum"]
+            and isinstance(result.get("status"), str) and isinstance(result.get("summary"), str)
+            and all(isinstance(result.get(field), list) for field in list_fields)):
+        return result
+    return {
+        "verdict": "blocked", "status": "error", "summary": "The agent returned malformed output.",
+        **{field: [] for field in list_fields},
+    }
+
+
 async def main():
+    timeout = args.get("timeout", 300)
+    runner = (Path(globals()["__file__"]).resolve().parents[1] / "scripts" / "run_codex.sh"
+              if "__file__" in globals() else None)
+    if runner is None or not runner.is_file():
+        runner = (Path.home() / ".gemini/config/plugins/codex-orchestrator"
+                  / "skills/codex-orchestrator/scripts/run_codex.sh")
     corpus_dir = args["corpus_dir"]
     slices = args["slices"]
     out_dir = args["out_dir"].rstrip("/")
@@ -57,8 +78,8 @@ async def main():
     def worker_prompt(mode, worker_dir, spec):
         spec_path = f"{worker_dir}/spec.md"
         command = shlex.join([
-            "run_codex.sh", mode, "--structured", "--ephemeral", "--dir", corpus_dir,
-            "--spec", spec_path, "--out-dir", worker_dir,
+            str(runner), mode, "--structured", "--ephemeral", "--dir", corpus_dir,
+            "--spec", spec_path, "--out-dir", worker_dir, "--timeout", str(timeout),
         ])
         return (
             f"Create the artifact directory {worker_dir!r} and save this brief at {spec_path!r}:\n"
@@ -86,12 +107,14 @@ async def main():
             "Ground conclusions in the corpus. Cite source IDs and precise locations, "
             "distinguish verified claims from inferences, and record evidence gaps."
         )
-        return await agent(
+        result = await agent(
             prompt=worker_prompt("research", f"{out_dir}/slice-{idx:03d}", brief),
             schema=RESEARCH_SCHEMA,
             role=f"Research {name}",
             type_name="codex-worker",
         )
+
+        return normalize_result(result, RESEARCH_SCHEMA, "claims", "knowledge_gaps")
 
     phase("Research corpus slices")
     results = await parallel(list(enumerate(slices, start=1)), research_slice)
@@ -108,12 +131,14 @@ async def main():
             "counter-evidence, and precise source locations.\n\n"
             f"{questions}"
         )
-        summary["critique"] = await agent(
+        result = await agent(
             prompt=worker_prompt("critique", f"{out_dir}/blind-critique", brief),
             schema=CRITIQUE_SCHEMA,
             role="Blind corpus critic",
             type_name="codex-worker",
         )
+
+        summary["critique"] = normalize_result(result, CRITIQUE_SCHEMA, "challenges")
 
     log(json.dumps(summary, ensure_ascii=False))
 

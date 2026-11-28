@@ -18,12 +18,14 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": [
-          "ssh_target",
-          "work_root"
-        ],
+        "required": ["work_root"],
         "additionalProperties": false,
         "properties": {
+          "backend": {"type": "string", "enum": ["ssh_host", "batch_cli"]},
+          "backend_config": {"type": "object", "additionalProperties": true},
+          "yield_max_busy_gpus": {"type": ["integer", "null"]},
+          "gpu_cooldown_s": {"type": "integer"},
+          "max_drain_wait_s": {"type": ["integer", "null"]},
           "ssh_target": {
             "type": "string",
             "description": "An SSH destination in host or user@host form."
@@ -63,7 +65,7 @@
             "enum": [
               "skip_gpu",
               "preempt_gpu",
-              "yield_host",
+              "yield_gpu", "yield_host",
               "ignore"
             ]
           },

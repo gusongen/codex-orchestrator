@@ -1,13 +1,21 @@
 # Codex Orchestrator CLI Reference
 
+## Short Entrypoint and Workspace Modes
+
+* Run `bin/codex-orch` from the plugin root. Its `run`, `parallel`, `dispatch`, and `handoff` subcommands forward arguments to `scripts/run_codex.sh`, `scripts/run_codex_parallel.sh`, `scripts/remote_dispatch.sh`, and `scripts/handoff.sh` in the orchestrator skill, respectively.
+* To use the optional `co` alias, run `mkdir -p ~/.local/bin` and `ln -sf "$PWD/bin/codex-orch" ~/.local/bin/co` from the plugin root with `~/.local/bin` on `PATH`.
+* `codex-orch run --mode <M>` is an alias for `codex-orch run <M>`. In a Git run with `--worktree`, pass `--keep-worktree` to retain the temporary worktree for post-run inspection.
+* For structured review of a non-Git directory, use `codex-orch run review --dir <DIR> --structured --prompt "<scope>"`. Supply Git selectors such as `--uncommitted` only for Git review. Non-Git Proof-of-Work uses a filesystem baseline instead of Git commit/tree identifiers.
+* Use `--allow-shared-non-git` on `parallel` only when explicitly opting into shared-directory execution for non-Git jobs. Shared execution requires coordination between writers.
+
 ## Declarative Profiles, Proof-of-Work & Opt-In Independent TDD
 
 * **Declarative Profiles ([`config/profiles.json`](../config/profiles.json))**: `consult` and `implement` default to `gpt-6.2-sol`. `review`, `resume`, `research`, `critique`, and `analyze` default to `gpt-6.2-astra` (resume can inherit its prior model). `verbosity_by_mode` sets `low` for `implement` and `medium` elsewhere, with explicit `--verbosity` and profile inheritance supported. Override routing with `--profiles-file` or `CODEX_ORCH_PROFILES_FILE`.
 * **Dispatch and Receipts**: `OUTPUT_CLARITY_FOOTER` asks exec workers for self-contained prose, exact anchors, and explicit verification gaps. Use `--no-clarity-footer` to omit it. `review --structured` uses `review-output-schema.json` with P0–P3 findings and unverified areas.
 * **Trusted Repo Contract (`.codex-orchestrator.json`)**: Optional JSON file read strictly from pre-run `base_oid` (`git show <base_oid>:.codex-orchestrator.json`) or `--contract <FILE>` (never from the candidate tree modified by Codex; rejects arbitrary `before_run` shell hooks). Supports `allowed_paths`, `protected_paths`, `dirty_policy`, `max_timeout_s`, and `verify_commands` (argv lists run with `shell=False` under stripped `build_child_env()`).
-* **Host-Side Proof-of-Work (`--verify-cmd` / `--verify-preset` / `--allowed-path` / `--protected-path`)**: Enforces hard path policies (exit `5` on violation) and runs host verification on a reconstructed clean worktree to emit `verification.json` (exit `6` on failure), strictly separate from Codex self-reported `verification[]`.
-* **Opt-In Cross-Model Independent TDD (`--tdd`)**: Best for bug fixes and algorithmic contracts:
-  1. Freezes immutable `test_snapshot` (`base_oid -> test_snapshot_commit`) via `--tdd-test-dir` or `--tdd-from-working-tree` + `--tdd-test-path`.
+* **Host-Side Proof-of-Work (`--verify-cmd` / `--verify-preset` / `--allowed-path` / `--protected-path`)**. Enforces path policies (exit `5` on violation) and writes host evidence to `verification.json` (exit `6` on failure). For Git, verification runs on a reconstructed candidate worktree.
+* **Opt-In Cross-Model Independent TDD (`--tdd`)**. For Git-backed bug fixes and algorithmic contracts, supply a host test command with `--verify-cmd` or select a supported `--verify-preset`.
+  1. Freeze an immutable `test_snapshot` (`base_oid -> test_snapshot_commit`). Use `--tdd-test-dir <DIR>` to overlay staged repo-relative tests or use repeatable `--tdd-test-path <GLOB>` to protect existing tests. Add `--tdd-from-working-tree` with `--tdd-test-path` to freeze matching tests from the caller's working tree. This option is mutually exclusive with `--tdd-test-dir`.
   2. Verifies **true RED** before launching Codex (exit `4` if tests pass, collect 0 tests, or hit `ImportError`/`SyntaxError`).
   3. Runs fresh Codex `implement` relative to `test_snapshot_commit` with frozen tests enforced in `protected_paths` (exit `5` on any add/edit/delete/rename of protected tests).
   4. Reconstructs combined candidate tree (`base_oid -> final_tree_oid`) and verifies **true GREEN** with zero unexpected skips (exit `6` on failure unless `--tdd-allow-skips`).
@@ -90,7 +98,11 @@ For `validate`, `plan`, and a fresh `start`, inventory resolution is `--cluster`
 | `uncordon --host <id> [--gpu <index>]` | Allows new placements on the selected host or GPU. |
 | `requeue --task <id>\|--failed` | Requeues a selected task or failed tasks. |
 | `cancel --task <id>\|--all` | Cancels a selected task or all tasks. |
-| `add-tasks --tasks <file.json>` | Validates and appends new tasks (array or manifest fragment) into an active run under lock. |
+| `logs --task <id> [--lines 60] [--format text\|json]` | Returns a bounded task log tail. |
+| `wait [--until change\|terminal] [--timeout 1800] [--poll-interval 15]` | Waits for a state change or a terminal run. |
+| `host-set --host <id> --ssh-target <target> [--ssh-port <port>]` | Updates the host SSH endpoint for the run. |
+| `add-tasks --tasks <file.json> [--auto-resume]` | Validates and appends tasks under lock and can resume the controller. |
+| `receipt --task <id> [--artifact <REL>...]` | Emits task evidence with `codex-rsi` v2 transfer-manifest interop. |
 | `pull [--task <id>] [--dest <dir>]` | Pulls lightweight results, defaulting to `<run_dir>/results/<task_id>/`. |
 | `stop [--kill-remote]` | Stops the controller. The flag stops active remote attempts and marks confirmed kills `cancelled`. |
 

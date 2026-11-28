@@ -125,6 +125,8 @@
             "null"
           ]
         },
+        "log_stall_grace_s": {"type": ["integer", "null"]},
+        "max_drain_wait_s": {"type": ["integer", "null"]},
         "stall_timeout_s": {
           "type": [
             "integer",
@@ -312,6 +314,8 @@
               "null"
             ]
           },
+          "log_stall_grace_s": {"type": ["integer", "null"]},
+          "max_drain_wait_s": {"type": ["integer", "null"]},
           "stall_timeout_s": {
             "type": [
               "integer",

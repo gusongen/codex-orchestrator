@@ -1,6 +1,7 @@
 """Verify the Google Antigravity plugin using only the standard library."""
 
 import ast
+import asyncio
 import base64
 import errno
 import fcntl
@@ -8,6 +9,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -95,7 +97,7 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertIsInstance(plugin, dict)
         self.assertEqual(plugin["name"], "codex-orchestrator")
         self.assertEqual(plugin["displayName"], "Codex Orchestrator")
-        self.assertEqual(plugin["version"], "4.0.1")
+        self.assertEqual(plugin["version"], "4.1.0")
         self.assertEqual(json.loads(PROFILES.read_text(encoding="utf-8"))["version"], plugin["version"])
         self.assertEqual(plugin["logo"], "assets/logo.svg")
         self.assertTrue((ROOT / plugin["logo"]).is_file())
@@ -353,7 +355,7 @@ class AntigravityPluginTests(unittest.TestCase):
                 "深度调研 / 红队辩论 / 实验核查",
             ),
             RULES: ("Communication Charter v3.2", "Dynamic Structure Routing", charter.name),
-            ROOT / "README.md": ("v4.0.1", "Communication Charter v3.2", charter.name),
+            ROOT / "README.md": ("v4.1.0", "Communication Charter v3.2", charter.name),
             SKILLS / "codex-orchestrator" / "SKILL.md": ("Communication Charter v3.2", charter.name),
             SKILLS / "impl" / "SKILL.md": ("Communication Charter v3.2", "lightweight route", charter.name),
             SKILLS / "review" / "SKILL.md": ("Communication Charter v3.2", "review", charter.name),
@@ -378,6 +380,72 @@ class AntigravityPluginTests(unittest.TestCase):
             for marker in ("Template A", "Template B"):
                 with self.subTest(path=path.relative_to(ROOT), stale=marker):
                     self.assertNotIn(marker, content)
+
+    def test_short_entrypoint_resolves_relative_and_absolute_symlinks(self):
+        entrypoint = ROOT / "bin/codex-orch"
+        self.assertEqual(stat.S_IMODE(entrypoint.stat().st_mode), 0o755)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "target").symlink_to(entrypoint)
+            link = root / "co"
+            link.symlink_to("target")
+            self.assertIn("{run|parallel|dispatch|handoff}", self._run([str(link), "--help"]))
+            self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.1.0")
+            for subcommand, script in (
+                ("run", "run_codex.sh"), ("parallel", "run_codex_parallel.sh"),
+                ("dispatch", "remote_dispatch.sh"), ("handoff", "handoff.sh"),
+            ):
+                with self.subTest(subcommand=subcommand):
+                    direct = subprocess.run([str(SCRIPTS / script), "--help"], capture_output=True, timeout=10)
+                    wrapped = subprocess.run([str(link), subcommand, "--help"], capture_output=True, timeout=10)
+                    self.assertEqual(wrapped.returncode, 0)
+                    self.assertEqual((wrapped.stdout, wrapped.stderr), (direct.stdout, direct.stderr))
+
+    def test_workflow_schemas_runner_and_malformed_output(self):
+        for name, schema_refs, config in (
+            ("research_parallel", {"RESEARCH_SCHEMA": "research", "CRITIQUE_SCHEMA": "critique"},
+             {"corpus_dir": "/tmp/corpus", "slices": [{"name": "first", "question": "What is known?"}],
+              "run_critique": True}),
+            ("debate_multi_critic", {"CRITIC_SCHEMA": "critique"},
+             {"proposal_path": "/tmp/proposal", "target_dir": "/tmp/corpus", "timeout": 45}),
+        ):
+            with self.subTest(workflow=name):
+                path = CORE_SKILL / "workflows" / f"{name}.py"
+                code = compile(path.read_bytes(), str(path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+                prompts, results = [], []
+
+                async def agent(*, prompt, schema, role, type_name):
+                    prompts.append(prompt)
+                    return ["malformed"] if len(prompts) == 1 else {
+                        "verdict": "sound", "status": "ok", "summary": "Malformed list field.",
+                        "challenges": None,
+                    }
+
+                async def parallel(items, worker):
+                    return [await worker(item) for item in items]
+
+                context = {
+                    "__file__": str(path), "args": {**config, "out_dir": "/tmp/workflow artifacts"},
+                    "agent": agent, "parallel": parallel, "phase": lambda _: None,
+                    "log": lambda message: results.append(json.loads(message)),
+                }
+                asyncio.run(eval(code, context))
+                for symbol, ref in schema_refs.items():
+                    reference = json.loads((REFERENCES / f"{ref}-output-schema.json").read_text())
+                    self.assertIn("verdict", context[symbol]["required"])
+                    self.assertEqual(context[symbol]["properties"]["verdict"]["enum"],
+                                     reference["properties"]["verdict"]["enum"])
+                for prompt in prompts:
+                    command = next(shlex.split(line) for line in prompt.splitlines() if " --timeout " in line)
+                    self.assertEqual(Path(command[0]), SCRIPTS / "run_codex.sh")
+                    self.assertEqual(command[command.index("--timeout") + 1], str(config.get("timeout", 300)))
+                output, = results
+                if name == "research_parallel":
+                    self.assertEqual(output["slices"][0]["result"]["verdict"], "blocked")
+                    self.assertEqual(output["critique"]["verdict"], "blocked")
+                else:
+                    self.assertEqual(output["prioritized_challenges"], [])
+                    self.assertTrue(all(item["result"]["verdict"] == "blocked" for item in output["critics"]))
 
     def test_scripts_syntax_and_no_personal_paths(self):
         for script in ("run_codex.sh", "run_codex_parallel.sh", HANDOFF_SH.name):
@@ -672,7 +740,7 @@ class SupervisorCleanupTests(unittest.TestCase):
 
     def test_group_cleanup_falls_back_to_root_when_process_table_fails(self):
         start = "Mon Nov 23 19:43:28 2026"
-        snapshot = subprocess.CompletedProcess([], 0, stdout=f" 101 100 101 {start}\n")
+        snapshot = subprocess.CompletedProcess([], 0, stdout=f" 101 100 101 S {start}\n")
         for failure in (subprocess.CompletedProcess([], 1), PermissionError()):
             for first in (snapshot, failure):
                 with self.subTest(failure=type(failure).__name__, tracked=first is snapshot):
@@ -685,7 +753,7 @@ class SupervisorCleanupTests(unittest.TestCase):
                         groups.append((101, signal.SIGTERM))
                     self.assert_signals(groups=groups)
                     self.assertEqual(run.call_count, 2)
-                    run.assert_called_with(["ps", "-Ao", "pid=,ppid=,pgid=,lstart="],
+                    run.assert_called_with(["ps", "-Ao", "pid=,ppid=,pgid=,stat=,lstart="],
                                            env={"LC_ALL": "C"}, stdout=subprocess.PIPE,
                                            stderr=subprocess.DEVNULL, text=True, timeout=2.0, check=False)
 
@@ -792,7 +860,7 @@ class CodexTestCase(unittest.TestCase):
         self.addCleanup(self._kill_fixture_grandchild, table)
         try:
             subprocess.run(
-                ["ps", "-Ao", "pid=,ppid=,pgid=,lstart="], env=self.env, capture_output=True,
+                ["ps", "-Ao", "pid=,ppid=,pgid=,stat=,lstart="], env=self.env, capture_output=True,
                 timeout=2, check=True,
             )
         except PermissionError:
@@ -803,7 +871,7 @@ class CodexTestCase(unittest.TestCase):
                 import sys
                 from pathlib import Path
 
-                assert sys.argv[1:] == ["-Ao", "pid=,ppid=,pgid=,lstart="]
+                assert sys.argv[1:] == ["-Ao", "pid=,ppid=,pgid=,stat=,lstart="]
                 print(Path({str(table)!r}).read_text(), end="")
                 """), encoding="utf-8")
             ps.chmod(0o755)
@@ -843,8 +911,8 @@ class CodexTestCase(unittest.TestCase):
             pending = table.with_suffix(".tmp")
             lstart = "Mon Nov 23 19:43:28 2026"
             pending.write_text(
-                f"{{os.getpid()}} {{os.getppid()}} {{os.getpgrp()}} {{lstart}}\\n"
-                f"{{child.pid}} {{os.getpid()}} {{os.getpgid(child.pid)}} {{lstart}}\\n"
+                f"{{os.getpid()}} {{os.getppid()}} {{os.getpgrp()}} S {{lstart}}\\n"
+                f"{{child.pid}} {{os.getpid()}} {{os.getpgid(child.pid)}} S {{lstart}}\\n"
             )
             pending.replace(table)
             time.sleep({1 if root_exits else 30})
@@ -1407,6 +1475,53 @@ class CodexWrapperTests(CodexTestCase):
         self.assertIs(summary["cancelled"], False)
         self.assertIsNone(summary["signal"])
 
+    def test_supervisor_prunes_exited_child_and_drains_readers(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch import supervisor
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child_pid = root / "child"
+            sampled = root / "sampled"
+            exited = root / "exited"
+            prompt = root / "prompt"
+            prompt.touch()
+            command = [
+                sys.executable, "-B", "-c", dedent("""\
+                    import os
+                    import subprocess
+                    import sys
+                    import time
+                    from pathlib import Path
+
+                    child = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(5)"])
+                    Path(sys.argv[1]).write_text(f"{os.getpid()} {child.pid}")
+                    while not Path(sys.argv[2]).exists():
+                        time.sleep(0.02)
+                    child.terminate()
+                    child.wait()
+                    Path(sys.argv[3]).touch()
+                    print("final output", flush=True)
+                """), str(child_pid), str(sampled), str(exited),
+            ]
+            def process_table():
+                if not child_pid.is_file() or exited.exists():
+                    return {}
+                parent, child = map(int, child_pid.read_text().split())
+                sampled.touch()
+                return {child: (parent, parent, "child start")}
+
+            with mock.patch.object(supervisor, "_read_process_table", side_effect=process_table), \
+                 mock.patch.object(supervisor, "_terminate_group", wraps=supervisor._terminate_group) as cleanup:
+                metadata = supervisor.run_supervised(
+                    command, prompt_path=prompt, events_path=root / "events", stderr_path=root / "stderr",
+                    timeout_s=5, stall_timeout_s=0,
+                )
+            self.assertTrue(sampled.is_file())
+            self.assertTrue(exited.is_file())
+            cleanup.assert_not_called()
+            self.assertEqual(metadata["codex_exit_code"], 0)
+            self.assertEqual((root / "events").read_text(), "final output\n")
+
     def test_supervisor_cleans_sampled_separate_group_after_clean_root_exit(self):
         table, sleeper = self._separate_pgid_sleeper(root_exits=True)
         self._stub_action(sleeper)
@@ -1760,6 +1875,8 @@ class CodexWrapperTests(CodexTestCase):
     def test_run_codex_stdout_facts_mode_quarantines_prose_and_commentary(self):
         commentary = "S1-A mid-flight commentary."
         final_prose = "W23 final free-text report."
+        diagnostic = "Worker stopped unexpectedly."
+        stderr_lines = [f"stderr-{index:02d}" for index in range(20)]
         raw = {
             "verdict": "needs_revision", "summary": final_prose,
             "findings": [{"severity": "P1", "issue": final_prose}, {"severity": "P3"}],
@@ -1782,10 +1899,10 @@ class CodexWrapperTests(CodexTestCase):
             with self.subTest(case=name):
                 self.out = self.temp / name
                 self.env.update(
-                    TEST_CODEX_EXIT="17", TEST_CODEX_LAST_MESSAGE=message, TEST_CODEX_STDERR=commentary,
+                    TEST_CODEX_EXIT="17", TEST_CODEX_LAST_MESSAGE=message, TEST_CODEX_STDERR="\n".join(stderr_lines),
                     TEST_CODEX_EVENTS=json.dumps([
                         agent_message,
-                        *([failed_command, {"type": "error", "message": commentary}] if name == "object" else []),
+                        *([failed_command, {"type": "error", "message": diagnostic}] if name == "object" else []),
                     ]),
                 )
                 result = self._consult("--stdout-mode", "facts", exit_code=17)
@@ -1795,6 +1912,11 @@ class CodexWrapperTests(CodexTestCase):
                 self.assertEqual((self.out / "last_message.md").read_text(encoding="utf-8"), message)
                 self.assertNotIn(commentary, result.stdout)
                 self.assertNotIn(final_prose, result.stdout)
+                self.assertIn("--- stderr (tail) ---", result.stdout)
+                self.assertIn("\n".join(stderr_lines[-15:]), result.stdout)
+                self.assertNotIn(stderr_lines[4], result.stdout)
+                self.assertEqual("--- event_errors ---" in result.stdout, name == "object")
+                self.assertEqual(diagnostic in result.stdout, name == "object")
                 self.assertIn(f"[facts preview: {len(message.encode('utf-8'))} bytes", result.stdout)
                 self.assertIn(str(self.out / "last_message.md"), result.stdout)
                 self.assertIn(str(self.out / "summary.json"), result.stdout)
@@ -1816,6 +1938,157 @@ class CodexWrapperTests(CodexTestCase):
         result = self._consult("--stdout-mode", "full", exit_code=17)
         self.assertNotIn("--- partial_progress ---", result.stdout)
         self.assertNotIn("last_agent_messages:", result.stdout)
+
+        self.out = self.temp / "facts-success"
+        self.env.update(TEST_CODEX_EXIT="0", TEST_CODEX_EVENTS=json.dumps([{"type": "error", "message": diagnostic}]))
+        result = self._consult("--stdout-mode", "facts")
+        for text in ("--- event_errors ---", "--- stderr (tail) ---", diagnostic, stderr_lines[-1]):
+            self.assertNotIn(text, result.stdout)
+
+    def test_non_git_implement_snapshots_and_verifies_workspace(self):
+        (self.corpus / "keep.txt").write_text("before\n")
+        (self.corpus / "remove.txt").write_text("remove\n")
+        (self.corpus / "binary.dat").write_bytes(b"\0before")
+        (self.corpus / ".codex-orchestrator.json").write_text("Untrusted and deliberately invalid.")
+        self.out = self.corpus / "artifacts"
+        self._stub_action(r"""
+            (target / 'keep.txt').write_text('after\n')
+            (target / 'remove.txt').unlink()
+            (target / 'new.txt').write_text('new')
+            (target / 'binary.dat').write_bytes(b'\0after')
+            (target / 'ignored.npy').write_bytes(b'ignored')
+        """)
+        argv = [sys.executable, "-B", "-c",
+                r"from pathlib import Path; assert Path('keep.txt').read_text() == 'after\n'"]
+        self._run_wrapper(
+            "run_codex.sh", "implement", "--dir", self.corpus, "--prompt", "Update these files.",
+            "--allowed-path", "*.txt", "--allowed-path", "binary.dat",
+            "--protected-path", ".codex-orchestrator.json", "--verify-cmd", json.dumps(argv),
+            "--verify-timeout", "10",
+        )
+        summary = self._read_json(self.out / "summary.json")
+        diff = self._read_json(self.out / "non_git_diff.json")
+        verification = self._read_json(self.out / "verification.json")
+        self.assertIs(summary["worktree"], False)
+        self.assertTrue(summary["path_policy"]["ok"])
+        self.assertEqual(diff["added"], ["new.txt"])
+        self.assertEqual(diff["modified"], ["binary.dat", "keep.txt"])
+        self.assertEqual(diff["deleted"], ["remove.txt"])
+        self.assertEqual(diff["changed_files"], ["binary.dat", "keep.txt", "new.txt", "remove.txt"])
+        self.assertEqual(diff["text_diff_omitted"], ["binary.dat"])
+        patch = (self.out / "changes.patch").read_text()
+        self.assertIn("-before\n+after\n", patch)
+        self.assertIn("--- /dev/null\n+++ b/new.txt", patch)
+        self.assertIn("--- a/remove.txt\n+++ /dev/null", patch)
+        self.assertNotIn("binary.dat", patch)
+        self.assertIs(verification["non_git"], True)
+        self.assertIs(verification["ok"], True)
+        self.assertIsNone(verification["base_oid"])
+        for key in ("candidate_tree_oid", "reconstructed_tree_oid"):
+            self.assertEqual(verification[key], diff["snapshot_digest"])
+
+    def test_non_git_policy_and_explicit_preset(self):
+        contract = self.corpus / ".codex-orchestrator.json"
+        contract.write_text(json.dumps({"verify_commands": {"unit": [sys.executable, "-B", "-c", "print('ran')"]}}))
+        args = ("run_codex.sh", "implement", "--dir", self.corpus, "--prompt", "Implement.", "--verify-preset", "unit")
+        self._run_wrapper(*args, exit_code=2, error="requires an explicit --contract")
+        for status, action, policy in (
+            ("protected_path_violation", "(target / 'protected.txt').touch()", "--protected-path"),
+            ("scope_violation", "(target / 'out-of-scope.txt').touch()", "--allowed-path"),
+        ):
+            with self.subTest(status=status):
+                self.out = self.temp / status
+                self._stub_action(action)
+                self._run_wrapper(*args, "--contract", contract, policy, "protected.txt", exit_code=5)
+                summary = self._read_json(self.out / "summary.json")
+                self.assertEqual(summary["status"], status)
+                self.assertEqual(summary["contract_source"], f"file:{contract}")
+                proof = self._read_json(self.out / "verification.json")
+                self.assertEqual(proof["exit_code"], 5)
+                self.assertEqual(proof["stdout_tail"], "")
+
+    def test_non_git_review_uses_read_only_inventory(self):
+        (self.corpus / "notes.md").touch()
+        args = ("run_codex.sh", "review", "--dir", self.corpus)
+        self._run_wrapper(*args, "--base", "main", exit_code=2, error="require a Git repository")
+        self._run_wrapper(*args)
+        summary = self._read_json(self.out / "summary.json")
+        argv = self._read_json(self.out / "codex-argv.json")
+        prompt = (self.out / "review_prompt.md").read_text()
+        self.assertEqual((summary["review_engine"], summary["max_cmds"]), ("read-only-exec", 8))
+        self.assertIn("--skip-git-repo-check", argv)
+        self.assertIn("notes.md", prompt)
+        self.assertNotIn("git diff", prompt)
+
+    def test_non_git_parallel_requires_concurrency_opt_in(self):
+        manifest = self._manifest([{"name": name, "mode": "implement"} for name in ("one", "two")])
+        args = ("run_codex_parallel.sh", "--dir", self.corpus, "--manifest", manifest)
+        self._run_wrapper(*args, "--max-parallel", "2", exit_code=2, error="--allow-shared-non-git")
+        for options in (("--allow-shared-non-git", "--max-parallel", "2"), ("--max-parallel", "1")):
+            with self.subTest(options=options):
+                self.out = self.temp / options[-1]
+                result = self._run_wrapper(*args, *options)
+                summary = self._read_json(self.out / "parallel-summary.json")
+                self.assertIsNone(summary["merge_ok"])
+                self.assertIn("merge_ok: null", result.stdout)
+                self.assertEqual([task["isolation"] for task in summary["tasks"]], ["none", "none"])
+
+    def test_mode_alias_and_conflicts(self):
+        for index, mode in enumerate((("--mode", "implement"), ("--mode=implement",),
+                                      ("implement", "--mode=implement"))):
+            with self.subTest(mode=mode):
+                self.out = self.temp / f"mode-{index}"
+                self._run_wrapper("run_codex.sh", *mode, "--dir", self.corpus, "--prompt", "Implement.")
+                self.assertEqual(self._read_json(self.out / "summary.json")["mode"], "implement")
+        self.out = self.temp / "invalid-mode"
+        self._run_wrapper("run_codex.sh", "consult", "--mode=implement", exit_code=2, error="conflicting modes")
+        self._run_wrapper("run_codex.sh", "--mode", "bad", exit_code=2, error="unknown mode 'bad'")
+
+    def test_resume_last_inherits_matching_non_ephemeral_session(self):
+        extra = self.temp / "extra"
+        extra.mkdir()
+        session = {
+            "thread_id": "last-stub-thread", "dir": str(self.corpus), "model": "gpt-6.2-astra",
+            "add_dirs": [str(extra)], "tokens": {"input": 1_000_000}, "status": "timeout",
+        }
+        now = time.time()
+        for index, update in enumerate(({}, {"ephemeral": True}, {"dir": str(extra)}, {"thread_id": "unknown"})):
+            path = self.temp / f"prior-{index}" / "summary.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps({**session, **update}))
+            os.utime(path, (now + index, now + index))
+        result = self._run_wrapper("run_codex.sh", "resume", "--last", "--sandbox", "workspace-write",
+                                   "--dir", self.corpus, "--prompt", "Continue.")
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["model"], session["model"])
+        self.assertEqual(summary["add_dirs"], [str(extra)])
+        self.assertEqual(summary["resume_bloat_reasons"], [
+            "prior input tokens (1,000,000) >= 1,000,000", "prior session ended with status 'timeout'",
+        ])
+        self.assertIn("resuming thread last-stub-thread", result.stderr)
+        argv = self._read_json(self.out / "codex-argv.json")
+        self.assertIn(session["thread_id"], argv)
+        self.assertEqual(argv[argv.index("-m") + 1], session["model"])
+
+    def test_parallel_preserves_worker_terminal_statuses(self):
+        manifest = self._manifest([{"name": "worker", "mode": "consult"}])
+        self._stub_action("import time; time.sleep(5)")
+        action = self.env.pop("TEST_CODEX_ACTION")
+        for status, options, env in (
+            ("paused_quota", (), {"TEST_CODEX_EXIT": "1", "TEST_CODEX_STDERR": "quota exceeded"}),
+            ("timeout", ("--timeout", "1"), {"TEST_CODEX_ACTION": action}),
+            ("stall_timeout", ("--stall-timeout", "1"), {"TEST_CODEX_ACTION": action}),
+            ("schema_error", ("--structured",), {"TEST_CODEX_BAD_TASK": "worker"}),
+        ):
+            with self.subTest(status=status), mock.patch.dict(self.env, env):
+                self.out = self.temp / status
+                self._run_wrapper("run_codex_parallel.sh", "--dir", self.corpus, "--manifest", manifest,
+                                  *options, exit_code=1)
+                summary = self._read_json(self.out / "parallel-summary.json")
+                self.assertEqual(summary["status"], "error")
+                task, = summary["tasks"]
+                self.assertEqual(task["status"], status)
+                self.assertIn(status, task["error"])
 
     def test_run_codex_stdout_facts_mode_classifies_non_object_json(self):
         for name, message, expected in (
@@ -2290,7 +2563,7 @@ class CodexParallelGitTests(CodexGitTestCase):
         raw, structured = summary["tasks"]
         self.assertEqual(raw["status"], "ok")
         self.assertIsNone(raw["structured_valid"])
-        self.assertEqual(structured["status"], "error")
+        self.assertEqual(structured["status"], "schema_error")
         self.assertEqual(structured["exit_code"], 3)
         self.assertIs(structured["structured_valid"], False)
         self.assertIn("schema_error", structured["error"])
@@ -2538,7 +2811,8 @@ class AppTests(unittest.TestCase):
             "--worktree", "--structured", "--verify-cmd", json.dumps(verify_argv),
         )
         summary = self._read_json(self.out / "summary.json")
-        self.addCleanup(self._remove_worker, Path(summary["worktree_dir"]))
+        self.assertIs(summary["worktree_preserved"], False)
+        self.assertFalse(Path(summary["worktree_dir"]).exists())
         self.assertEqual(summary["stdout_mode"], "facts")
         self.assertIs(summary["structured_valid"], True)
         receipt = self._read_json(self.out / "last_message.md")
@@ -2550,6 +2824,48 @@ class AppTests(unittest.TestCase):
         self.assertIn("host_verification: ok=true exit_code=0 ", host)
         self.assertIn("[facts preview:", preview)
         self.assertNotIn(receipt["summary"], result.stdout)
+
+    def test_implement_keep_worktree_prints_shell_quoted_patch_hint(self):
+        self.out = self.temp / "artifact path"
+        self._stub_action("(target / 'A.txt').write_text('kept workspace\\n')\n")
+        result = self._run_wrapper(
+            "run_codex.sh", "implement", "--dir", self.repo, "--prompt", "Update A.txt.",
+            "--worktree", "--keep-worktree", "--allowed-path", "A.txt",
+        )
+        summary = self._read_json(self.out / "summary.json")
+        worker = Path(summary["worktree_dir"])
+        self.addCleanup(self._remove_worker, worker)
+        self.assertIs(summary["worktree_preserved"], True)
+        self.assertTrue(worker.is_dir())
+        self.assertIn(f"worktree_dir: {worker}", result.stdout)
+        hint = next(line.removeprefix("Apply the patch with ") for line in result.stdout.splitlines()
+                    if line.startswith("Apply the patch with "))
+        self.assertEqual(shlex.split(hint), ["git", "-C", str(self.repo), "apply", summary["patch"]["patch_file"]])
+
+    def test_host_verifier_defaults_thread_limits_and_preserves_overrides(self):
+        keys = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+        argv = [sys.executable, "-B", "-c", f"import os; print(' '.join(os.environ[k] for k in {keys!r}))"]
+        for key in keys:
+            self.env.pop(key, None)
+        for overrides in ({}, dict(zip(keys, ("2", "3", "4")))):
+            with self.subTest(overrides=overrides), mock.patch.dict(self.env, overrides):
+                self.out = self.temp / ("overrides" if overrides else "defaults")
+                self._implement("--worktree", "--verify-cmd", json.dumps(argv))
+                proof = self._read_json(self.out / "verification.json")
+                self.assertEqual(proof["stdout_tail"].strip(), " ".join(overrides.get(key, "1") for key in keys))
+
+    def test_tdd_accepts_runtime_error_in_test_as_red(self):
+        test = self.UNIT_TEST.replace("self.assertEqual(result, 2)",
+                                      "if result != 2:\n            raise RuntimeError('fixture')")
+        self._unit_fixture(test=test)
+        self._implement_value(2)
+        summary = self._implement("--tdd", "--tdd-test-path", "tests/**", "--verify-cmd", json.dumps(self.UNIT_ARGV))
+        proof = summary["verification"]
+        self.assertIs(proof["red_ok"], True)
+        self.assertIn("FAILED (errors=1)", proof["red"]["stderr_tail"])
+        self.assertEqual(proof["red"]["outcome"]["collected"], 1)
+        self.assertIs(proof["red"]["outcome"]["collection_error"], False)
+        self.assertIs(proof["green_ok"], True)
 
     def test_trusted_contract_command_is_pinned_to_base_oid(self):
         self._unit_fixture(contract={"verify_commands": {"unit": self.UNIT_ARGV}, "protected_paths": ["tests/**"]},
@@ -2712,8 +3028,7 @@ class AppTests(unittest.TestCase):
             ("import-error", "raise ImportError('fixture')\n", 1, True),
             ("syntax-error", "def invalid(\n", 1, True),
             ("no-tests", "import unittest\n", 0, True),
-            ("runtime-error", self.UNIT_TEST.replace("self.assertEqual(result, 2)", "raise RuntimeError('fixture')"),
-             1, True),
+            ("runtime-error", "raise RuntimeError('fixture')\n", 1, True),
         ):
             with self.subTest(case=name):
                 self.out = self.temp / name

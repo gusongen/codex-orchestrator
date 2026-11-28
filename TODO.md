@@ -1,5 +1,20 @@
 # Codex Orchestrator — Backlog & TODO
 
+## Phase 2 Batch Execution (`v4.2` — Planned)
+
+- [ ] Implement the `pai_dlc` adapter for the reserved `batch_cli` execution backend, covering submission, status polling, log retrieval, cancellation, and artifact receipts.
+- [ ] Verify reconnect and recovery across controller restarts and validate receipt interoperability against a real batch job.
+
+## Lightweight Cross-Hop Control and CLI Integration (`v4.1.0` — Shipped)
+
+- [x] Add the three-hop research overview reminder and handoff blocks for glossary, milestone baseline, and complexity review.
+- [x] Ship GPU yielding, automatic preflight backoff, task logs, wait, host endpoint updates, queue auto-resume, and v2 transfer-manifest receipts.
+- [x] Ship `bin/codex-orch`, non-Git Proof-of-Work and review, and the `ExecutionBackend` contract with a Phase 2 reservation.
+
+## Isolation and Transport Hardening (`v4.0.1` — Shipped)
+
+- [x] Isolate `plugin_data`, fix ossfs2/FUSE and shell transport handling, and harden handoff validation and guards.
+
 ## Remote Multi-Server Master Scheduler (`v4.0.0` — Completed)
 
 - [x] Ship the external inventory and host-agnostic DAG manifest, SSH preflight, and dynamic GPU scheduling with co-tenancy controls.

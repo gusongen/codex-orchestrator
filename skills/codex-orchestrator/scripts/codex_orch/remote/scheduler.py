@@ -178,6 +178,19 @@ def _preempt(task_id: str, attempt: TaskAttempt, reason: str) -> PreemptAction:
     )
 
 
+def _start_gpu_cooldown(
+    host: HostConfig, host_rt: HostRuntime, task_id: str, attempt: TaskAttempt, now: float,
+) -> list[SchedulerEvent]:
+    if not host.gpu_cooldown_s or not attempt.gpu_ids:
+        return []
+    until = now + host.gpu_cooldown_s
+    for gpu in attempt.gpu_ids:
+        host_rt.gpu_cooldown_until[str(gpu)] = until
+    return [SchedulerEvent(now, "gpu_cooldown_started", task_id, host.id, {
+        "gpu_ids": list(attempt.gpu_ids), "until": until,
+    })]
+
+
 def _reconcile_attempt(
     task: TaskSpec, runtime: TaskRuntime, attempt: TaskAttempt, snapshot: HostProbeSnapshot,
     host: HostConfig, host_rt: HostRuntime, now: float, preempts: list[PreemptAction],
@@ -187,6 +200,10 @@ def _reconcile_attempt(
     # An omitted observation says nothing about process liveness.
     if status is None or (status.attempt is not None and status.attempt != attempt.attempt):
         return
+    log_line = next((line.strip()[:120] for line in reversed(status.log_tail.splitlines()) if line.strip()), "")
+    log_tail_changed = bool(log_line and log_line != attempt.last_log_line)
+    if status.log_tail:
+        attempt.last_log_line = log_line
     payload = status.done_payload
     if payload is not None:
         attempt.exit_code = payload.get("exit_code")
@@ -234,27 +251,38 @@ def _reconcile_attempt(
             or (status.log_mtime is not None and attempt.last_log_mtime is not None
                 and status.log_mtime != attempt.last_log_mtime)
             or (attempt.last_log_size is None and status.log_size is not None and status.log_size > 0)
+            or (status.log_size is None and status.log_mtime is None and log_tail_changed)
         )
         if status.log_size is not None:
             attempt.last_log_size = status.log_size
         if status.log_mtime is not None:
             attempt.last_log_mtime = status.log_mtime
-        if log_changed or any(
-            gpu.utilization_pct > 0 for gpu in host_rt.gpus if gpu.index in attempt.gpu_ids
-        ):
+        if attempt.last_log_change_at is None:
+            attempt.last_log_change_at = attempt.started_at
+        if log_changed:
+            attempt.last_log_change_at = now
+        utilization = max((gpu.utilization_pct for gpu in host_rt.gpus if gpu.index in attempt.gpu_ids), default=0)
+        if log_changed or utilization > 0:
             attempt.last_activity_at = now
-        idle_s = now - attempt.last_activity_at
+        silent_s = now - attempt.last_log_change_at
+        stall_reason = None
+        if task.stall_timeout_s is not None:
+            if utilization < 5 and silent_s >= task.stall_timeout_s:
+                stall_reason = "log_and_gpu_idle"
+            elif utilization >= 5 and silent_s >= (task.log_stall_grace_s or 2 * task.stall_timeout_s):
+                stall_reason = "gpu_spin_no_log"
         if task.timeout_s is not None and now - attempt.started_at > task.timeout_s:
             attempt.cancel_reason = "timeout"
             attempt.state = "cancelling"
             preempts.append(_preempt(task.id, attempt, "timeout"))
             events.append(SchedulerEvent(now, "task_timeout", task.id, host.id, {"attempt": attempt.attempt}))
-        elif task.stall_timeout_s is not None and idle_s > task.stall_timeout_s:
+        elif stall_reason is not None:
             attempt.cancel_reason = "stall_timeout"
             attempt.state = "cancelling"
             preempts.append(_preempt(task.id, attempt, "stall_timeout"))
             events.append(SchedulerEvent(now, "task_stall_timeout", task.id, host.id, {
-                "attempt": attempt.attempt, "stall_timeout_s": task.stall_timeout_s, "idle_s": round(idle_s, 2),
+                "attempt": attempt.attempt, "stall_timeout_s": task.stall_timeout_s, "idle_s": round(silent_s, 2),
+                "stall_reason": stall_reason,
             }))
         return
 
@@ -268,11 +296,14 @@ def _reconcile_attempt(
     if nr_reason is not None:
         event.details["non_retryable"] = True
     events.append(event)
+    if kind == "infra_error" or _INFRA_LOG.search(status.log_tail):
+        events.extend(_start_gpu_cooldown(host, host_rt, task.id, attempt, now))
 
 
 def _unreachable(
-    state: RunState, host_id: str, host_rt: HostRuntime, tasks_by_id: dict[str, TaskSpec], now: float,
+    state: RunState, host: HostConfig, host_rt: HostRuntime, tasks_by_id: dict[str, TaskSpec], now: float,
 ) -> list[SchedulerEvent]:
+    host_id = host.id
     events = []
     host_rt.consecutive_probe_failures += 1
     if host_rt.first_probe_failure_at is None:
@@ -292,6 +323,7 @@ def _unreachable(
             events.append(_finish_failure(
                 task, runtime, attempt, kind="infra_error", reason="host_lost", now=now,
             ))
+            events.extend(_start_gpu_cooldown(host, host_rt, task_id, attempt, now))
     return events
 
 
@@ -319,20 +351,23 @@ def _reconcile_external(
     host_rt.external_host_ticks = host_rt.external_host_ticks + 1 if occupied else 0
 
     policy = host.external_gpu_policy
+    if policy == "yield_host" and host.yield_max_busy_gpus is not None:
+        if len(occupied) < host.yield_max_busy_gpus:
+            policy = "yield_gpu"
+    if (not occupied or policy != "yield_host") and host_rt.cordon_reason == "external_yield":
+        host_rt.cordoned = False
+        host_rt.cordon_reason = None
+        if host_rt.state == "cordoned":
+            host_rt.state = "ready"
+        events.append(SchedulerEvent(now, "host_resumed", host_id=host.id))
     yield_preempt = False
-    if policy == "yield_host":
-        if not occupied and host_rt.cordon_reason == "external_yield":
-            host_rt.cordoned = False
-            host_rt.cordon_reason = None
-            if host_rt.state == "cordoned":
-                host_rt.state = "ready"
-            events.append(SchedulerEvent(now, "host_resumed", host_id=host.id))
-        if occupied and host_rt.external_host_ticks >= host.external_grace_ticks and not host_rt.cordoned:
-            host_rt.cordoned = True
-            host_rt.cordon_reason = "external_yield"
-            host_rt.state = "cordoned"
-            events.append(SchedulerEvent(now, "host_yielded", host_id=host.id))
-            yield_preempt = host.yield_preempt_running
+    if (policy == "yield_host" and occupied and host_rt.external_host_ticks >= host.external_grace_ticks
+            and not host_rt.cordoned):
+        host_rt.cordoned = True
+        host_rt.cordon_reason = "external_yield"
+        host_rt.state = "cordoned"
+        events.append(SchedulerEvent(now, "host_yielded", host_id=host.id))
+        yield_preempt = host.yield_preempt_running
 
     collision_gpus = {gpu.index for gpu in host_rt.gpus if gpu.external_pids or gpu.external_busy}
     for task_id, runtime, attempt in _active_on(state, host.id):
@@ -341,7 +376,8 @@ def _reconcile_external(
             events.append(SchedulerEvent(now, "external_collision", task_id, host.id, {"gpu_ids": collisions}))
         if attempt.state == "cancelling":
             continue
-        if yield_preempt or (policy == "preempt_gpu" and any(
+        yield_gpu = policy == "yield_gpu" and bool(collisions)
+        if yield_preempt or yield_gpu or (policy == "preempt_gpu" and any(
             host_rt.external_gpu_ticks[str(gpu)] >= host.external_grace_ticks for gpu in collisions
         )):
             preempts.append(_preempt(task_id, attempt, "preempted_external"))
@@ -349,6 +385,8 @@ def _reconcile_external(
                 tasks_by_id[task_id], runtime, attempt,
                 kind="preempted_external", reason="preempted_external", now=now,
             ))
+            if yield_gpu:
+                events.append(SchedulerEvent(now, "external_gpu_yielded", task_id, host.id, {"gpu_ids": collisions}))
 
 
 def reconcile_existing_done_tasks(
@@ -398,7 +436,7 @@ def reconcile_host_probe(
     preempts: list[PreemptAction] = []
     pulls: list[PullAction] = []
     if not snapshot.ok:
-        events = _unreachable(state, host.id, host_rt, tasks_by_id, now)
+        events = _unreachable(state, host, host_rt, tasks_by_id, now)
         events.extend(advance_dag_states(state, tasks_by_id, now))
         return preempts, pulls, events
 
@@ -545,10 +583,15 @@ def plan_dispatches(
     events = []
     leases: dict[str, set[int]] = {host_id: set() for host_id in cluster.hosts}
     cpu_tasks: Counter[str] = Counter()
+    active_tasks: Counter[str] = Counter()
+    unknown_estimates = set()
     drain_by_host: dict[str, float] = {host_id: 0.0 for host_id in cluster.hosts}
     for task_id, runtime in state.tasks.items():
         attempt = runtime.active_attempt
         if attempt is not None:
+            active_tasks[attempt.host_id] += 1
+            if tasks_by_id[task_id].est_duration_s == 0:
+                unknown_estimates.add(attempt.host_id)
             if attempt.state == "running":
                 remaining = tasks_by_id[task_id].est_duration_s - (now - attempt.started_at)
                 drain_by_host[attempt.host_id] = max(drain_by_host[attempt.host_id], remaining)
@@ -557,6 +600,7 @@ def plan_dispatches(
             else:
                 cpu_tasks[attempt.host_id] += 1
 
+    timed_out_drains = set()
     for host_id, host_rt in sorted(state.hosts.items()):
         if host_rt.draining_for is None:
             continue
@@ -570,6 +614,12 @@ def plan_dispatches(
             or len(_usable_gpus(host, host_rt, leases[host_id], now, include_leased=True)) < task.gpus
         ):
             events.append(_release_drain(host_rt, host_id, now))
+            continue
+        limit = task.max_drain_wait_s if task.max_drain_wait_s is not None else host.max_drain_wait_s
+        if limit is not None and host_rt.draining_since is not None and now - host_rt.draining_since >= limit:
+            timed_out_drains.add((host_id, task.id))
+            _release_drain(host_rt, host_id, now)
+            events.append(SchedulerEvent(now, "drain_timeout", task.id, host_id, {"max_drain_wait_s": limit}))
 
     events.extend(advance_dag_states(state, tasks_by_id, now))
     downstream = _downstream_counts(tasks_by_id)
@@ -591,7 +641,7 @@ def plan_dispatches(
         for host_id, host in cluster.hosts.items():
             host_rt = state.hosts[host_id]
             if (
-                not _host_ready(host_rt)
+                host.backend != "ssh_host" or not _host_ready(host_rt)
                 or host_rt.draining_for not in (None, task.id)
                 or not host_matches_task_static(host, task)[0]
                 or (task.host_affinity == "require_dep_host" and host_id != dep_host)
@@ -608,6 +658,7 @@ def plan_dispatches(
                 if len(free_gpus) < task.gpus:
                     if (
                         task.gpus > 1 and host_rt.draining_for is None
+                        and (host_id, task.id) not in timed_out_drains
                         and len(_usable_gpus(host, host_rt, leases[host_id], now, include_leased=True)) >= task.gpus
                     ):
                         drain_candidates.append((drain_by_host[host_id], -affinity_bonus, -host.speed_weight, host_id))
@@ -620,7 +671,12 @@ def plan_dispatches(
             candidates.append((cooling, -score, host_id, free_gpus))
         if not candidates:
             if drain_candidates and not any(host.draining_for == task.id for host in state.hosts.values()):
-                estimate, _, _, host_id = min(drain_candidates)
+                candidate_ids = [candidate[-1] for candidate in drain_candidates]
+                if unknown_estimates.intersection(candidate_ids):
+                    host_id = min(candidate_ids, key=lambda hid: (active_tasks[hid], len(leases[hid]), hid))
+                else:
+                    host_id = min(drain_candidates)[-1]
+                estimate = drain_by_host[host_id]
                 host_rt = state.hosts[host_id]
                 host_rt.draining_for = task.id
                 host_rt.draining_since = now

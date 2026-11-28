@@ -7,12 +7,13 @@ description: Inspect Antigravity context, write a verified handoff packet, and l
 
 1. **Quiescence Gate**. Collect active subagent receipts and wait for in-session background tasks. For long remote jobs, collect the Launch-Verify-Return receipt. Finish the atomic milestone or leave the workspace conflict-free.
 2. Run `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/handoff.sh inspect`. Check context usage, band, checkpoints, model, tool activity, and effective mode. Consider `/compact` for light trimming in the current session.
-3. Write the eight headings below into `<artifactDirectoryPath>/handoff/draft-handoff.md` or `/tmp/codex-orchestrator/handoff-draft.md`. Keep the draft within 400–16,384 bytes (<= 16 KB), compress prior-hop history, cite existing paths in Sections 6–7, and omit placeholders, comments, and secrets.
+3. Write the eight headings below into `<artifactDirectoryPath>/handoff/draft-handoff.md` or `/tmp/codex-orchestrator/handoff-draft.md`. Keep the draft within 400–24,576 bytes (<= 24 KB). Compress history, cite existing paths in Sections 6–7, and omit placeholders, comments, and secrets.
 
 - **`## 1. Objective & Immutable Constraints`**. State the goal, definition of done, constraints, and standing user approvals.
 - **`## 2. Current Phase & Remaining Checklist`**. Record completed and pending items, the next atomic action, and any parallel `remote-runner` or `research` assignment for Turn 1.
 - **`## 3. Verified Facts & Evidence Anchors`**. Cite exact files and lines, commit IDs, command exits, and measurements. Label hypotheses.
 - **`## 4. Architecture & Decisions Locked`**. Record settled decisions and their rationale.
+  For research chains of >= 3 hops, use optional Concept Glossary and Current Milestone Stack blocks in Section 3 and Occam Check in Section 4.
 - **`## 5. Dead Ends & Do-Not-Repeat Pitfalls`**. Preserve failed approaches, root causes, and environment quirks.
 - **`## 6. Active Working Set`**. Give Immediate Touch (1–2 files with exact paths and line ranges) and a Reference Map for on-demand bounded reads or `research`.
 - **`## 7. Codex Orchestrator & Artifact State`**. Link relevant specs, receipts, verification files, and thread IDs. Say which threads can resume.

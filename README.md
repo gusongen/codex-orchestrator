@@ -6,7 +6,7 @@
 
 **Dual-Brain Engineering, Research, Session Continuity & Multi-Server GPU Orchestration for Google Antigravity**
 
-[![Version](https://img.shields.io/badge/version-v4.0.1-3B82F6?style=flat-square)](./plugin.json)
+[![Version](https://img.shields.io/badge/version-v4.1.0-3B82F6?style=flat-square)](./plugin.json)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-10B981?style=flat-square)](#-requirements--installation)
 [![Components](https://img.shields.io/badge/skills-9%20%7C%20agents%202%20%7C%20hooks%203-0F172A?style=flat-square)](#-skills--agents)
 [![Conformance](https://img.shields.io/badge/tests-229%20passing-10B981?style=flat-square)](#-verification--conformance)
@@ -20,11 +20,13 @@
 
 ## Overview
 
-**Codex Orchestrator** (`v4.0.1`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
+**Codex Orchestrator** (`v4.1.0`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
 
 - **Gemini** as **Principal Manager, Corpus Collector & Verifier** — owns specifications, objective artifact inspection, host-side Proof-of-Work, and synthesis.
 - **Local OpenAI Codex CLI** as **Staff Implementer, Independent Reviewer & Red-Team Analyst** — executes scoped patches in isolated worktrees, structured reviews, parallel DAG tasks, and blind critiques.
 - **Pure-Stdlib Local Master Scheduler** (`scripts/remote_dispatch.sh`) — dynamically schedules heterogeneous multi-server GPU sweeps across air-gapped clusters without `rsync`, static wave barriers, or per-tick LLM token overhead.
+
+The [`bin/codex-orch`](./bin/codex-orch) command provides `run`, `parallel`, `dispatch`, and `handoff`. It also works through a symlink on your `PATH`.
 
 > [!NOTE]
 > Zero third-party Python dependencies (`python3 -I -B` stdlib + POSIX `bash`/`ssh`/`tar` only). Strict fail-closed exit codes, immutable per-attempt artifacts, and automatic secret redaction throughout.
@@ -211,7 +213,7 @@ agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 
 | Path | Role |
 | :--- | :--- |
-| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.0.1`) and brand icon |
+| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.1.0`) and brand icon |
 | [`SPEC.md`](./SPEC.md) | Formal behavioral specification (exit codes, patch custody, Proof-of-Work, TDD, handoff, and remote GPU scheduler) |
 | [`TODO.md`](./TODO.md) | Roadmap and milestone tracking |
 | [`hooks.json`](./hooks.json) | Root `PreToolUse` (`codex-delegate-guard`, `codex-read-guard`) and `PreInvocation` + `Stop` (`codex-context-handoff`) registrations |

@@ -10,6 +10,7 @@ import inspect
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -17,28 +18,30 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Sequence
 
 from ..env import ensure_private_dir, plugin_data_dir, redact_secrets
+from .backends import BatchCliBackendStub, backend_for_host
 from .gpu_probe import probe_host
 from .models import (
-    TERMINAL_TASK_STATES, ClusterConfig, DispatchManifest, HostConfig, HostProbeSnapshot,
+    TERMINAL_TASK_STATES, VALID_ID_RE, ClusterConfig, DispatchManifest, HostConfig, HostProbeSnapshot,
     RunState, TaskRuntime, TaskSpec, ValidationError, host_matches_task_static,
     load_and_merge_additional_tasks, load_cluster_config, load_dispatch_manifest, render_task_command,
     validate_manifest_against_cluster,
 )
 from .scheduler import (
-    PreemptAction, PullAction, SchedulerEvent, _downstream_counts, _finish_failure, advance_dag_states,
+    PreemptAction, PullAction, SchedulerEvent, _downstream_counts, _finish_failure, _start_gpu_cooldown, advance_dag_states,
     build_summary, compute_free_gpus, init_run_state, is_run_terminal,
     mark_dispatch_launch_failed, mark_dispatch_started, plan_dispatches, reconcile_existing_done_tasks,
     reconcile_host_probe,
     mark_relay_failed, mark_task_relaying, needs_cross_host_relay,
 )
-from .ssh_transport import RelayError, SshTransport
+from .ssh_transport import RelayError, SshTransport, compute_file_sha256
 
 
 _WATCHDOG_REASONS = ("timeout", "stall_timeout")
@@ -172,21 +175,65 @@ def _alive(pid: int | None) -> bool:
 
 def _existing_run(run_dir: Path) -> Path:
     run_dir = Path(run_dir).expanduser().absolute()
-    if run_dir.is_symlink() or not (run_dir / "state.json").is_file():
+    if run_dir.is_symlink() or not any((run_dir / name).is_file() for name in ("state.v4.1.json", "state.json")):
         raise ValidationError(f"No initialized run at {run_dir}")
     return run_dir
 
 
+def _read_current(run_dir: Path, current: str, compatible: str) -> Any:
+    try:
+        return _read_json(run_dir / current)
+    except FileNotFoundError:
+        return _read_json(run_dir / compatible)
+
+
 def _load_run(run_dir: Path) -> tuple[ClusterConfig, DispatchManifest, RunState]:
     return (
-        ClusterConfig.from_dict(_read_json(run_dir / "cluster.snapshot.json")),
-        DispatchManifest.from_dict(_read_json(run_dir / "manifest.snapshot.json")),
+        ClusterConfig.from_dict(_read_current(run_dir, "cluster.json", "cluster.snapshot.json")),
+        DispatchManifest.from_dict(_read_current(run_dir, "manifest.json", "manifest.snapshot.json")),
         _load_state(run_dir),
     )
 
 
 def _load_state(run_dir: Path) -> RunState:
-    return RunState.from_dict(_read_json(run_dir / "state.json"))
+    return RunState.from_dict(_read_current(run_dir, "state.v4.1.json", "state.json"))
+
+
+# The vendored codex-rsi receipt reader loads the v4.0 files using strict dataclass constructors.
+# Keep those files readable while the controller uses the complete records above.
+def _write_cluster(run_dir: Path, cluster: ClusterConfig) -> None:
+    data = cluster.to_dict()
+    _write_json(run_dir / "cluster.json", data)
+    for host in data["hosts"].values():
+        for key in ("backend", "backend_config", "yield_max_busy_gpus", "gpu_cooldown_s", "max_drain_wait_s"):
+            host.pop(key, None)
+        if not host["ssh_target"]:
+            host["ssh_target"] = "batch-backend.invalid"
+        if host["external_gpu_policy"] == "yield_gpu":
+            host["external_gpu_policy"] = "skip_gpu"
+    _write_json(run_dir / "cluster.snapshot.json", data)
+
+
+def _write_manifest(run_dir: Path, manifest: DispatchManifest) -> None:
+    data = manifest.to_dict()
+    _write_json(run_dir / "manifest.json", data)
+    for task in [*data["tasks"], data.get("defaults", {})]:
+        for key in ("allow_shell_errors", "log_stall_grace_s", "max_drain_wait_s"):
+            task.pop(key, None)
+    _write_json(run_dir / "manifest.snapshot.json", data)
+
+
+def _write_state(run_dir: Path, state: RunState) -> None:
+    data = state.to_dict()
+    _write_json(run_dir / "state.v4.1.json", data)
+    for host in data["hosts"].values():
+        for key in ("mount_error", "next_preflight_at", "preflight_failures"):
+            host.pop(key, None)
+    for task in data["tasks"].values():
+        for attempt in task["attempts"]:
+            attempt.pop("last_log_line", None)
+            attempt.pop("last_log_change_at", None)
+    _write_json(run_dir / "state.json", data)
 
 
 def _task_order(manifest: DispatchManifest) -> list[str]:
@@ -256,6 +303,56 @@ def _error(result) -> str:
     return redact_secrets((result.error or result.stderr or f"Exit status {result.exit_code}")[:2048])
 
 
+def _completed_attempt(runtime: TaskRuntime) -> int:
+    last = runtime.attempts[-1] if runtime.attempts else None
+    return last.attempt if last and last.state == "completed" else 0
+
+
+def _member_name(relative: str) -> str:
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        raise ValidationError(f"Invalid transfer member path: {relative!r}")
+    return path.as_posix()
+
+
+def _verified_member(root: Path, item: dict[str, Any]) -> Path:
+    name = _member_name(item["relative_path"])
+    path = root / name
+    if (path.resolve(strict=True) != path or not path.is_file()
+            or path.stat().st_size != item["size_bytes"]
+            or compute_file_sha256(path) != item["sha256"]):
+        raise ValidationError(f"File differs from its transfer manifest: {path}")
+    return path
+
+
+def _publish_files(source: Path, local: Path, members: list[dict[str, Any]]) -> None:
+    targets = []
+    local.mkdir(parents=True, exist_ok=True)
+    for item in members:
+        name = _member_name(item["relative_path"])
+        path = source / name
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValidationError(f"Transfer source is not a regular file: {path}")
+        target = local / name
+        if target.resolve() != target or target.is_symlink():
+            raise ValidationError(f"Output destination resolves through a symlink: {target}")
+        if target.exists() and not target.is_file():
+            raise ValidationError(f"Output destination is not a regular file: {target}")
+        targets.append((path, target))
+    for path, target in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                with path.open("rb") as content:
+                    shutil.copyfileobj(content, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
 class RemoteController:
     def __init__(
         self, *, transport: SshTransport | None = None, clock: Callable[[], float] | None = None,
@@ -287,6 +384,10 @@ class RemoteController:
                 self._run_transports[run_path] = SshTransport(socket_dir=socket_dir)
             return self._run_transports[run_path]
 
+    def _backend(self, run_dir, host):
+        transport = self._transport_for(run_dir) if host.backend == "ssh_host" else None
+        return backend_for_host(host, transport, probe_fn=self.probe_fn)
+
     def validate(self, cluster_path: Path, manifest_path: Path) -> dict[str, Any]:
         return _validation_receipt(*_configuration(cluster_path, manifest_path))
 
@@ -307,21 +408,23 @@ class RemoteController:
     def _probe(self, cluster, attempts, *, run_dir=None, marker_checks=None) -> list[HostProbeSnapshot]:
         if not attempts:
             return []
-        transport = self._transport_for(run_dir)
         accepts_checks = False
         if marker_checks is not None:
             try:
-                inspect.signature(self.probe_fn).bind(transport, None, [], marker_checks=[])
+                inspect.signature(self.probe_fn).bind(None, None, [], marker_checks=[])
             except (TypeError, ValueError):
                 pass
             else:
                 accepts_checks = True
+        def observe(host_id, active):
+            host = cluster.hosts[host_id]
+            if host.backend == "batch_cli":
+                return HostProbeSnapshot(host_id, False)
+            checks = {"marker_checks": marker_checks[host_id]} if accepts_checks else {}
+            return self._backend(run_dir, host).probe(active, **checks)
+
         with ThreadPoolExecutor(max_workers=min(16, len(attempts))) as pool:
-            futures = [
-                pool.submit(self.probe_fn, transport, cluster.hosts[host_id], active,
-                            **({"marker_checks": marker_checks[host_id]} if accepts_checks else {}))
-                for host_id, active in sorted(attempts.items())
-            ]
+            futures = [pool.submit(observe, host_id, active) for host_id, active in sorted(attempts.items())]
             return [future.result() for future in futures]
 
     def _summary(self, run_dir, cluster, state, *, probes=(), pulled=None) -> dict[str, Any]:
@@ -351,6 +454,8 @@ class RemoteController:
                     if runtime.state == "ready" and not runtime.consecutive_probe_failures else []
                 ),
             }
+            if cluster.hosts[host_id].backend == "batch_cli":
+                hosts[host_id]["error"] = BatchCliBackendStub.unavailable
         pid = _pid(run_dir)
         summary.update(updated_at=self.clock(), controller_pid=pid, controller_alive=_alive(pid),
                        pulled_tasks=pulled_tasks, host_gpu_summary=hosts, run_dir=str(run_dir))
@@ -359,7 +464,7 @@ class RemoteController:
         return summary
 
     def _persist(self, run_dir, cluster, state, events, *, probes=()) -> dict[str, Any]:
-        _write_json(run_dir / "state.json", state.to_dict())
+        _write_state(run_dir, state)
         _append_events(run_dir, events)
         return self._summary(run_dir, cluster, state, probes=probes)
 
@@ -375,46 +480,89 @@ class RemoteController:
         directory = ensure_private_dir(Path(run_dir).expanduser().absolute())
         return directory, cluster, manifest, local_dir
 
+    def _prepare_host(self, run_dir, host, manifest, run_id, runtime, local_dir, skip_preflight):
+        backend = self._backend(run_dir, host)
+        error = None
+        try:
+            if host.backend == "batch_cli":
+                error = _error(backend.preflight(""))
+            elif local_dir is not None:
+                remote_dir = host.vars.get(manifest.sync.remote_var)
+                if not remote_dir or not remote_dir.startswith("/") or ".." in Path(remote_dir).parts:
+                    error = f"Invalid synchronization destination variable {manifest.sync.remote_var!r}"
+                else:
+                    result = backend.sync(
+                        local_dir=local_dir, remote_dir=remote_dir, excludes=manifest.sync.excludes,
+                    )
+                    if not result.ok:
+                        error = _error(result)
+            if error is None and manifest.preflight is not None and not skip_preflight:
+                result = backend.preflight(_preflight_command(manifest, host, run_id),
+                                           timeout_s=manifest.preflight.timeout_s)
+                if not result.ok:
+                    error = _error(result)
+        except (OSError, ValueError, RuntimeError) as exc:
+            error = redact_secrets(str(exc))
+
+        now = self.clock()
+        failed_before = runtime.state == "preflight_failed"
+        runtime.preflight_ok = error is None
+        if error is not None:
+            runtime.state = "preflight_failed"
+            runtime.preflight_failures += 1
+            runtime.next_preflight_at = now + (60, 180, 600)[min(runtime.preflight_failures - 1, 2)]
+            return [SchedulerEvent(now, "host_preflight_failed", host_id=host.id, details={"error": error})]
+        runtime.state = "cordoned" if runtime.cordoned else "ready"
+        runtime.preflight_failures = 0
+        runtime.next_preflight_at = None
+        runtime.next_probe_at = now
+        if failed_before:
+            return [SchedulerEvent(now, "host_preflight_recovered", host_id=host.id)]
+        return []
+
+    def _retry_preflight(self, run_dir, cluster, manifest, state, *, force=False, host_id=None):
+        now = self.clock()
+        due = [
+            (cluster.hosts[hid], runtime) for hid, runtime in state.hosts.items()
+            if runtime.state == "preflight_failed" and cluster.hosts[hid].backend == "ssh_host"
+            and (host_id is None or hid == host_id)
+            and (force or runtime.next_preflight_at is None or now >= runtime.next_preflight_at)
+        ]
+        if not due:
+            return []
+        try:
+            settings = _read_json(run_dir / "preflight.json")
+        except FileNotFoundError:
+            settings = {}
+        local_dir = Path(settings["local_dir"]) if settings.get("local_dir") else None
+        events = []
+        for host, runtime in due:
+            events.extend(self._prepare_host(run_dir, host, manifest, state.run_id, runtime,
+                                             local_dir, settings.get("skip_preflight", False)))
+        return events
+
     def _initialize(self, run_dir, cluster, manifest, cluster_path, manifest_path, local_dir, skip_preflight):
         with _locked(run_dir):
             if _alive(_pid(run_dir)):
                 raise ValidationError("A controller is already running.")
-            if (run_dir / "state.json").exists():
+            if any((run_dir / name).exists() for name in ("state.v4.1.json", "state.json")):
                 raise ValidationError(f"Run already initialized at {run_dir}. Use --resume.")
         now = self.clock()
         state = init_run_state(cluster, manifest, cluster_path=str(cluster_path),
                                manifest_path=str(manifest_path), now=now)
         events = [SchedulerEvent(now, "run_initialized")]
         for host_id, host in sorted(cluster.hosts.items()):
-            error = None
-            if local_dir is not None:
-                remote_dir = host.vars.get(manifest.sync.remote_var)
-                if not remote_dir or not remote_dir.startswith("/") or ".." in Path(remote_dir).parts:
-                    error = f"Invalid synchronization destination variable {manifest.sync.remote_var!r}"
-                else:
-                    result = self._transport_for(run_dir).sync_directory_tar(
-                        host, local_dir=local_dir, remote_dir=remote_dir, excludes=manifest.sync.excludes,
-                    )
-                    if not result.ok:
-                        error = _error(result)
-            if error is None and manifest.preflight is not None and not skip_preflight:
-                result = self._transport_for(run_dir).run_preflight(
-                    host, _preflight_command(manifest, host, state.run_id),
-                    timeout_s=manifest.preflight.timeout_s,
-                )
-                if not result.ok:
-                    error = _error(result)
-            state.hosts[host_id].preflight_ok = error is None
-            if error is not None:
-                state.hosts[host_id].state = "preflight_failed"
-                events.append(SchedulerEvent(self.clock(), "host_preflight_failed", host_id=host_id,
-                                             details={"error": error}))
+            events.extend(self._prepare_host(run_dir, host, manifest, state.run_id, state.hosts[host_id],
+                                             local_dir, skip_preflight))
         events.extend(advance_dag_states(state, {task.id: task for task in manifest.tasks}, self.clock()))
         with _locked(run_dir):
             (run_dir / "stop.flag").unlink(missing_ok=True)
             (run_dir / "controller.pid").unlink(missing_ok=True)
-            _write_json(run_dir / "cluster.snapshot.json", cluster.to_dict())
-            _write_json(run_dir / "manifest.snapshot.json", manifest.to_dict())
+            _write_cluster(run_dir, cluster)
+            _write_json(run_dir / "preflight.json", {
+                "local_dir": str(local_dir) if local_dir is not None else None, "skip_preflight": skip_preflight,
+            })
+            _write_manifest(run_dir, manifest)
             return self._persist(run_dir, cluster, state, events)
 
     def initialize_run(
@@ -431,7 +579,7 @@ class RemoteController:
         for action in actions:
             if type(action.pgid) is not int or action.pgid <= 1:
                 continue
-            result = self._transport_for(run_dir).kill_pgid(cluster.hosts[action.host_id], action.pgid)
+            result = self._backend(run_dir, cluster.hosts[action.host_id]).kill(action.pgid)
             if not result.ok:
                 failed.add(action.task_id)
             events.append(SchedulerEvent(
@@ -441,13 +589,16 @@ class RemoteController:
             ))
         return events, failed
 
-    def _run_tick(self, run_dir, *, force_probe):
+    def _run_tick(self, run_dir, *, force_probe, retry_preflight_now=False):
         with _locked(run_dir):
             cluster, manifest, state = _load_run(run_dir)
+        # Dispatch operations serialize host mutations. Readers can continue during remote preflight.
+        recovery = self._retry_preflight(run_dir, cluster, manifest, state, force=retry_preflight_now)
+        with _locked(run_dir):
             tasks = {task.id: task for task in manifest.tasks}
             now = self.clock()
             # With dispatch.lock held, a persisted relay can only belong to an interrupted tick.
-            recovered = []
+            recovered = recovery
             for task_id, runtime in state.tasks.items():
                 if runtime.state == "relaying":
                     runtime.state = "ready"
@@ -463,7 +614,8 @@ class RemoteController:
                     for task_id, _, attempt in _attempts_on(state, host_id)
                 ]
                 for host_id, runtime in state.hosts.items()
-                if runtime.preflight_ok and (force_probe or runtime.next_probe_at <= now)
+                if runtime.preflight_ok and cluster.hosts[host_id].backend == "ssh_host"
+                and (force_probe or runtime.next_probe_at <= now)
             }
             marker_checks = {}
             for host_id in requests:
@@ -473,7 +625,7 @@ class RemoteController:
                      "out_dir": f"{host.work_root.rstrip('/')}/{state.run_id}/outputs/{task.id}"}
                     for task in manifest.tasks
                     if state.tasks[task.id].state in ("ready", "pending") and task.done_markers
-                    and not state.tasks[task.id].attempts and host_matches_task_static(host, task)[0]
+                    and host_matches_task_static(host, task)[0]
                 ]
 
         snapshots = self._probe(cluster, requests, run_dir=run_dir, marker_checks=marker_checks)
@@ -485,6 +637,13 @@ class RemoteController:
             pending_dag = [task_id for task_id, runtime in state.tasks.items() if runtime.state == "pending"]
             now = self.clock()
             for snapshot in snapshots:
+                if snapshot.ok:
+                    for task_id, _, attempt in _attempts_on(state, snapshot.host_id):
+                        status = snapshot.attempts.get(task_id)
+                        if (status is not None and status.log_tail
+                                and status.attempt in (None, attempt.attempt)):
+                            log_dir = ensure_private_dir(run_dir / "logs")
+                            _atomic_text(log_dir / f"{task_id}.tail.log", status.log_tail)
                 kills, transfers, changes = reconcile_host_probe(
                     state, cluster, tasks, snapshot, now, defer_existing_done=True,
                 )
@@ -513,10 +672,17 @@ class RemoteController:
                 # only after that confirmation so a failed kill cannot duplicate a task.
                 pending[action.task_id] = state.tasks[action.task_id]
                 state.tasks[action.task_id] = before[action.task_id]
-                state.tasks[action.task_id].active_attempt.failure_kind = "preempted_external"
-            deferred = {event.task_id: event for event in events
-                        if event.kind == "task_preempted" and event.task_id in pending}
-            events = [event for event in events if deferred.get(event.task_id) is not event]
+                restored = state.tasks[action.task_id].active_attempt
+                restored.failure_kind = "preempted_external"
+                restored.last_log_line = pending[action.task_id].attempts[-1].last_log_line
+            deferred = {task_id: [] for task_id in pending}
+            retained = []
+            for event in events:
+                if event.task_id in pending and event.kind in ("task_preempted", "external_gpu_yielded"):
+                    deferred[event.task_id].append(event)
+                else:
+                    retained.append(event)
+            events = retained
             if pending:
                 # Recalculate DAG decisions against confirmed transitions only.
                 for task_id in pending_dag:
@@ -535,7 +701,7 @@ class RemoteController:
                         state.tasks[action.task_id].active_attempt.state = "running"
                 elif action.reason not in _WATCHDOG_REASONS:
                     state.tasks[action.task_id] = pending[action.task_id]
-                    kill_events.append(deferred[action.task_id])
+                    kill_events.extend(deferred[action.task_id])
             # A preemption can change dependency eligibility only after the kill is confirmed.
             transfers, events = reconcile_existing_done_tasks(state, cluster, tasks, snapshots, now)
             pulls.extend(transfers)
@@ -624,8 +790,8 @@ class RemoteController:
                                 SchedulerEvent(self.clock(), "relay_interrupted", task.id, host.id),
                             ])
                     break
-                ok, pgid, reason = self._transport_for(run_dir).launch_detached(
-                    host, task=task, rendered_cmd=command, **options,
+                ok, pgid, reason = self._backend(run_dir, host).launch(
+                    task=task, rendered_cmd=command, **options,
                 )
             with _locked(run_dir):
                 state = _load_state(run_dir)
@@ -637,14 +803,17 @@ class RemoteController:
                     event = mark_dispatch_launch_failed(
                         state, assignment, task, now, reason=(reason or "launch_failed")[:2048],
                     )
+                cooldown = [] if ok else _start_gpu_cooldown(
+                    host, state.hosts[host.id], task.id, state.tasks[task.id].attempts[-1], now,
+                )
                 self._persist(run_dir, cluster, state,
-                              [event, *advance_dag_states(state, tasks, now)])
+                              [event, *cooldown, *advance_dag_states(state, tasks, now)])
 
         return {
             "run_id": state.run_id, "terminal": is_run_terminal(state),
             "task_counts": build_summary(state)["task_counts"], "dispatched": dispatched,
             "preempted": [action.to_dict() for action in preempts if action.task_id not in failed_kills],
-        }, cluster, pulls
+        }, pulls
 
     def run_tick(
         self, run_dir: Path, *, force_probe: bool = False, sync_pulls: bool = True,
@@ -654,43 +823,239 @@ class RemoteController:
         with _locked(run_dir, "dispatch.lock"):
             return self._tick_receipt(run_dir, force_probe, sync_pulls, pull_executor)
 
-    def _tick_receipt(self, run_dir, force_probe, sync_pulls, pull_executor):
-        receipt, cluster, pulls = self._run_tick(run_dir, force_probe=force_probe)
+    def _tick_receipt(self, run_dir, force_probe, sync_pulls, pull_executor, *, retry_preflight_now=False):
+        receipt, pulls = self._run_tick(
+            run_dir, force_probe=force_probe, retry_preflight_now=retry_preflight_now,
+        )
         receipt["pulled"] = []
         for action in pulls:
             if not action.mirror_root and not action.pull_to_local:
                 continue
             if sync_pulls or pull_executor is None:
-                receipt["pulled"].append(self._pull_action(run_dir, cluster, receipt["run_id"], action))
+                receipt["pulled"].append(self._pull_action(run_dir, receipt["run_id"], action))
             else:
-                pull_executor.submit(self._pull_action, run_dir, cluster, receipt["run_id"], action)
+                pull_executor.submit(self._pull_action, run_dir, receipt["run_id"], action)
         return {**receipt, "host_gpu_summary": self.status(run_dir)["host_gpu_summary"]}
 
-    def _pull_action(self, run_dir, cluster, run_id, action, dest=None):
-        host = cluster.hosts[action.host_id]
-        errors = {}
-        if action.mirror_root:
-            mirror_dir = f"{action.mirror_root.rstrip('/')}/{run_id}/{action.task_id}"
-            result = self._transport_for(run_dir).mirror_remote_outputs(
-                host, out_dir=action.out_dir, mirror_dir=mirror_dir, excludes=action.pull_excludes,
-            )
-            if not result.ok:
-                errors["mirror"] = _error(result)
-        if action.pull_to_local:
-            local = dest if dest is not None else run_dir / "results" / action.task_id
-            result = self._transport_for(run_dir).pull_outputs_tar(
-                host, remote_out_dir=action.out_dir, local_dest_dir=local, excludes=action.pull_excludes,
+    def _stage_transfer(self, run_dir, backend, run_id, action, dest):
+        directory = run_dir.resolve()
+        requested = Path(os.path.abspath(dest if dest is not None else directory / "results" / action.task_id))
+        local = requested.resolve()
+        results = directory / "results"
+        if requested.is_symlink() or any(
+            part.is_symlink() for part in (requested, *requested.parents)
+            if part.is_relative_to(directory) or part.is_relative_to(run_dir)
+        ):
+            raise ValidationError(f"Output destination resolves through a symlink: {requested}")
+        if local.is_relative_to(directory) and not local.is_relative_to(results):
+            raise ValidationError("A destination inside the run directory must be under results.")
+
+        transfers = ensure_private_dir(directory / "transfers")
+        stage = Path(tempfile.mkdtemp(prefix="pull-", dir=transfers))
+        try:
+            files = ensure_private_dir(stage / "files")
+            result = backend.pull(
+                remote_out_dir=action.out_dir, local_dest_dir=files, excludes=action.pull_excludes,
                 max_mb=action.pull_max_mb,
             )
             if not result.ok:
-                errors["local"] = _error(result)
-        record = {"task_id": action.task_id, "ok": not errors, "attempt": action.attempt, "errors": errors}
+                raise ValidationError(_error(result))
+            members = result.members or [
+                {"relative_path": path.relative_to(files).as_posix(), "size_bytes": path.stat().st_size,
+                 "sha256": compute_file_sha256(path)}
+                for path in files.rglob("*") if not path.is_symlink() and path.is_file()
+            ]
+            members.sort(key=lambda item: item["relative_path"])
+            manifest = {
+                "version": 1, "run_dir": str(directory), "dispatch_id": run_id, "remote_task": action.task_id,
+                "attempt": action.attempt, "completed_host": action.host_id, "remote_out_dir": action.out_dir,
+                "generation": stage.name, "members": members,
+            }
+            body = json.dumps(manifest, sort_keys=True, allow_nan=False) + "\n"
+            sha = hashlib.sha256(body.encode()).hexdigest()
+            manifests = ensure_private_dir(directory / "transfer-manifests")
+            _publish_files(files, local, members)
+            _atomic_text(manifests / f"{sha}.json", body)
+            return sha, str(local)
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+
+    def _pull_action(self, run_dir, run_id, action, dest=None):
+        with _locked(run_dir, f".pull-{action.task_id}.lock"):
+            with _locked(run_dir):
+                cluster, _, _ = _load_run(run_dir)
+            host = cluster.hosts[action.host_id]
+            errors = {}
+            sha = local = None
+            if action.mirror_root:
+                mirror_dir = f"{action.mirror_root.rstrip('/')}/{run_id}/{action.task_id}"
+                result = self._transport_for(run_dir).mirror_remote_outputs(
+                    host, out_dir=action.out_dir, mirror_dir=mirror_dir, excludes=action.pull_excludes,
+                )
+                if not result.ok:
+                    errors["mirror"] = _error(result)
+            if action.pull_to_local:
+                try:
+                    sha, local = self._stage_transfer(run_dir, self._backend(run_dir, host), run_id, action, dest)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    errors["local"] = redact_secrets(str(exc))
+            record = {"task_id": action.task_id, "ok": not errors, "attempt": action.attempt, "errors": errors,
+                      "manifest_sha256": sha, "local_dest": local}
+            with _locked(run_dir):
+                cluster, _, state = _load_run(run_dir)
+                kind = "outputs_pulled" if record["ok"] else "outputs_pull_failed"
+                _append_events(run_dir, [SchedulerEvent(self.clock(), kind, action.task_id, host.id, record)])
+                self._summary(run_dir, cluster, state, pulled={action.task_id: record})
+            return record
+
+    def receipt(self, run_dir: Path, task_id: str, *, artifacts: Sequence[str] = ()) -> dict[str, Any]:
+        try:
+            directory = _existing_run(run_dir).resolve()
+            if not VALID_ID_RE.fullmatch(task_id):
+                raise ValidationError(f"Invalid task ID: {task_id!r}")
+            transfer_lock = _locked(directory, f".pull-{task_id}.lock") if artifacts else nullcontext()
+            with transfer_lock:
+                with _locked(directory):
+                    _, manifest, state = _load_run(directory)
+                    runtime = state.tasks.get(task_id)
+                    task = next((task for task in manifest.tasks if task.id == task_id), None)
+                    if task is None or runtime is None or runtime.state != "completed":
+                        raise ValidationError(f"Remote task has not completed: {task_id}")
+                    attempt = _completed_attempt(runtime)
+                    receipt = {
+                        "version": 2, "dispatch_id": state.run_id, "run_dir": str(directory),
+                        "remote_task": task_id, "attempt": attempt, "completed_host": runtime.completed_host,
+                        "remote_out_dir": runtime.completed_out_dir, "done_markers": list(task.done_markers),
+                        "completion": "observed_marker" if attempt == 0 else "observed_attempt", "artifacts": [],
+                    }
+                    if not artifacts:
+                        return receipt
+                    pulls = _read_json(directory / "summary.json").get("pulled_tasks", {})
+                    pull = pulls.get(task_id, {})
+                receipt.update(self._receipt_artifacts(directory, receipt, pull, artifacts))
+                return receipt
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+            return {"ok": False, "error": str(exc), "exit_code": 2}
+
+    def _receipt_artifacts(self, directory, receipt, pull, artifacts):
+        sha = pull.get("manifest_sha256")
+        if (not pull.get("ok") or pull.get("attempt") != receipt["attempt"]
+                or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha)
+                or not pull.get("local_dest")):
+            raise ValidationError("Pull outputs of the completed attempt before binding artifacts.")
+        manifest_path = directory / "transfer-manifests" / f"{sha}.json"
+        if manifest_path.resolve(strict=True) != manifest_path:
+            raise ValidationError("The transfer manifest resolves through a symlink.")
+        raw = manifest_path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != sha:
+            raise ValidationError("Transfer manifest digest mismatch.")
+        manifest = json.loads(raw)
+        keys = ("run_dir", "dispatch_id", "remote_task", "attempt", "completed_host", "remote_out_dir")
+        if manifest["version"] != 1 or any(manifest[key] != receipt[key] for key in keys):
+            raise ValidationError("Transfer manifest does not belong to this completed dispatch attempt.")
+        generation = manifest["generation"]
+        if not re.fullmatch(r"pull-[a-zA-Z0-9_-]+", generation):
+            raise ValidationError("Invalid transfer generation.")
+        members = {item["relative_path"]: item for item in manifest["members"]}
+        root = directory / "transfers" / generation / "files"
+        local = Path(pull["local_dest"])
+        verified = []
+        for name in dict.fromkeys(_member_name(relative) for relative in artifacts):
+            if name not in members:
+                raise ValidationError(f"File absent from transfer manifest: {name}")
+            item = members[name]
+            path = _verified_member(root, item)
+            _verified_member(local, item)
+            verified.append({**item, "path": str(path)})
+        return {"manifest_sha256": sha, "artifacts": verified}
+
+    def logs(self, run_dir: Path, task_id: str, *, lines: int = 60) -> dict[str, Any]:
+        if type(lines) is not int or lines < 1:
+            raise ValidationError("The line count must be a positive integer.")
+        run_dir = _existing_run(run_dir)
         with _locked(run_dir):
-            state = _load_state(run_dir)
-            kind = "outputs_pulled" if record["ok"] else "outputs_pull_failed"
-            _append_events(run_dir, [SchedulerEvent(self.clock(), kind, action.task_id, host.id, record)])
-            self._summary(run_dir, cluster, state, pulled={action.task_id: record})
-        return record
+            if task_id not in _load_state(run_dir).tasks:
+                raise ValidationError(f"Unknown task: {task_id}")
+            path = run_dir / "logs" / f"{task_id}.tail.log"
+            if path.is_symlink() or path.parent.is_symlink():
+                raise ValidationError("The local log tail resolves through a symlink.")
+            try:
+                tail = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                tail = ""
+        return {"ok": True, "task_id": task_id, "log_tail": "".join(tail.splitlines(keepends=True)[-lines:])}
+
+    def wait(self, run_dir: Path, *, until: str = "change", timeout_s: float = 1800,
+             poll_interval_s: float = 15) -> dict[str, Any]:
+        if until not in ("change", "terminal") or not math.isfinite(timeout_s) or timeout_s < 0:
+            raise ValidationError("Wait requires a nonnegative finite timeout and a valid stopping condition.")
+        _poll_interval(poll_interval_s)
+        directory = _existing_run(run_dir)
+        events_path = directory / "events.jsonl"
+        start = self.clock()
+        with _locked(directory):
+            initial = {tid: task.state for tid, task in _load_state(directory).tasks.items()}
+            offset = events_path.stat().st_size if events_path.exists() else 0
+        observed = {"completed", "failed", "stalled", "cancelled"}
+        terminal_events = {f"task_{name}" for name in observed}
+        new_events = []
+        changed = set()
+        while True:
+            with _locked(directory):
+                state = _load_state(directory)
+                alive = _alive(_pid(directory))
+                terminal = is_run_terminal(state)
+                batch = []
+                if events_path.exists():
+                    with events_path.open("rb") as handle:
+                        handle.seek(offset)
+                        batch = [json.loads(line) for line in handle if line.strip()]
+                        offset = handle.tell()
+            new_events.extend(batch)
+            changed.update(tid for tid, task in state.tasks.items()
+                           if task.state in observed and initial.get(tid) != task.state)
+            changed.update(event["task_id"] for event in batch if event["kind"] in terminal_events)
+            elapsed = self.clock() - start
+            if terminal:
+                reason, code = "terminal", 0
+            elif until == "change" and changed:
+                reason, code = "change", 0
+            elif not alive:
+                reason, code = "controller_stopped", 1
+            elif elapsed >= timeout_s:
+                reason, code = "timeout", 124
+            else:
+                self.sleeper(min(poll_interval_s, timeout_s - elapsed))
+                continue
+            return {"ok": code == 0, "reason": reason, "elapsed_s": elapsed,
+                    "changed_tasks": sorted(changed), "new_events": new_events,
+                    "task_counts": build_summary(state)["task_counts"], "terminal": terminal,
+                    "controller_alive": alive, "exit_code": code}
+
+    def host_set(self, run_dir: Path, host_id: str, *, ssh_target: str,
+                 ssh_port: int | None = None) -> dict[str, Any]:
+        directory = _existing_run(run_dir)
+        with _locked(directory, "dispatch.lock"), _locked(directory):
+            cluster, _, state = _load_run(directory)
+            host = cluster.hosts.get(host_id)
+            if host is None:
+                raise ValidationError(f"Unknown host: {host_id}")
+            if host.backend != "ssh_host":
+                raise ValidationError(f"Host {host_id!r} does not use SSH.")
+            updated = replace(host, ssh_target=ssh_target, ssh_port=host.ssh_port if ssh_port is None else ssh_port)
+            self._backend(directory, host).close()
+            cluster.hosts[host_id] = updated
+            _write_cluster(directory, cluster)
+            now = self.clock()
+            runtime = state.hosts[host_id]
+            if runtime.state == "preflight_failed":
+                runtime.next_preflight_at = now
+            runtime.next_probe_at = now
+            details = {"ssh_target": updated.ssh_target, "ssh_port": updated.ssh_port}
+            self._persist(directory, cluster, state, [SchedulerEvent(now, "host_updated", host_id=host_id,
+                                                                    details=details)])
+            return {"ok": True, "action": "host_set", "host_id": host_id, **details}
 
     def status(self, run_dir: Path, *, refresh: bool = False) -> dict[str, Any]:
         run_dir = _existing_run(run_dir)
@@ -699,7 +1064,7 @@ class RemoteController:
         with _locked(run_dir):
             summary = _read_json(run_dir / "summary.json")
             pid = _pid(run_dir)
-            return {**summary, "controller_pid": pid, "controller_alive": _alive(pid)}
+            return {**summary, "controller_pid": pid, "controller_alive": _alive(pid), "observed_at": self.clock()}
 
     def run_loop(
         self, run_dir: Path, *, poll_interval_s: float = 20.0, max_ticks: int | None = None,
@@ -753,7 +1118,11 @@ class RemoteController:
             try:
                 if registered:
                     try:
-                        self._transport_for(run_dir).close_all(cluster.hosts.values())
+                        with _locked(run_dir):
+                            cluster, _, _ = _load_run(run_dir)
+                        ssh_hosts = [host for host in cluster.hosts.values() if host.backend == "ssh_host"]
+                        if ssh_hosts:
+                            self._transport_for(run_dir).close_all(ssh_hosts)
                     finally:
                         with _locked(run_dir):
                             if _pid(run_dir) == pid:
@@ -788,13 +1157,13 @@ class RemoteController:
                 with _locked(run_dir):
                     if _alive(_pid(run_dir)):
                         raise ValidationError("A controller is already running.")
-                    _load_run(run_dir)
+                    cluster, _, _ = _load_run(run_dir)
                     (run_dir / "stop.flag").unlink(missing_ok=True)
                     (run_dir / "controller.pid").unlink(missing_ok=True)
             else:
                 self._initialize(run_dir, cluster, manifest, cluster_path, manifest_path,
                                  local_dir, skip_preflight)
-            tick = self._tick_receipt(run_dir, True, True, None)
+            tick = self._tick_receipt(run_dir, True, True, None, retry_preflight_now=resume)
             hosts = tick["host_gpu_summary"]
             with _locked(run_dir):
                 state = _load_state(run_dir)
@@ -804,7 +1173,10 @@ class RemoteController:
                           for host in hosts.values())
             pid = None
             if not healthy and not progressed and not tick["terminal"]:
-                return {**tick, "ok": False, "exit_code": 6, "run_dir": str(run_dir), "controller_pid": pid}
+                error = ({"error": BatchCliBackendStub.unavailable}
+                         if all(host.backend == "batch_cli" for host in cluster.hosts.values()) else {})
+                return {**tick, **error, "ok": False, "exit_code": 6,
+                        "run_dir": str(run_dir), "controller_pid": pid}
             if not tick["terminal"]:
                 with _locked(run_dir):
                     if not (run_dir / "stop.flag").exists():
@@ -855,7 +1227,10 @@ class RemoteController:
                     runtime.cordoned_gpus = sorted(indices)
                 event = SchedulerEvent(self.clock(), "host_cordoned" if cordoned else "host_uncordoned",
                                        host_id=host_id, details={"gpu": gpu, "reason": reason})
-                summary = self._persist(run_dir, cluster, state, [event])
+                recovery = [] if cordoned else self._retry_preflight(
+                    run_dir, cluster, manifest, state, force=True, host_id=host_id,
+                )
+                summary = self._persist(run_dir, cluster, state, [event, *recovery])
                 affected = {
                     task_id: attempt for task_id, _, attempt in _attempts_on(state, host_id)
                     if preempt and (gpu is None or gpu in attempt.gpu_ids)
@@ -919,7 +1294,7 @@ class RemoteController:
             summary = self._persist(run_dir, cluster, state, events)
             return {**summary, "ok": True, "action": "requeue", "requeued_tasks": sorted(requeued)}
 
-    def add_tasks(self, run_dir: Path, tasks_path: Path) -> dict[str, Any]:
+    def add_tasks(self, run_dir: Path, tasks_path: Path, *, auto_resume: bool = False) -> dict[str, Any]:
         run_dir = _existing_run(run_dir)
         with _locked(run_dir, "dispatch.lock"), _locked(run_dir):
             cluster, manifest, state = _load_run(run_dir)
@@ -932,11 +1307,26 @@ class RemoteController:
             events.append(SchedulerEvent(now, "tasks_added", details={"task_ids": added}))
             event_path = run_dir / "events.jsonl"
             event_log = event_path.read_text(encoding="utf-8") if event_path.exists() else ""
-            _write_json(run_dir / "manifest.snapshot.json", combined.to_dict())
-            _write_json(run_dir / "state.json", state.to_dict())
+            _write_manifest(run_dir, combined)
+            _write_state(run_dir, state)
             _atomic_text(event_path, event_log + _event_records(events))
             summary = self._summary(run_dir, cluster, state)
-            return {**summary, "ok": True, "action": "add_tasks", "added_tasks": added}
+            result = {"ok": True, "action": "add_tasks", "added_tasks": added}
+            if not summary["controller_alive"]:
+                if auto_resume and all(host.backend == "batch_cli" for host in cluster.hosts.values()):
+                    result["warning"] = BatchCliBackendStub.unavailable
+                elif auto_resume and not is_run_terminal(state):
+                    try:
+                        pid = self._spawn(run_dir, 20.0, False)
+                    except OSError as exc:
+                        result["warning"] = f"Tasks were added, but the controller could not restart: {exc}"
+                    else:
+                        (run_dir / "stop.flag").unlink(missing_ok=True)
+                        _atomic_text(run_dir / "controller.pid", f"{pid}\n")
+                        summary = self._summary(run_dir, cluster, state)
+                else:
+                    result["hint"] = "The controller is stopped. Use start --resume to dispatch ready tasks."
+            return {**summary, **result}
 
     def cancel(
         self, run_dir: Path, *, task_id: str | None = None, cancel_all: bool = False,
@@ -985,7 +1375,7 @@ class RemoteController:
                 runtime = state.tasks[task.id]
                 if runtime.state != "completed" or (task_id is not None and task.id != task_id):
                     continue
-                attempt_no = runtime.attempts[-1].attempt if runtime.attempts else 0
+                attempt_no = _completed_attempt(runtime)
                 actions.append(PullAction(
                     task.id, attempt_no, runtime.completed_host,
                     runtime.completed_out_dir, cluster.hosts[runtime.completed_host].mirror_root,
@@ -994,7 +1384,7 @@ class RemoteController:
         if dest is not None:
             dest = Path(dest).expanduser()
         pulled = [
-            self._pull_action(run_dir, cluster, state.run_id, action,
+            self._pull_action(run_dir, state.run_id, action,
                               dest / action.task_id if dest is not None and task_id is None else dest)
             for action in actions
         ]
@@ -1066,9 +1456,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--format", choices=("json", "table"), default="json")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("validate", "plan", "start", "run", "tick", "status", "cordon", "uncordon",
-                 "requeue", "cancel", "add-tasks", "pull", "stop"):
+                 "requeue", "cancel", "add-tasks", "pull", "stop", "logs", "wait", "host-set", "receipt"):
         command = commands.add_parser(name)
-        command.add_argument("--format", choices=("json", "table"), default=argparse.SUPPRESS)
+        command.add_argument("--format", choices=("json", "text") if name == "logs" else ("json", "table"),
+                             default=argparse.SUPPRESS)
+        if name == "logs":
+            command.set_defaults(format="text")
         if name in ("validate", "plan", "start"):
             command.add_argument("--cluster")
             command.add_argument("--manifest", type=Path, required=name != "start")
@@ -1104,10 +1497,25 @@ def _parser() -> argparse.ArgumentParser:
         elif name == "pull":
             command.add_argument("--task", "--task-id", dest="task_id")
             command.add_argument("--dest", type=Path)
+        elif name in ("logs", "receipt"):
+            command.add_argument("--task", dest="task_id", required=True)
+            if name == "logs":
+                command.add_argument("--lines", type=int, default=60)
+            else:
+                command.add_argument("--artifact", dest="artifacts", action="append", default=[])
+        elif name == "wait":
+            command.add_argument("--until", choices=("change", "terminal"), default="change")
+            command.add_argument("--timeout", dest="timeout_s", type=float, default=1800)
+            command.add_argument("--poll-interval", dest="poll_interval_s", type=float, default=15)
+        elif name == "host-set":
+            command.add_argument("--host", dest="host_id", required=True)
+            command.add_argument("--ssh-target", required=True)
+            command.add_argument("--ssh-port", type=int)
         elif name == "stop":
             command.add_argument("--kill-remote", action="store_true")
         elif name == "add-tasks":
             command.add_argument("--tasks", dest="tasks_path", type=Path, required=True)
+            command.add_argument("--auto-resume", action="store_true")
     return parser
 
 
@@ -1127,6 +1535,12 @@ def _emit(result: dict[str, Any], output_format: str) -> None:
         result = {key: result[key] for key in ("ok", "run_id", "task_counts", "exit_code") if key in result}
         result["truncated"] = True
         encoded = json.dumps(result, separators=(",", ":"))
+    if output_format == "text":
+        if result.get("ok"):
+            print(result["log_tail"], end="")
+        else:
+            print(result["error"], file=sys.stderr)
+        return
     if output_format == "json":
         print(encoded)
         return
@@ -1171,10 +1585,15 @@ def _emit(result: dict[str, Any], output_format: str) -> None:
         for task_id, task in sorted(result["tasks"].items()):
             attempts = task["attempts"]
             last = attempts[-1] if attempts else {}
+            end = last.get("finished_at")
+            if end is None:
+                end = result.get("observed_at", result["updated_at"])
+            elapsed = f"{max(0, end - last['started_at']):.1f}s" if last else None
             rows.append((task_id, task["state"], task.get("completed_host") or last.get("host_id"),
                          ",".join(map(str, last.get("gpu_ids", []))) or "-", len(attempts),
-                         last.get("exit_code"), last.get("failure_kind") or last.get("cancel_reason")))
-        _table("TASKS", ("TASK_ID", "STATE", "HOST", "GPUS", "ATTEMPTS", "EXIT", "FAILURE"), rows)
+                         last.get("exit_code"), last.get("failure_kind") or last.get("cancel_reason"),
+                         elapsed, last.get("last_log_line") or None))
+        _table("TASKS", ("TASK_ID", "STATE", "HOST", "GPUS", "ATTEMPTS", "EXIT", "FAILURE", "ELAPSED", "LAST_LOG"), rows)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1194,7 +1613,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return controller.run_loop(**args)
         method = {"start": controller._start, "tick": controller.run_tick}.get(command)
         result = (method or getattr(controller, command.replace("-", "_")))(**args)
-        _emit(result, output_format)
+        if command in ("receipt", "wait", "logs") and output_format == "json":
+            print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        elif command == "logs" and output_format == "text":
+            print(result["log_tail"], end="")
+        else:
+            _emit(result, output_format)
         return result.get("exit_code", 0 if result.get("ok", True) else 1)
     except ValidationError as exc:
         _emit({"ok": False, "error": str(exc)[:2048], "exit_code": 2}, output_format)

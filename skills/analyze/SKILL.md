@@ -13,7 +13,7 @@ Act as **Principal Research & Systems Analyst** in Google Antigravity orchestrat
 Execute strictly in order:
 
 1. **Collect Artifacts & Freeze Read-Only Corpus**:
-   * Keep Codex **local-only**: if metrics, training logs, checkpoint metadata, or plots live on remote SSH/GPU hosts, Gemini (or `codex-worker`) fetches compact excerpts/CSVs/JSONs/PNGs into `/tmp/codex-orchestrator/<task-id>/corpus/` first.
+   * Keep Codex **local-only**. Use `remote-runner` or `/dispatch pull` and `logs` to collect compact excerpts, CSVs, JSON, and plots from remote SSH/GPU hosts into `/tmp/codex-orchestrator/<task-id>/corpus/` first.
    * Record provenance (host, path, run ID, commit hash, timestamp) in `/tmp/codex-orchestrator/<task-id>/corpus/sources_index.json`.
 2. **Author Analysis Spec & Dispatch `analyze`**:
    * Write `/tmp/codex-orchestrator/<task-id>/spec-analyze.md` using the `analyze` section of `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/references/research-spec-template.md`.

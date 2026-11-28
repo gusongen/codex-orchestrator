@@ -1024,6 +1024,40 @@ class EngineTests(HandoffFixture):
                 self.assertIn(expected, errors[0])
                 self.assertNotIn(leaked, errors[0])
 
+    def test_packet_csrf_token_matching_requires_eight_characters(self):
+        clean = self.packet_text()
+        token_line = clean.count("\n") + 2
+        for token in ("fixture", "fixture8"):
+            with self.subTest(token_length=len(token)):
+                self.packet.write_text(clean + "\n" + token, encoding="utf-8")
+                valid, errors, _ = handoff.validate_handoff_packet(
+                    self.packet, environ={**self.environ, "ANTIGRAVITY_CSRF_TOKEN": token},
+                )
+                if len(token) < 8:
+                    self.assertTrue(valid, errors)
+                    self.assertEqual(errors, [])
+                else:
+                    self.assertFalse(valid)
+                    self.assertEqual(errors, [
+                        f"Packet contains an unredacted secret: line {token_line} (CSRF token)",
+                    ])
+
+    def test_bootstrap_prompt_includes_overview_inline_every_third_hop(self):
+        for hop_index, expects_overview in ((2, False), (3, True), (4, False), (6, True)):
+            with self.subTest(hop_index=hop_index):
+                prompt = handoff.build_bootstrap_prompt(
+                    packet_path=self.packet, manifest_path=self.root / "handoff-manifest.json",
+                    prev_conversation_id=self.cid, prev_transcript_path=str(self.transcript),
+                    chain_id=self.chain, hop_index=hop_index, max_hops=6, resume_mode="auto",
+                )
+                step, footer = prompt.splitlines()[-2:]
+                self.assertTrue(step.startswith("3. auto"))
+                self.assertEqual("《当前研究主线与里程碑状态速览》" in step, expects_overview)
+                if expects_overview:
+                    for fragment in ("<= 15 行", "新增术语人话说明", "复杂度自检"):
+                        self.assertIn(fragment, step)
+                self.assertEqual(json.loads(footer)["hop_index"], hop_index)
+
     def test_handoff_parses_flat_and_nested_conversation_metadata(self):
         attempt = "attempt:123456789abc"
         tags = [attempt, "chain:existing-chain", "hop:2"]

@@ -30,6 +30,7 @@ SCRIPTS = SKILL / "scripts"
 SHIM = SCRIPTS / "remote_dispatch.sh"
 sys.path.insert(0, str(SCRIPTS))
 
+from codex_orch.remote.backends import BatchCliBackendStub, ExecutionBackend, SshHostBackend, backend_for_host
 from codex_orch.remote.controller import RemoteController, main, resolve_cluster_path
 from codex_orch.remote.ssh_transport import RelayError, _RELAY_REMOTE, compute_file_sha256
 from codex_orch.remote.gpu_probe import REMOTE_PROBE_SCRIPT, build_probe_request, parse_probe_response, probe_host
@@ -199,6 +200,318 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result.stdout
 
+    def events(self):
+        return [json.loads(line) for line in (self.run_dir / "events.jsonl").read_text().splitlines()]
+
+    def test_backend_inventory_validation_and_runtime_reservation(self):
+        self.config([self.task("job")], {"batch": {
+            "work_root": "/batch", "backend": "batch_cli", "backend_config": {"queue": "training"},
+        }})
+        host = load_cluster_config(self.cluster).hosts["batch"]
+        backend = backend_for_host(host, self.transport)
+        self.assertIsInstance(backend, BatchCliBackendStub)
+        self.assertIsInstance(backend, ExecutionBackend)
+        self.assertFalse(backend.preflight("").ok)
+        with self.assertRaisesRegex(NotImplementedError, "Phase 2"):
+            backend.probe([])
+        with self.assertRaises(ValidationError):
+            BatchCliBackendStub(HostConfig("a", "worker@a", "/work"))
+        self.assertTrue(self.controller.validate(self.cluster, self.manifest)["ok"])
+        for live in (False, True):
+            plan = self.controller.plan(self.cluster, self.manifest, live_probe=live)
+            self.assertEqual(plan["eligible_hosts"], {"job": ["batch"]})
+        result = self.controller.start_detached(self.run_dir, self.cluster, self.manifest)
+        self.assertEqual(result["exit_code"], 6)
+        self.assertIn("v4.2", result["error"])
+        self.assertEqual(self.status()["hosts"]["batch"]["state"], "preflight_failed")
+        self.clock.advance(600)
+        self.tick()
+        self.assertEqual(self.status()["hosts"]["batch"]["preflight_failures"], 1)
+        self.assertEqual(self.transport.calls, [])
+        self.config([self.task("job")], {"a": {"work_root": "/work"}})
+        self.assertEqual(json.loads(self.shim("validate", "--cluster", self.cluster, "--manifest",
+                                             self.manifest, expected=2))["exit_code"], 2)
+
+    def test_ssh_backend_delegates_protocol_operations(self):
+        host = HostConfig("a", "worker@a", "/work")
+        transport = Mock(spec=SshTransport)
+        probe = Mock()
+        backend = backend_for_host(host, transport, probe_fn=probe)
+        self.assertIsInstance(backend, SshHostBackend)
+        self.assertIsInstance(backend, ExecutionBackend)
+        self.assertEqual(backend.kind, "ssh_host")
+        self.assertIs(backend.preflight("true"), transport.run_preflight.return_value)
+        transport.run_preflight.assert_called_once_with(host, "true", timeout_s=120.0)
+        self.assertIs(backend.probe([], marker_checks=[]), probe.return_value)
+        probe.assert_called_once_with(transport, host, [], marker_checks=[])
+        backend.sync(local_dir=self.root, remote_dir="/src")
+        transport.sync_directory_tar.assert_called_once_with(host, local_dir=self.root, remote_dir="/src")
+        backend.launch(task="job")
+        transport.launch_detached.assert_called_once_with(host, task="job")
+        backend.kill(42)
+        transport.kill_pgid.assert_called_once_with(host, 42)
+        backend.pull(remote_out_dir="/out", local_dest_dir=self.root)
+        transport.pull_outputs_tar.assert_called_once_with(host, remote_out_dir="/out", local_dest_dir=self.root)
+        backend.close()
+        transport.close_host.assert_called_once_with(host)
+
+    def test_preflight_backoff_and_sync_recovery(self):
+        self.config([self.task("job")], {"a": self.host(vars={"src": "/remote/source"})},
+                    sync={"local_dir": ".", "remote_var": "src"}, preflight={"cmd": "true"})
+        self.transport.sync_failures.add("a")
+        self.controller.initialize_run(self.run_dir, self.cluster, self.manifest, sync=True)
+        for failures, delay in enumerate((60, 180, 600), 1):
+            host = self.status()["hosts"]["a"]
+            self.assertEqual((host["state"], host["preflight_failures"]), ("preflight_failed", failures))
+            self.assertEqual(host["next_preflight_at"], self.clock() + delay)
+            self.tick(delay - 1)
+            self.assertEqual(len([call for call in self.transport.calls if call[0] == "sync"]), failures)
+            if delay == 600:
+                self.transport.sync_failures.clear()
+            self.tick(1)
+        host = self.status()["hosts"]["a"]
+        self.assertEqual((host["state"], host["preflight_ok"], host["preflight_failures"],
+                          host["next_preflight_at"]), ("ready", True, 0, None))
+        self.assertEqual([call[0] for call in self.transport.calls].count("preflight"), 1)
+        self.assertIn("host_preflight_recovered", [event["kind"] for event in self.events()])
+
+    def test_preflight_immediate_retry_on_uncordon_and_resume(self):
+        for operation in ("uncordon", "resume"):
+            with self.subTest(operation=operation):
+                self.run_dir = self.root / operation
+                self.transport.attempts.clear()
+                self.config([self.task("job")], {"a": self.host()}, preflight={"cmd": "true"})
+                self.transport.preflight_failures.add("a")
+                self.initialize()
+                self.transport.preflight_failures.clear()
+                if operation == "uncordon":
+                    self.controller.cordon(self.run_dir, host_id="a")
+                    result = self.controller.uncordon(self.run_dir, host_id="a")
+                else:
+                    with patch.object(self.controller, "_spawn", return_value=os.getpid()):
+                        result = self.controller.start_detached(self.run_dir, None, None, resume=True)
+                self.assertTrue(result["ok"])
+                self.assertEqual(self.status()["hosts"]["a"]["state"], "ready")
+                self.assertIn("host_preflight_recovered", [event["kind"] for event in self.events()])
+
+    def test_gpu_cooldown_after_ecc_expires_at_deadline(self):
+        self.config([self.task("bad"), self.task("waiting")], {"a": self.host(count=1, gpu_cooldown_s=10)})
+        self.transport.failures["bad", 1] = "ecc"
+        self.initialize()
+        self.assertEqual(self.tick()["dispatched"][0]["task_id"], "bad")
+        self.assertEqual(self.tick(1)["dispatched"], [])
+        self.assertEqual(self.status()["hosts"]["a"]["gpu_cooldown_until"], {"0": self.clock() + 10})
+        self.assertIn("gpu_cooldown_started", [event["kind"] for event in self.events()])
+        self.assertEqual(self.tick(9)["dispatched"], [])
+        self.assertEqual(self.tick(1)["dispatched"][0]["gpu_ids"], [0])
+
+    def test_logs_persist_and_cli_is_local(self):
+        self.config([self.task("job", 20)], {"a": self.host(count=1)})
+        self.initialize()
+        self.tick()
+        content = "first\n  " + "x" * 130 + "  \n\n"
+
+        def probe(transport, host, active):
+            snapshot = transport.probe(host, active)
+            snapshot.attempts["job"].log_tail = content
+            return snapshot
+
+        self.controller.probe_fn = probe
+        self.tick(3)
+        path = self.run_dir / "logs" / "job.tail.log"
+        self.assertEqual(path.read_text(), content)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        calls = list(self.transport.calls)
+        self.assertEqual(self.controller.logs(self.run_dir, "job", lines=2)["log_tail"],
+                         "  " + "x" * 130 + "  \n\n")
+        self.assertEqual(self.shim("logs", "--run-dir", self.run_dir, "--task", "job"), content)
+        data = json.loads(self.shim("logs", "--run-dir", self.run_dir, "--task", "job", "--lines", 1,
+                                    "--format", "json"))
+        self.assertEqual(data["log_tail"], "\n")
+        self.assertEqual(self.transport.calls, calls)
+        self.assertEqual(self.status()["tasks"]["job"]["attempts"][-1]["last_log_line"], "x" * 120)
+        table = self.shim("status", "--run-dir", self.run_dir, "--format", "table")
+        self.assertIn("ELAPSED", table)
+        self.assertIn("LAST_LOG", table)
+        self.assertIn("x" * 120, table)
+
+    def test_wait_change_terminal_timeout_and_controller_stopped(self):
+        self.config([self.task("short"), self.task("long", 10)], {"a": self.host(count=2)})
+        self.initialize()
+        self.tick()
+        pidfile = self.run_dir / "controller.pid"
+        pidfile.write_text(f"{os.getpid()}\n")
+        self.controller.sleeper = self.tick
+        result = self.controller.wait(self.run_dir, poll_interval_s=1)
+        self.assertEqual((result["reason"], result["elapsed_s"], result["changed_tasks"]),
+                         ("change", 1, ["short"]))
+        self.assertEqual([event["kind"] for event in result["new_events"]], ["task_completed"])
+        self.assertEqual(result["task_counts"], {"completed": 1, "running": 1})
+        self.controller.sleeper = self.clock.advance
+        result = self.controller.wait(self.run_dir, until="terminal", timeout_s=2, poll_interval_s=10)
+        self.assertEqual((result["reason"], result["elapsed_s"], result["exit_code"]), ("timeout", 2, 124))
+        self.assertEqual(json.loads(self.shim("wait", "--run-dir", self.run_dir, "--until", "terminal",
+                                             "--timeout", 0, expected=124))["reason"], "timeout")
+
+        def stop_controller(seconds):
+            self.clock.advance(seconds)
+            pidfile.unlink()
+
+        self.controller.sleeper = stop_controller
+        result = self.controller.wait(self.run_dir, until="terminal", poll_interval_s=1)
+        self.assertEqual((result["reason"], result["controller_alive"], result["exit_code"]),
+                         ("controller_stopped", False, 1))
+        pidfile.write_text(f"{os.getpid()}\n")
+        self.controller.sleeper = self.tick
+        result = self.controller.wait(self.run_dir, until="terminal", poll_interval_s=2)
+        self.assertEqual((result["reason"], result["elapsed_s"], result["changed_tasks"]),
+                         ("terminal", 6, ["long"]))
+        self.assertEqual(self.controller.wait(self.run_dir, until="terminal")["elapsed_s"], 0)
+
+    def test_host_set_reconfigures_running_inventory_and_resets_backoff(self):
+        self.config([self.task("job")], {"a": self.host()}, preflight={"cmd": "true"})
+        self.transport.preflight_failures.add("a")
+        self.initialize()
+        old_host = load_cluster_config(self.cluster).hosts["a"]
+        with patch.object(self.transport, "close_host", create=True) as close:
+            updated = self.controller.host_set(self.run_dir, "a", ssh_target="worker@new", ssh_port=2200)
+            close.assert_called_once_with(old_host)
+        self.assertEqual((updated["ssh_target"], updated["ssh_port"]), ("worker@new", 2200))
+        self.assertEqual(self.status()["hosts"]["a"]["next_preflight_at"], self.clock())
+        self.assertEqual(load_cluster_config(self.cluster).hosts["a"], old_host)
+        self.transport.preflight_failures.clear()
+        with patch.object(self.transport, "run_preflight", wraps=self.transport.run_preflight) as preflight:
+            self.assertEqual(self.tick()["dispatched"][0]["task_id"], "job")
+            host = preflight.call_args.args[0]
+            self.assertEqual((host.ssh_target, host.ssh_port), ("worker@new", 2200))
+        result = json.loads(self.shim("host-set", "--run-dir", self.run_dir, "--host", "a",
+                                      "--ssh-target", "worker@newer"))
+        self.assertEqual(result["ssh_port"], 2200)
+        self.assertTrue((self.run_dir / "cluster.json").exists())
+        self.assertEqual([event["kind"] for event in self.events()].count("host_updated"), 2)
+
+    def test_add_tasks_warns_and_auto_resumes_when_controller_is_stopped(self):
+        self.config([self.task("job")], {"a": self.host()})
+        self.initialize()
+        tasks = self.root / "additional.json"
+        tasks.write_text(json.dumps({"tasks": [self.task("one")]}))
+        result = self.controller.add_tasks(self.run_dir, tasks)
+        self.assertIn("start --resume", result["hint"])
+        tasks.write_text(json.dumps({"tasks": [self.task("two")]}))
+        (self.run_dir / "stop.flag").write_text("stop")
+        with patch("codex_orch.remote.controller.RemoteController", return_value=self.controller), \
+                patch.object(self.controller, "_spawn", return_value=os.getpid()) as spawn, \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertEqual(main(["add-tasks", "--run-dir", str(self.run_dir), "--tasks", str(tasks),
+                                   "--auto-resume"]), 0)
+        spawn.assert_called_once()
+        result = json.loads(stdout.getvalue())
+        self.assertTrue(result["controller_alive"])
+        self.assertEqual(result["added_tasks"], ["two"])
+        self.assertFalse((self.run_dir / "stop.flag").exists())
+
+    def test_transfer_manifest_and_receipt_bytes_survive_later_pulls(self):
+        self.config([self.task("job")], {"a": self.host()})
+        self.initialize()
+        self.tick()
+        self.tick(1)
+        receipt = self.controller.receipt(self.run_dir, "job")
+        self.assertEqual(receipt, {
+            "version": 2, "dispatch_id": "offline", "run_dir": str(self.run_dir.resolve()),
+            "remote_task": "job", "attempt": 1, "completed_host": "a",
+            "remote_out_dir": "/remote/work/offline/outputs/job", "done_markers": [],
+            "completion": "observed_attempt", "artifacts": [],
+        })
+        self.assertEqual(json.loads(self.shim("receipt", "--run-dir", self.run_dir, "--task", "job")), receipt)
+        self.assertEqual(self.controller.receipt(self.run_dir, "job", artifacts=["a.txt"])["exit_code"], 2)
+        dest = self.run_dir / "results" / "job"
+        content = b"first"
+
+        def pull(host, *, local_dest_dir, **kwargs):
+            (local_dest_dir / "z.txt").write_bytes(b"other")
+            (local_dest_dir / "a.txt").write_bytes(content)
+            (local_dest_dir / "linked").symlink_to(local_dest_dir / "a.txt")
+            return self.transport.result()
+
+        with patch.object(self.transport, "pull_outputs_tar", side_effect=pull):
+            record, = self.controller.pull(self.run_dir, task_id="job")["pulled"]
+            sha = record["manifest_sha256"]
+            manifest_path = self.run_dir / "transfer-manifests" / f"{sha}.json"
+            raw = manifest_path.read_bytes()
+            manifest = json.loads(raw)
+            self.assertEqual(raw, (json.dumps(manifest, sort_keys=True, allow_nan=False) + "\n").encode())
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), sha)
+            self.assertEqual([item["relative_path"] for item in manifest["members"]], ["a.txt", "z.txt"])
+            self.assertEqual(record, {"task_id": "job", "ok": True, "attempt": 1, "errors": {},
+                                      "manifest_sha256": sha, "local_dest": str(dest.resolve())})
+            pinned = json.loads(self.shim("receipt", "--run-dir", self.run_dir, "--task", "job",
+                                          "--artifact", "./a.txt", "--artifact", "a.txt"))
+            immutable = Path(pinned["artifacts"][0]["path"])
+            self.assertEqual(pinned, {**receipt, "manifest_sha256": sha, "artifacts": [
+                {"relative_path": "a.txt", "size_bytes": 5, "sha256": hashlib.sha256(content).hexdigest(),
+                 "path": str(self.run_dir.resolve() / "transfers" / manifest["generation"] / "files" / "a.txt")},
+            ]})
+            immutable.write_bytes(b"alter")
+            self.assertEqual(self.controller.receipt(self.run_dir, "job", artifacts=["a.txt"])["exit_code"], 2)
+            immutable.write_bytes(content)
+            (dest / "a.txt").write_bytes(b"alter")
+            for artifact in ("a.txt", "linked", "../a.txt", "/a.txt"):
+                self.assertEqual(self.controller.receipt(self.run_dir, "job", artifacts=[artifact])["exit_code"], 2)
+            content = b"second"
+            next_record, = self.controller.pull(self.run_dir, task_id="job")["pulled"]
+            self.assertNotEqual(next_record["manifest_sha256"], sha)
+            self.assertEqual((dest / "a.txt").read_bytes(), content)
+            self.assertEqual(immutable.read_bytes(), b"first")
+            self.assertEqual(manifest_path.read_bytes(), raw)
+            next_manifest = self.run_dir / "transfer-manifests" / f"{next_record['manifest_sha256']}.json"
+            next_manifest.write_bytes(next_manifest.read_bytes() + b" ")
+            self.assertEqual(self.controller.receipt(self.run_dir, "job", artifacts=["a.txt"])["exit_code"], 2)
+
+    def test_pull_rejects_symlink_destination_and_cleans_failed_generation(self):
+        self.config([self.task("job")], {"a": self.host()})
+        self.initialize()
+        self.tick()
+        self.tick(1)
+
+        def pull(host, *, local_dest_dir, **kwargs):
+            (local_dest_dir / "output").write_text("archive")
+            return self.transport.result()
+
+        destination = self.root / "destination"
+        destination.mkdir()
+        protected = self.root / "protected"
+        protected.write_text("protected")
+        (destination / "output").symlink_to(protected)
+        with patch.object(self.transport, "pull_outputs_tar", side_effect=pull):
+            for dest in (destination, self.run_dir / "transfers", self.run_dir / "summary.json"):
+                with self.subTest(dest=dest):
+                    record, = self.controller.pull(self.run_dir, task_id="job", dest=dest)["pulled"]
+                    self.assertFalse(record["ok"])
+                    self.assertIsNone(record["manifest_sha256"])
+                    self.assertIsNone(record["local_dest"])
+        self.assertEqual(list((self.run_dir / "transfers").iterdir()), [])
+        self.assertEqual(protected.read_text(), "protected")
+
+    def test_marker_receipt_uses_zero_after_failed_attempt(self):
+        self.config([self.task("job", done_markers=["done"], retry_policy={"backoff_s": 0})],
+                    {"a": self.host(count=1)})
+        self.transport.failures["job", 1] = "ecc"
+        self.initialize()
+        self.tick()
+
+        def probe(transport, host, active, *, marker_checks):
+            snapshot = transport.probe(host, active)
+            snapshot.existing_done_tasks = [check["task_id"] for check in marker_checks]
+            return snapshot
+
+        self.controller.probe_fn = probe
+        self.assertEqual(self.tick(1)["dispatched"], [])
+        self.assertEqual(self.status()["tasks"]["job"]["attempts"][-1]["state"], "failed")
+        self.assertEqual(self.tick()["dispatched"], [])
+        receipt = self.controller.receipt(self.run_dir, "job")
+        self.assertEqual((receipt["attempt"], receipt["completion"]), (0, "observed_marker"))
+        self.assertEqual(self.controller.pull(self.run_dir, task_id="job")["pulled"][0]["attempt"], 0)
+
     def test_stop_cancels_only_confirmed_kills_and_blocks_dependents(self):
         self.config([self.task("job", 100), self.task("child", depends_on=["job"])])
         self.initialize()
@@ -352,9 +665,13 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.status()["tasks"]["existing"]["attempts"], [])
         receipt = self.controller.pull(self.run_dir, task_id="existing")
         self.assertTrue(receipt["ok"])
-        self.assertEqual(receipt["pulled"], [
-            {"task_id": "existing", "attempt": 0, "ok": True, "errors": {}},
-        ])
+        record, = receipt["pulled"]
+        self.assertEqual(record, {
+            "task_id": "existing", "attempt": 0, "ok": True, "errors": {},
+            "manifest_sha256": record["manifest_sha256"],
+            "local_dest": str((self.run_dir / "results" / "existing").resolve()),
+        })
+        self.assertRegex(record["manifest_sha256"], r"^[a-f0-9]{64}$")
         self.assertEqual(self.transport.calls[-1][:2], ("pull", "a"))
 
     def test_cross_host_marker_precheck_cascades_before_relay_or_launch(self):
@@ -770,12 +1087,16 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(mirror[2]["mirror_dir"], "/remote/mirror/offline/first")
         self.assertIn("*.pt", mirror[2]["excludes"])
         self.assertIn("*.pt", pull[2]["excludes"])
-        self.assertEqual(pull[2]["local_dest_dir"], self.run_dir / "results" / "first")
+        stage = pull[2]["local_dest_dir"]
+        self.assertEqual(stage.name, "files")
+        self.assertEqual(stage.parent.parent, (self.run_dir / "transfers").resolve())
+        self.assertEqual(receipt["pulled"][0]["local_dest"], str((self.run_dir / "results" / "first").resolve()))
         self.assertTrue(receipt["pulled"][0]["ok"])
         self.assertTrue(self.status()["pulled_tasks"]["first"]["ok"])
         destination = self.root / "explicit-output"
         self.assertTrue(self.controller.pull(self.run_dir, task_id="first", dest=destination)["ok"])
-        self.assertEqual(self.transport.calls[-1][2]["local_dest_dir"], destination)
+        self.assertNotEqual(self.transport.calls[-1][2]["local_dest_dir"], stage)
+        self.assertEqual(self.status()["pulled_tasks"]["first"]["local_dest"], str(destination.resolve()))
 
     def test_async_pull_does_not_block_next_tick_or_hold_state_lock(self):
         self.config([self.task("first", pull_to_local=True), self.task("next", 5, depends_on=["first"])],
@@ -1098,6 +1419,26 @@ class LocalTransportTests(unittest.TestCase):
                                              for name, content in outputs.items()]), self.root / "safe")
         for name, content in outputs.items():
             self.assertEqual((self.root / "safe" / name).read_bytes(), content)
+
+    def test_pull_transport_reports_only_sorted_regular_members(self):
+        remote = self.root / "remote-out"
+        remote.mkdir()
+        (remote / "empty-dir").mkdir()
+        (remote / "z.txt").write_bytes(b"second")
+        (remote / "a.txt").write_bytes(b"first")
+        (remote / "omit.pt").write_bytes(b"excluded")
+        transport = SshTransport(socket_dir=self.root / "sockets")
+        dest = self.root / "local-out"
+        with patch.object(transport, "_argv", return_value=["bash", "-c"]):
+            result = transport.pull_outputs_tar(
+                self.host, remote_out_dir=str(remote), local_dest_dir=dest, excludes=("*.pt",),
+            )
+        self.assertTrue(result.ok, result.error or result.stderr)
+        self.assertEqual(result.members, [
+            {"relative_path": name, "size_bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+            for name, content in (("a.txt", b"first"), ("z.txt", b"second"))
+        ])
+        self.assertFalse((dest / "omit.pt").exists())
 
     def test_local_wrapper_cuda_and_done_marker_skip(self):
         transport = SshTransport(socket_dir=self.root / "sockets")
@@ -1555,6 +1896,99 @@ esac
             state.tasks[task_id].attempts.append(TaskAttempt(1, host_id, [0], "/out", "/attempt", 0))
         return cluster, specs, state
 
+    def test_yield_gpu_and_yield_host_threshold_keep_healthy_gpus_available(self):
+        for policy, threshold, occupied, expected_state in (
+            ("yield_gpu", None, [0, 1], "ready"),
+            ("yield_host", 2, [0], "ready"),
+            ("yield_host", 2, [0, 2], "cordoned"),
+        ):
+            with self.subTest(policy=policy, occupied=occupied):
+                host = self.host(external_gpu_policy=policy, yield_max_busy_gpus=threshold,
+                                 external_grace_ticks=1, yield_preempt_running=True)
+                cluster, _, specs, state = self.runtime([host], [
+                    TaskSpec("collision", "true"), TaskSpec("healthy", "true"), TaskSpec("waiting", "true"),
+                ])
+                for task_id, gpu_ids in (("collision", [0]), ("healthy", [3])):
+                    state.tasks[task_id].state = "running"
+                    state.tasks[task_id].attempts.append(TaskAttempt(1, "a", gpu_ids, "/out", "/attempt", 0))
+                gpus = [GpuSlotSnapshot(i, external_pids=[99] if i in occupied else []) for i in range(4)]
+                kills, _, events = reconcile_host_probe(state, cluster, specs, HostProbeSnapshot("a", True, gpus=gpus), 1)
+                self.assertEqual(state.hosts["a"].state, expected_state)
+                if expected_state == "ready":
+                    self.assertEqual([kill.task_id for kill in kills], ["collision"])
+                    self.assertEqual(state.tasks["healthy"].state, "running")
+                    self.assertEqual(state.tasks["collision"].state, "ready")
+                    self.assertIn("external_gpu_yielded", [event.kind for event in events])
+                    assignments, _ = plan_dispatches(state, cluster, specs, state.run_id, 1)
+                    self.assertEqual(assignments[0].gpu_ids, [next(i for i in range(3) if i not in occupied)])
+                else:
+                    self.assertEqual({kill.task_id for kill in kills}, {"collision", "healthy"})
+                    self.assertEqual(plan_dispatches(state, cluster, specs, state.run_id, 1)[0], [])
+                    reconcile_host_probe(state, cluster, specs, HostProbeSnapshot("a", True, gpus=[
+                        GpuSlotSnapshot(0, external_pids=[99]), GpuSlotSnapshot(1),
+                    ]), 2)
+                    self.assertEqual(state.hosts["a"].state, "ready")
+
+    def test_drain_timeout_allows_backfill_and_unknown_estimates_rank_by_load(self):
+        hosts = [self.host("a", speed_weight=10, max_drain_wait_s=9),
+                 self.host("b", max_drain_wait_s=9)]
+        cluster, _, specs, state = self.runtime(hosts, [
+            TaskSpec("first", "true"), TaskSpec("second", "true"), TaskSpec("third", "true"),
+            TaskSpec("gang", "true", gpus=4, max_drain_wait_s=3),
+            TaskSpec("backfill", "true", allowed_hosts=["b"]),
+        ])
+        for host in hosts:
+            state.hosts[host.id].gpus = [GpuSlotSnapshot(i) for i in range(4)]
+        for task_id, host_id, gpu_ids in (("first", "a", [0]), ("second", "a", [1]), ("third", "b", [0, 1])):
+            state.tasks[task_id].state = "running"
+            state.tasks[task_id].attempts.append(TaskAttempt(1, host_id, gpu_ids, "/out", "/attempt", 0))
+        assignments, events = plan_dispatches(state, cluster, specs, state.run_id, 1)
+        self.assertEqual(assignments, [])
+        self.assertEqual([(event.kind, event.host_id) for event in events], [("host_draining", "b")])
+        self.assertEqual(state.hosts["b"].draining_since, 1)
+        self.assertEqual(plan_dispatches(state, cluster, specs, state.run_id, 3)[0], [])
+        assignments, events = plan_dispatches(state, cluster, specs, state.run_id, 4)
+        self.assertEqual([(a.task_id, a.host_id, a.gpu_ids) for a in assignments], [("backfill", "b", [2])])
+        self.assertIn(("drain_timeout", "b"), [(event.kind, event.host_id) for event in events])
+        self.assertIsNone(state.hosts["b"].draining_since)
+
+    def test_gpu_spin_watchdog_uses_log_silence_and_optional_override(self):
+        for utilization, grace, deadline, reason in (
+            (4, None, 5, "log_and_gpu_idle"),
+            (100, None, 10, "gpu_spin_no_log"),
+            (100, 7, 7, "gpu_spin_no_log"),
+        ):
+            with self.subTest(utilization=utilization, grace=grace):
+                task = TaskSpec("job", "true", stall_timeout_s=5, log_stall_grace_s=grace)
+                cluster, _, specs, state = self.runtime([self.host()], [task])
+                state.tasks["job"].state = "running"
+                state.tasks["job"].attempts.append(TaskAttempt(1, "a", [0], "/out", "/attempt", 0, pgid=42))
+                snapshot = HostProbeSnapshot(
+                    "a", True, gpus=[GpuSlotSnapshot(0, utilization_pct=utilization)],
+                    attempts={"job": AttemptProbeStatus(True, log_size=0)},
+                )
+                self.assertEqual(reconcile_host_probe(state, cluster, specs, snapshot, deadline - 1)[0], [])
+                kills, _, events = reconcile_host_probe(state, cluster, specs, snapshot, deadline)
+                self.assertEqual([kill.reason for kill in kills], ["stall_timeout"])
+                self.assertEqual(events[0].details["stall_reason"], reason)
+
+    def test_resilience_fields_inherit_and_validate_bounds(self):
+        manifest = DispatchManifest.from_dict({
+            "defaults": {"log_stall_grace_s": 8, "max_drain_wait_s": 5},
+            "tasks": [{"id": "a", "cmd": "true"},
+                      {"id": "b", "cmd": "true", "log_stall_grace_s": None, "max_drain_wait_s": 1}],
+        })
+        self.assertEqual([(t.log_stall_grace_s, t.max_drain_wait_s) for t in manifest.tasks], [(8, 5), (None, 1)])
+        for key, value in (("yield_max_busy_gpus", 0), ("gpu_cooldown_s", -1), ("max_drain_wait_s", 0),
+                           ("backend", "custom"), ("backend_config", [])):
+            with self.subTest(key=key), self.assertRaises(ValidationError):
+                self.host(**{key: value})
+        for key in ("log_stall_grace_s", "max_drain_wait_s"):
+            with self.subTest(key=key), self.assertRaises(ValidationError):
+                TaskSpec("a", "true", **{key: 0})
+        self.assertIsNone(HostRuntime.from_dict({"state": "preflight_failed"}).next_preflight_at)
+        self.assertEqual(HostRuntime.from_dict({}).preflight_failures, 0)
+
     def test_gang_reserves_fastest_drain_and_dispatches_when_ready(self):
         for size in (4, 8):
             with self.subTest(size=size):
@@ -1740,18 +2174,20 @@ esac
             ), now)
 
         for now, size, mtime, util, activity in (
-            (5, 0, 0, 0, 0), (11, 5, 1, 0, 11), (22, 5, 1, 1, 22),
-            (33, 5, 2, 0, 33), (43, 5, 2, 0, 33),
+            (5, 0, 0, 0, 0), (11, 5, 1, 0, 11), (22, 5, 1, 5, 22),
+            (33, 5, 2, 0, 33), (42, 5, 2, 0, 33),
         ):
             with self.subTest(now=now):
                 self.assertEqual(observe(now, size, mtime, util), ([], [], []))
                 self.assertEqual(attempt.last_activity_at, activity)
-        preempts, _, events = observe(44, 5, 2)
+        preempts, _, events = observe(43, 5, 2)
         self.assertEqual([(action.reason, action.pgid) for action in preempts], [("stall_timeout", 20)])
         self.assertEqual(attempt.state, "cancelling")
         self.assertEqual(attempt.cancel_reason, "stall_timeout")
         self.assertEqual(events[0].kind, "task_stall_timeout")
-        self.assertEqual(events[0].details, {"attempt": 1, "stall_timeout_s": 10, "idle_s": 11})
+        self.assertEqual(events[0].details, {
+            "attempt": 1, "stall_timeout_s": 10, "idle_s": 10, "stall_reason": "log_and_gpu_idle",
+        })
         self.assertEqual(observe(45, None, None), ([], [], []))
         _, _, events = observe(46, 5, 2, payload={"exit_code": 0})
         self.assertEqual(events[0].kind, "task_failed")

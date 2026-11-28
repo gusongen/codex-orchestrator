@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -eu
+
+SOURCE=${BASH_SOURCE[0]}
+while [ -L "$SOURCE" ]; do
+    SOURCE_DIR=$(cd -P -- "$(dirname -- "$SOURCE")" && pwd)
+    SOURCE=$(readlink "$SOURCE")
+    case "$SOURCE" in
+        /*) ;;
+        *) SOURCE=$SOURCE_DIR/$SOURCE ;;
+    esac
+done
+ROOT=$(cd -P -- "$(dirname -- "$SOURCE")/.." && pwd)
+SCRIPTS=$ROOT/skills/codex-orchestrator/scripts
+
+case "${1:-}" in
+    run) wrapper=run_codex.sh ;;
+    parallel) wrapper=run_codex_parallel.sh ;;
+    dispatch) wrapper=remote_dispatch.sh ;;
+    handoff) wrapper=handoff.sh ;;
+    --version)
+        awk -F '"' '/^[[:space:]]*"version"[[:space:]]*:/ { print "codex-orch " $4; exit }' "$ROOT/plugin.json"
+        exit 0
+        ;;
+    --help|-h|"")
+        printf '%s\n' 'Usage: codex-orch {run|parallel|dispatch|handoff} [arguments]' \
+            '       codex-orch --version'
+        exit 0
+        ;;
+    *)
+        printf 'codex-orch: unknown subcommand %s\n' "$1" >&2
+        exit 2
+        ;;
+esac
+shift
+exec "$SCRIPTS/$wrapper" "$@"

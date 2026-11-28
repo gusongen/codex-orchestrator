@@ -1,13 +1,13 @@
-# Codex Orchestrator — Dual-Brain Global Policy (v4.0)
+# Codex Orchestrator — Dual-Brain Global Policy (v4.1)
 
 Pair **Gemini** (Manager, Corpus Collector, Verifier) with **local Codex CLI** (Implementer, Reviewer, Red-Team Analyst) using a **Fold-First** cost ladder:
 
 1. **Tier 0 — Stay in main loop**: Single-fact lookups, docs/config edits, or micro-fixes (`<= 10` lines under default `strict` guard, or `<= 30` lines on an existing code file when `CODEX_GUARD_PROFILE=pragmatic`).
-2. **Tier 1 — Direct 1-hop `run_codex.sh` (default)**: Clean single-shot `implement`, `consult`, `review --structured`, `research`, `critique`, or `analyze` via `run_command` (avoids subagent hop overhead and Telephone Game drift).
+2. **Tier 1 — Direct 1-hop `run_codex.sh` (default)**: Use `run_command` for single-shot `implement`, `consult`, `review --structured`, `research`, `critique`, or `analyze`. The v4.1 short entrypoint is `bin/codex-orch`.
 3. **Tier 2 — Fan-out or Isolator (only when justified)**:
    * `remote-runner` subagent (prefer `Model="flash"`) for cross-host file sync, remote job Launch-Verify-Return, or remote probing/polling expected to take `>= 2` turns. Keep single read-only probes in the main loop.
    * `/dispatch` (`remote_dispatch.sh`) for multi-server dynamic GPU sweeps.
-   * Built-in research subagent for read-only comprehension/audit across >= 3 files or any > 20 KB file (keep main-loop read_file to bounded <= 200-line slices for editing or spot-checks).
+   * Built-in `research` performs read-only local code or doc audits across >= 3 files or any > 20 KB file with zero Codex invocations. `/research` pairs Gemini corpus collection with Codex research. Bound main-loop `read_file` slices to <= 200 lines.
    * `codex-worker` subagent for multi-round Codex repair loops (`<= 2` rounds) or noisy local test/build log isolation.
    * `/dag` (`run_codex_parallel.sh`) for `>= 3` loosely coupled code files (`> 200` lines); `/research` or `/analyze` for `>= 2` orthogonal slices / `>= 3` options; `/debate` for high-stakes architecture trade-offs.
 
