@@ -335,22 +335,73 @@ _DONE_FUNCTION = """write_done() {
     if [ "$2" = true ] || [ "$duration_s" -lt 0 ]; then
         duration_s=0
     fi
-    printf '{"exit_code":%s,"started_at":%s,"finished_at":%s,"duration_s":%s,"pid":%s,"pgid":%s,"gpu_ids":%s,"skipped_existing":%s}\\n' \\
-        "$1" "$started_at" "$finished_at" "$duration_s" "$$" "$$" "$gpu_ids_json" "$2" \\
+    printf '{"exit_code":%s,"started_at":%s,"finished_at":%s,"duration_s":%s,"pid":%s,"pgid":%s,"gpu_ids":%s,"skipped_existing":%s%s}\\n' \\
+        "$1" "$started_at" "$finished_at" "$duration_s" "$$" "$$" "$gpu_ids_json" "$2" "$submission_field" \\
         > "$ATTEMPT_DIR/done.json.tmp" &&
         command -p mv -f "$ATTEMPT_DIR/done.json.tmp" "$ATTEMPT_DIR/done.json"
 }
 """
 
-_LAUNCH = _REMOTE_WRITE + """
+_SUBMISSION_RECORDS = """
+import fcntl
+import json
+import os
+import sys
+
+def lock_submission(attempt_dir):
+    fd = os.open(os.path.join(attempt_dir, ".launch.lock"),
+                 os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+def submission_record(attempt_dir, submission_key):
+    for name in ("done.json", "launch.json"):
+        try:
+            with open(os.path.join(attempt_dir, name), encoding="utf-8") as handle:
+                record = json.load(handle)
+        except FileNotFoundError:
+            continue
+        if not isinstance(record, dict) or record.get("submission_key") != submission_key:
+            continue
+        pgid = record.get("pgid")
+        if type(pgid) is int and pgid > 1:
+            return pgid, record if name == "done.json" else None
+    return None, None
+"""
+
+_LOOKUP_SUBMISSION = _SUBMISSION_RECORDS + """
+attempt_dir, submission_key = sys.argv[1:]
+pgid, done_payload = None, None
+if os.path.isdir(attempt_dir):
+    lock = lock_submission(attempt_dir)
+    pgid, done_payload = submission_record(attempt_dir, submission_key)
+    if pgid is not None and done_payload is None:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            pgid, done_payload = submission_record(attempt_dir, submission_key)
+            if done_payload is None:
+                pgid = None
+        except PermissionError:
+            pass
+print(json.dumps(dict(ok=True, found=pgid is not None, pgid=pgid, done_payload=done_payload)))
+"""
+
+_LAUNCH = _REMOTE_WRITE + _SUBMISSION_RECORDS + """
 import base64
 import shutil
 import subprocess
 import sys
 
-out_dir, attempt_dir = sys.argv[1:]
+out_dir, attempt_dir, submission_key = sys.argv[1:]
 os.makedirs(out_dir, exist_ok=True)
 os.makedirs(attempt_dir, exist_ok=True)
+if submission_key:
+    lock = lock_submission(attempt_dir)
+    pgid, _ = submission_record(attempt_dir, submission_key)
+    if pgid is not None:
+        print(pgid)
+        sys.exit(0)
 for name, mode in (("env.sh", 0o600), ("run.sh", 0o700)):
     content = base64.b64decode(sys.stdin.buffer.readline().rstrip(b"\\n"), validate=True)
     fd, temporary = temporary_writer(attempt_dir)
@@ -363,11 +414,29 @@ for name, mode in (("env.sh", 0o600), ("run.sh", 0o700)):
         if os.path.exists(temporary):
             os.unlink(temporary)
 shell_bin = shutil.which("bash") or "/bin/sh"
+command = [shell_bin, os.path.join(attempt_dir, "run.sh")]
+if submission_key:
+    # The detached process cannot run the task before its handle is published.
+    gate = "import os, sys; sys.stdin.buffer.read(1) == b'1' and os.execv(sys.argv[1], sys.argv[1:])"
+    command = [sys.executable, "-c", gate, *command]
 process = subprocess.Popen(
-    [shell_bin, os.path.join(attempt_dir, "run.sh")],
-    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    command, stdin=subprocess.PIPE if submission_key else subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     shell=False, start_new_session=True,
 )
+if submission_key:
+    with process.stdin:
+        fd, temporary = temporary_writer(attempt_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(dict(submission_key=submission_key, pgid=process.pid), handle, separators=(",", ":"))
+                handle.flush()
+                optional_fd_operation(os.fsync, handle.fileno())
+            os.replace(temporary, os.path.join(attempt_dir, "launch.json"))
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        process.stdin.write(b"1")
 print(process.pid)
 """
 
@@ -377,6 +446,22 @@ command -v setsid >/dev/null
 command -v nohup >/dev/null
 umask 077
 mkdir -p -- "$out_dir" "$attempt_dir"
+if [ -n "$submission_key_json" ]; then
+    launch_lock="$attempt_dir/.launching"
+    mkdir -- "$launch_lock"
+    trap 'rmdir -- "$launch_lock"' EXIT
+    for record in "$attempt_dir/done.json" "$attempt_dir/launch.json"; do
+        if [ -f "$record" ] &&
+           { grep -Fq -- '"submission_key":'"$submission_key_json"'}' "$record" ||
+             grep -Fq -- '"submission_key":'"$submission_key_json"',' "$record"; }; then
+            pgid=$(sed -n 's/.*"pgid":\\([0-9][0-9]*\\)[,}].*/\\1/p' "$record")
+            if [ -n "$pgid" ] && [ "$pgid" -gt 1 ]; then
+                printf '%s\\n' "$pgid"
+                exit 0
+            fi
+        fi
+    done
+fi
 IFS= read -r env_data
 IFS= read -r run_data
 write_script() {
@@ -391,6 +476,24 @@ write_script() {
 write_script "$env_data" 600 env.sh
 write_script "$run_data" 700 run.sh
 shell_bin=$(command -v bash 2>/dev/null || printf '/bin/sh')
+if [ -n "$submission_key_json" ]; then
+    nohup setsid "$shell_bin" -c '
+        remaining=30
+        while [ "$remaining" -gt 0 ]; do
+            if grep -Fqx -- "{\\"submission_key\\":$2,\\"pgid\\":$$}" "$1/launch.json" 2>/dev/null; then
+                exec "$3" "$1/run.sh"
+            fi
+            sleep 1
+            remaining=$((remaining - 1))
+        done
+    ' dispatch-launch "$attempt_dir" "$submission_key_json" "$shell_bin" </dev/null >/dev/null 2>&1 &
+    pgid=$!
+    temporary=$(mktemp "$attempt_dir/.launch.XXXXXXXX")
+    printf '{"submission_key":%s,"pgid":%s}\\n' "$submission_key_json" "$pgid" > "$temporary"
+    mv -f -- "$temporary" "$attempt_dir/launch.json"
+    printf '%s\\n' "$pgid"
+    exit 0
+fi
 nohup setsid "$shell_bin" "$attempt_dir/run.sh" </dev/null >/dev/null 2>&1 &
 printf '%s\\n' "$!"
 """
@@ -793,7 +896,7 @@ class SshTransport:
 
     def build_remote_wrapper(
         self, *, host: HostConfig, task: TaskSpec, run_id: str, out_dir: str,
-        attempt_dir: str, gpu_ids: Sequence[int], rendered_cmd: str,
+        attempt_dir: str, gpu_ids: Sequence[int], rendered_cmd: str, submission_key: str | None = None,
     ) -> tuple[str, str]:
         task_env = {**host.env, **task.env}
         env_sh = _exports(task_env)
@@ -811,12 +914,14 @@ class SshTransport:
             dispatch_env["PPU_VISIBLE_DEVICES"] = gpu_list
 
         env_file = shlex.quote(attempt_dir + "/env.sh")
+        submission_field = "" if submission_key is None else ',"submission_key":' + json.dumps(submission_key)
         run_sh = (
             "#!/usr/bin/env bash\nset -u\n"
             f"if [ -f {env_file} ]; then\n    . {env_file} || exit \"$?\"\nfi\n"
             f"OUT_DIR={shlex.quote(out_dir)}\n"
             f"ATTEMPT_DIR={shlex.quote(attempt_dir)}\n"
             f"gpu_ids_json={shlex.quote(json.dumps(list(gpu_ids)))}\n"
+            f"submission_field={shlex.quote(submission_field)}\n"
             'started_at=$(command -p date +%s) || exit 1\n'
             + _exports(dispatch_env)
             + _DONE_FUNCTION
@@ -844,20 +949,23 @@ set +u
     def launch_detached(
         self, host: HostConfig, *, task: TaskSpec, run_id: str, out_dir: str,
         attempt_dir: str, gpu_ids: Sequence[int], rendered_cmd: str, timeout_s: float = 30.0,
+        submission_key: str | None = None,
     ) -> tuple[bool, int | None, str | None]:
         try:
             env_sh, run_sh = self.build_remote_wrapper(
                 host=host, task=task, run_id=run_id, out_dir=out_dir,
                 attempt_dir=attempt_dir, gpu_ids=gpu_ids, rendered_cmd=rendered_cmd,
+                submission_key=submission_key,
             )
         except ValueError as exc:
             return False, None, redact_secrets(str(exc))
         payload = b"".join(base64.b64encode(script.encode("utf-8")) + b"\n" for script in (env_sh, run_sh))
         command = (
             "if command -v python3 >/dev/null 2>&1; then\n"
-            f"    {_python_command(_LAUNCH, out_dir, attempt_dir)}\n"
+            f"    {_python_command(_LAUNCH, out_dir, attempt_dir, submission_key or '')}\n"
             "else\n"
             f"out_dir={shlex.quote(out_dir)}\nattempt_dir={shlex.quote(attempt_dir)}\n"
+            f"submission_key_json={shlex.quote(json.dumps(submission_key) if submission_key else '')}\n"
             f"{_LAUNCH_FALLBACK}\nfi"
         )
         # Reissuing a launch after a connection failure can spawn a duplicate task.
@@ -871,6 +979,24 @@ set +u
         except ValueError:
             pass
         return False, None, "The remote launcher did not return a valid process group ID."
+
+    def lookup_submission(
+        self, host: HostConfig, *, attempt_dir: str, submission_key: str, timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
+        result = self.run_remote(
+            host, _python_command(_LOOKUP_SUBMISSION, attempt_dir, submission_key),
+            timeout_s=timeout_s,
+        )
+        if not result.ok:
+            error = redact_secrets(result.error or result.stderr or "SSH lookup failed.")
+            return {"ok": False, "error": error, **({"unsupported": True} if result.exit_code == 127 else {})}
+        try:
+            reply = json.loads(result.stdout)
+            if isinstance(reply, dict) and reply.get("ok") is True and type(reply.get("found")) is bool:
+                return reply
+        except ValueError:
+            pass
+        return {"ok": False, "error": "The remote submission lookup returned an invalid response."}
 
     def kill_pgid(
         self, host: HostConfig, pgid: int, *, grace_s: float = 5.0, timeout_s: float = 20.0,

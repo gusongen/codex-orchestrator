@@ -18,7 +18,8 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import suppress
+from contextlib import redirect_stderr, suppress
+from io import StringIO
 from pathlib import Path
 from textwrap import dedent
 from unittest import mock
@@ -97,7 +98,7 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertIsInstance(plugin, dict)
         self.assertEqual(plugin["name"], "codex-orchestrator")
         self.assertEqual(plugin["displayName"], "Codex Orchestrator")
-        self.assertEqual(plugin["version"], "4.3.0")
+        self.assertEqual(plugin["version"], "4.4.0")
         self.assertEqual(json.loads(PROFILES.read_text(encoding="utf-8"))["version"], plugin["version"])
         self.assertEqual(plugin["logo"], "assets/logo.svg")
         self.assertTrue((ROOT / plugin["logo"]).is_file())
@@ -355,7 +356,7 @@ class AntigravityPluginTests(unittest.TestCase):
                 "深度调研 / 红队辩论 / 实验核查",
             ),
             RULES: ("Communication Charter v3.2", "Dynamic Structure Routing", charter.name),
-            ROOT / "README.md": ("v4.3.0", "Communication Charter v3.2", charter.name),
+            ROOT / "README.md": ("v4.4.0", "Communication Charter v3.2", charter.name),
             SKILLS / "codex-orchestrator" / "SKILL.md": ("Communication Charter v3.2", charter.name),
             SKILLS / "impl" / "SKILL.md": ("Communication Charter v3.2", "lightweight route", charter.name),
             SKILLS / "review" / "SKILL.md": ("Communication Charter v3.2", "review", charter.name),
@@ -390,7 +391,7 @@ class AntigravityPluginTests(unittest.TestCase):
             link = root / "co"
             link.symlink_to("target")
             self.assertIn("{run|parallel|dispatch|handoff}", self._run([str(link), "--help"]))
-            self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.3.0")
+            self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.4.0")
             for subcommand, script in (
                 ("run", "run_codex.sh"), ("parallel", "run_codex_parallel.sh"),
                 ("dispatch", "remote_dispatch.sh"), ("handoff", "handoff.sh"),
@@ -694,6 +695,76 @@ class AntigravityPluginTests(unittest.TestCase):
                 self.assertEqual(evaluate_guard_payload(gemini, host="gemini-cli", environ={}), expected)
 
 
+    def test_guards_normalize_envelopes_and_report_malformed_payloads(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch.host_adapter import evaluate_guard_payload
+            from codex_orch.read_guard import evaluate_read_guard
+
+        strict = {"CODEX_GUARD_STRICT_PAYLOAD": " YeS "}
+        secret = "fixture-secret-never-log"
+        quoted = {"toolCall": {"name": " WRITE_FILE ", "arguments": {"Path": json.dumps("/project/app.py")}}}
+        self.assertEqual(evaluate_guard_payload(quoted, environ=strict)["decision"], "deny")
+        for guard, name, script in (
+            (evaluate_guard_payload, "write_file", GUARD),
+            (evaluate_read_guard, "read_file", READ_GUARD),
+        ):
+            unrelated = {"tool_name": " List_Files ", "tool_input": {"opaque": secret}}
+            with redirect_stderr(StringIO()) as warning:
+                self.assertEqual(guard(unrelated, environ=strict), {"decision": "allow"})
+            self.assertEqual(warning.getvalue(), "")
+            for bad in ([secret], {"toolCall": secret, **unrelated},
+                        {"toolCall": {"name": name, "arguments": [secret]}},
+                        {"tool_name": name, "tool_input": secret},
+                        {"tool_name": name, "tool_input": {"Path": [secret]}}):
+                for env, expected in (({}, "allow"), (strict, "deny")):
+                    with self.subTest(name=name, bad=bad, expected=expected):
+                        with redirect_stderr(StringIO()) as warning:
+                            result = guard(bad, environ=env)
+                        self.assertEqual(result["decision"], expected)
+                        self.assertEqual(len(warning.getvalue().splitlines()), 1)
+                        self.assertIn("malformed tool payload", warning.getvalue())
+                        self.assertNotIn(secret, warning.getvalue())
+            for flag, expected in (("0", "allow"), ("ON", "deny")):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(script)], input='{"secret": "' + secret + '"',
+                    capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "CODEX_GUARD_STRICT_PAYLOAD": flag},
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(json.loads(result.stdout)["decision"], expected)
+                self.assertEqual(len(result.stderr.splitlines()), 1)
+                self.assertNotIn(secret, result.stderr)
+
+        for guard, module in ((evaluate_guard_payload, "host_adapter"), (evaluate_read_guard, "read_guard")):
+            with mock.patch(f"codex_orch.{module}.normalize_tool_payload", side_effect=RuntimeError(secret)):
+                with redirect_stderr(StringIO()) as warning:
+                    self.assertEqual(guard({}, environ=strict)["decision"], "deny")
+                self.assertEqual(len(warning.getvalue().splitlines()), 1)
+                self.assertIn("internal error", warning.getvalue())
+                self.assertNotIn(secret, warning.getvalue())
+
+    def test_read_guard_bounds_positive_byte_offsets_from_the_offset(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch.read_guard import evaluate_read_guard
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "large.txt"
+            long_line = b"x" * 40_000 + b"\n"
+            content = long_line + b"short\n" + long_line
+            path.write_bytes(content)
+
+            def decision(**args):
+                payload = {"toolCall": {"name": " View_File ", "arguments": {"Path": str(path), **args}}}
+                return evaluate_read_guard(payload, environ={})["decision"]
+
+            self.assertEqual(decision(ByteOffset=1), "deny")
+            self.assertEqual(decision(ByteOffset=1, StartLine=1, EndLine=1), "deny")
+            self.assertEqual(decision(ByteOffset=len(long_line), StartLine=1, EndLine=1), "allow")
+            self.assertEqual(decision(ByteOffset=len(long_line), StartLine=1, EndLine=2), "deny")
+            self.assertEqual(decision(ByteOffset=len(content) - 32_768), "allow")
+            self.assertEqual(decision(ByteOffset=len(content) - 32_769), "deny")
+
+
 class SupervisorCleanupTests(unittest.TestCase):
     def setUp(self):
         with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
@@ -986,6 +1057,7 @@ class CodexWrapperTests(CodexTestCase):
         self.assertEqual(argv.count("--search"), int(search))
         configs = [value for flag, value in zip(argv, argv[1:]) if flag == "-c"]
         self.assertEqual(configs.count('web_search="disabled"'), int(not search), argv)
+        self.assertEqual(configs.count("features.apps=false"), int(not search), argv)
         for flag, expected in (
             ("-s", "read-only"),
             ("-C", target or self.corpus),
@@ -1031,7 +1103,7 @@ class CodexWrapperTests(CodexTestCase):
     def test_run_codex_offline_default_precedes_extra_config(self):
         self._run_wrapper(
             "run_codex.sh", "consult", "--dir", self.corpus, "--prompt", "Inspect the corpus.",
-            "--use-user-config", "-c", 'web_search="live"',
+            "--use-user-config", "-c", 'web_search="live"', "-c", "features.apps=true",
         )
         self._assert_exec_argv(self.out)
         argv = self._read_json(self.out / "codex-argv.json")
@@ -1040,20 +1112,25 @@ class CodexWrapperTests(CodexTestCase):
             [value for value in configs if value.startswith("web_search=")],
             ['web_search="disabled"', 'web_search="live"'],
         )
+        self.assertEqual(
+            [value for value in configs if value.startswith("features.apps=")],
+            ["features.apps=false", "features.apps=true"],
+        )
+        self.assertEqual(self._read_json(self.out / "summary.json")["review_target"], "")
 
     def test_run_codex_routes_defaults_and_cli_speed_overrides(self):
         for name, args, model, effort, speed in (
-            ("implement", ("implement",), "gpt-6.2-sol", "high", "fast"),
+            ("implement", ("implement",), "gpt-6.2-sol", "high", "ultrafast"),
             ("sol-fast-preset", ("implement", "--fast"), "gpt-6.2-sol", "medium", "ultrafast"),
             ("sol-max", ("implement", "--model", "gpt-6.2-sol", "--effort", "max"),
              "gpt-6.2-sol", "max", "default"),
-            ("sol-high-override", ("implement", "--effort", "high", "--speed", "ultrafast"),
-             "gpt-6.2-sol", "high", "ultrafast"),
+            ("sol-high-override", ("implement", "--effort", "high", "--speed", "fast"),
+             "gpt-6.2-sol", "high", "fast"),
             ("sol-fast-override", ("implement", "--effort", "max", "--speed", "fast"),
              "gpt-6.2-sol", "max", "fast"),
             ("consult", ("consult",), "gpt-6.2-astra", "high", "fast"),
-            ("research", ("research",), "gpt-6.2-astra", "max", "default"),
-            ("astra-downgrade", ("research", "--speed", "ultrafast"), "gpt-6.2-astra", "max", "fast"),
+            ("research", ("research",), "gpt-6.2-astra", "high", "fast"),
+            ("astra-downgrade", ("research", "--speed", "ultrafast"), "gpt-6.2-astra", "high", "fast"),
         ):
             with self.subTest(name=name):
                 self.out = self.temp / name
@@ -1081,14 +1158,14 @@ class CodexWrapperTests(CodexTestCase):
         config = profiles.load_profiles(PROFILES)
         sol, astra = "gpt-6.2-sol", "gpt-6.2-astra"
         for mode, prior, model, effort, speed, verbosity, timeout, commands in (
-            ("implement", None, sol, "high", "fast", "low", 1200, 24),
+            ("implement", None, sol, "high", "ultrafast", "low", 1200, 24),
             ("consult", None, astra, "high", "fast", "medium", 300, 12),
-            ("review", None, astra, "max", "default", "high", 1200, 16),
-            ("critique", None, astra, "max", "default", "high", 1200, 16),
-            ("research", None, astra, "max", "default", "high", 1200, 18),
-            ("analyze", None, astra, "max", "default", "high", 1200, 18),
+            ("review", None, astra, "max", "fast", "high", 1800, 16),
+            ("critique", None, astra, "max", "fast", "high", 1800, 16),
+            ("research", None, astra, "high", "fast", "high", 1800, 18),
+            ("analyze", None, astra, "high", "fast", "high", 1800, 18),
             ("resume", None, astra, "high", "fast", "medium", 600, 16),
-            ("resume", sol, sol, "high", "fast", "medium", 600, 16),
+            ("resume", sol, sol, "high", "ultrafast", "medium", 600, 16),
             ("resume", astra, astra, "high", "fast", "medium", 600, 16),
         ):
             with self.subTest(mode=mode, prior=prior):
@@ -1131,6 +1208,10 @@ class CodexWrapperTests(CodexTestCase):
 
     def test_wall_timeout_defaults_and_legacy_profile(self):
         config = self._read_json(PROFILES)
+        self.assertEqual(config["defaults"]["timeout_by_mode"], {
+            "consult": 300, "implement": 1200, "review": 1800, "resume": 600,
+            "research": 1800, "critique": 1800, "analyze": 1800, "default": 1200,
+        })
         for key in ("effort_by_mode", "speed_by_mode", "timeout_by_mode"):
             del config["defaults"][key]
         for capability in (*config["models"].values(), config["fallback_model_capabilities"]):
@@ -2083,11 +2164,13 @@ class CodexWrapperTests(CodexTestCase):
             "run_codex.sh", "implement", "--dir", self.corpus, "--prompt", "Update these files.",
             "--allowed-path", "*.txt", "--allowed-path", "binary.dat",
             "--protected-path", ".codex-orchestrator.json", "--verify-cmd", json.dumps(argv),
-            "--verify-timeout", "10",
+            "--verify-timeout", "10", "--verify-isolate-home",
         )
         summary = self._read_json(self.out / "summary.json")
         diff = self._read_json(self.out / "non_git_diff.json")
         verification = self._read_json(self.out / "verification.json")
+        self.assertEqual(verification["trust_mode"], "local_host_user_isolated_home")
+        self.assertIs(verification["home_isolated"], True)
         self.assertIs(summary["worktree"], False)
         self.assertTrue(summary["path_policy"]["ok"])
         self.assertEqual(diff["added"], ["new.txt"])
@@ -2105,6 +2188,43 @@ class CodexWrapperTests(CodexTestCase):
         self.assertIsNone(verification["base_oid"])
         for key in ("candidate_tree_oid", "reconstructed_tree_oid"):
             self.assertEqual(verification[key], diff["snapshot_digest"])
+
+    def test_non_git_executable_changes_affect_digest_and_patch(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch.non_git import diff_snapshots, snapshot
+
+        for name, mode in (("make.sh", 0o644), ("remove.sh", 0o755), ("binary.dat", 0o644)):
+            path = self.corpus / name
+            path.write_bytes(b"\0binary" if name == "binary.dat" else b"echo fixture\n")
+            path.chmod(mode)
+        (self.corpus / "link").symlink_to("make.sh")
+        before = snapshot(self.corpus, self.out)
+        self.assertEqual(before["link"].mode, "120000")
+        self.assertFalse(before["link"].executable)
+        (self.corpus / "make.sh").chmod(0o755)
+        after_chmod = snapshot(self.corpus, self.out)
+        before_digest, _ = diff_snapshots(before, before)
+        chmod_diff, chmod_patch = diff_snapshots(before, after_chmod)
+        self.assertNotEqual(before_digest["snapshot_digest"], chmod_diff["snapshot_digest"])
+        self.assertEqual(chmod_diff["modified"], ["make.sh"])
+        self.assertEqual(chmod_patch, b"diff --git a/make.sh b/make.sh\nold mode 100644\nnew mode 100755\n")
+
+        self._stub_action(dedent("""\
+            (target / 'make.sh').chmod(0o644)
+            (target / 'remove.sh').unlink()
+            (target / 'new.sh').write_text('echo fixture')
+            (target / 'new.sh').chmod(0o755)
+            (target / 'binary.dat').chmod(0o755)
+        """))
+        self._run_wrapper("run_codex.sh", "implement", "--dir", self.corpus, "--prompt", "Change file modes.")
+        diff = self._read_json(self.out / "non_git_diff.json")
+        patch = (self.out / "changes.patch").read_text()
+        self.assertEqual(diff["mode_changed"], ["binary.dat", "make.sh"])
+        self.assertEqual(diff["text_diff_omitted"], ["binary.dat"])
+        self.assertIn("diff --git a/make.sh b/make.sh\nold mode 100755\nnew mode 100644\n", patch)
+        self.assertIn("diff --git a/new.sh b/new.sh\nnew file mode 100755\n", patch)
+        self.assertIn("diff --git a/remove.sh b/remove.sh\ndeleted file mode 100755\n", patch)
+        self.assertNotIn("binary.dat", patch)
 
     def test_non_git_policy_and_explicit_preset(self):
         contract = self.corpus / ".codex-orchestrator.json"
@@ -2138,6 +2258,20 @@ class CodexWrapperTests(CodexTestCase):
         self.assertIn("--skip-git-repo-check", argv)
         self.assertIn("notes.md", prompt)
         self.assertNotIn("git diff", prompt)
+        self.out = self.temp / "tree-review"
+        self._run_wrapper(*args, "--tree")
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual((summary["review_target"], summary["review_engine"]), ("tree", "read-only-exec"))
+        self.assertIn("notes.md", (self.out / "review_prompt.md").read_text())
+
+    def test_review_targets_are_exclusive_and_review_only(self):
+        for flag in (("--uncommitted",), ("--base", "main"), ("--commit", "HEAD"), ("--tree",)):
+            with self.subTest(flag=flag):
+                self._consult(*flag, exit_code=2, error="require review")
+                if flag != ("--tree",):
+                    for order in ((*flag, "--tree"), ("--tree", *flag)):
+                        self._run_wrapper("run_codex.sh", "review", "--dir", self.corpus, *order,
+                                          exit_code=2, error="mutually exclusive")
 
     def test_non_git_parallel_requires_concurrency_opt_in(self):
         manifest = self._manifest([{"name": name, "mode": "implement"} for name in ("one", "two")])
@@ -2476,6 +2610,89 @@ class CodexGitTestCase(CodexTestCase):
 
 
 class CodexParallelGitTests(CodexGitTestCase):
+
+    def test_git_tree_review_includes_clean_tracked_and_untracked_files(self):
+        nested = self.repo / "subdir"
+        nested.mkdir()
+        (self.repo / "untracked.txt").touch()
+        (self.repo / "ignored").mkdir()
+        self._git(self.repo, "config", "core.excludesFile", self.temp / "excludes")
+        (self.temp / "excludes").write_text("ignored/\n")
+        (self.repo / "ignored" / "secret.txt").touch()
+        for number in range(85):
+            (self.repo / f"z{number:02d}.txt").touch()
+
+        self._run_wrapper("run_codex.sh", "review", "--dir", nested, "--tree")
+        summary = self._read_json(self.out / "summary.json")
+        argv = self._read_json(self.out / "codex-argv.json")
+        prompt = (self.out / "review_prompt.md").read_text()
+        self.assertEqual((summary["review_target"], summary["review_engine"]), ("tree", "read-only-exec"))
+        self.assertEqual(argv[1], "exec")
+        self.assertNotIn("--tree", argv)
+        self.assertIn("Review the entire repository working tree in place.", prompt)
+        self.assertIn("do not restrict the review to uncommitted diffs.", prompt)
+        self.assertIn("Run repository-wide inspection from", prompt)
+        snapshot = prompt.split("Compact Git snapshot\n\n")[1].split("\n## Instruction Precedence")[0]
+        self.assertLessEqual(len(snapshot.splitlines()), 80)
+        self.assertIn("    ?? untracked.txt\n", snapshot)
+        self.assertIn("    A.txt\n", snapshot)
+        self.assertNotIn("ignored/secret.txt", snapshot)
+
+    def test_shared_contract_timeout_dirty_policy_and_parallel_verification_home(self):
+        argv = [sys.executable, "-B", "-c", 'import os; print(os.environ["HOME"])']
+        contract = self.repo / ".codex-orchestrator.json"
+        contract.write_text(json.dumps({
+            "dirty_policy": "head", "max_timeout_s": 17, "verify_commands": {"home": argv},
+        }))
+        self._git(self.repo, "add", contract)
+        self._git(self.repo, "commit", "--quiet", "-m", "Add trusted verification contract")
+        args = ("run_codex.sh", "implement", "--dir", self.repo, "--prompt", "Check host policy.")
+        self._run_wrapper(*args, "--timeout", "18", exit_code=2, error="exceeds contract max_timeout_s 17")
+        entry = {"name": "checked", "mode": "implement"}
+        self._run_batch([{**entry, "timeout": 18}], exit_code=2, error="exceeds contract max_timeout_s 17")
+        self.env["CODEX_ORCH_VERIFY_ISOLATE_HOME"] = "true"
+        self._run_wrapper(*args, "--verify-preset", "home", "--worktree")
+        self.assertEqual(self._read_json(self.out / "summary.json")["timeout_s"], 17)
+        record = self._read_json(self.out / "verification.json")
+        self.assertEqual(record["trust_mode"], "local_host_user_isolated_home")
+        self.assertFalse(Path(record["stdout_tail"].strip()).exists())
+
+        self.out = self.temp / "parallel-verified"
+        (self.repo / "A.txt").write_text("Dirty caller checkout.\n")
+        self.env.pop("CODEX_ORCH_VERIFY_ISOLATE_HOME")
+        summary = self._run_batch([entry], "--verify-preset", "home", "--verify-isolate-home")
+        self.assertEqual(summary["tasks"][0]["timeout_s"], 17)
+        self.assertTrue(summary["tasks"][0]["base_dirty_warning"])
+        self.assertTrue(summary["verification_ok"])
+        record = self._read_json(self.out / "verification.json")
+        self.assertIs(record["home_isolated"], True)
+        self.assertEqual(record["trust_mode"], "local_host_user_isolated_home")
+        self.assertFalse(Path(record["stdout_tail"].strip()).exists())
+
+    def test_dirty_initialized_submodule_is_rejected_in_custody_and_preflight(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch.verify import snapshot_worktree_tree
+
+        submodule = self.repo / "vendor with space"
+        self._git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", self.repo, submodule.name)
+        (self.repo / ".codex-orchestrator.json").write_text('{"dirty_policy": "fail"}')
+        self._git(self.repo, "add", ".codex-orchestrator.json")
+        self._git(self.repo, "commit", "--quiet", "-m", "Add submodule and clean policy")
+        self._git(self.repo, "config", "submodule.vendor with space.ignore", "all")
+        self.assertEqual(snapshot_worktree_tree(self.repo), self._git(self.repo, "rev-parse", "HEAD^{tree}").decode().strip())
+        (submodule / "untracked.txt").touch()
+        self.assertEqual(self._git(self.repo, "status", "--porcelain"), b"")
+        index = (self.repo / ".git" / "index").read_bytes()
+        with self.assertRaisesRegex(ValueError, "dirty initialized submodule\\(s\\): vendor with space"):
+            snapshot_worktree_tree(self.repo)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self._run_wrapper("run_codex.sh", "implement", "--dir", self.repo, "--prompt", "Check custody.",
+                          exit_code=2, error="requires a clean checkout")
+        self._run_batch([{"name": "checked", "mode": "implement"}],
+                        exit_code=2, error="Git checkout has uncommitted changes")
+        self._git(self.repo, "submodule", "deinit", "--force", "--", submodule.name)
+        self.assertFalse((submodule / ".git").exists())
+        self.assertEqual(snapshot_worktree_tree(self.repo), self._git(self.repo, "rev-parse", "HEAD^{tree}").decode().strip())
 
     def _install_git_shim(self, source):
         real_git = shutil.which("git", path=self.env["PATH"])
@@ -2990,6 +3207,106 @@ class AppTests(unittest.TestCase):
                 proof = self._read_json(self.out / "verification.json")
                 self.assertEqual(proof["stdout_tail"].strip(), " ".join(overrides.get(key, "1") for key in keys))
 
+    def test_shared_verification_plan_caps_timeout_and_intersects_path_constraints(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch.verify import (
+                check_scoped_path_policies, clamp_worker_timeout, load_trusted_contract,
+                resolve_host_verification_plan,
+            )
+
+        self._unit_fixture(contract={
+            "allowed_paths": ["src/**"], "protected_paths": ["src/config.py"],
+            "max_timeout_s": 17, "verify_commands": {"unit": self.UNIT_ARGV},
+        })
+        loaded = load_trusted_contract(self.repo, self.base_oid)
+        plan = resolve_host_verification_plan(
+            self.repo, self.base_oid, loaded_contract=loaded, verify_preset="unit", verify_timeout_s=120,
+            extra_allowed=["*.md", "src/app.py"], extra_protected=["LICENSE"],
+        )
+        self.assertIs(plan.contract, loaded[0])
+        self.assertEqual(plan.contract_source, loaded[1])
+        self.assertEqual((plan.verify_argv, plan.verify_source), (self.UNIT_ARGV, "preset:unit"))
+        self.assertEqual((plan.verify_timeout_s, plan.max_timeout_s), (17, 17))
+        self.assertEqual(clamp_worker_timeout(0, mode_timeout=300, max_timeout_s=17), 17)
+        policy = check_scoped_path_policies(
+            ["src/app.py", "src/config.py", "README.md", "LICENSE"],
+            contract_allowed=plan.contract_allowed, extra_allowed=plan.extra_allowed,
+            protected_paths=plan.protected_paths, exact_protected_paths=["src/app.py"],
+        )
+        self.assertEqual(policy, {
+            "ok": False, "allowed_violations": ["LICENSE", "README.md", "src/config.py"],
+            "protected_violations": ["src/app.py", "src/config.py", "LICENSE"],
+        })
+
+    def test_tdd_outcome_rejects_contradictory_exit_codes_and_accumulates_failures(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch.verify import analyze_test_outcome
+
+        cases = (
+            (0, "Ran 2 tests\nFAILED\nRan 1 test\nOK\n", 0, 0, False, False),
+            (0, "Ran 2 tests\nFAILED (unexpected successes=2)\n", 2, 0, False, False),
+            (0, "collected 2 items\n=== 1 passed, 1 failed ===", 1, 0, False, False),
+            (0, "collected 2 items\n=== 1 passed, 1 error ===", 0, 1, True, False),
+            (2, "Ran 1 test\nOK\n", 0, 0, False, False),
+            (1, "Ran 1 test\nFAILED\n", 0, 0, False, True),
+            (1, "Ran 2 tests\nFAILED (failures=1, errors=1, skipped=1)\n"
+                "Ran 3 tests\nFAILED (failures=2, errors=1)\nRan 2 tests\nOK (skipped=2)\n",
+             3, 2, False, True),
+        )
+        for code, output, failed, errors, collection_error, red_valid in cases:
+            with self.subTest(code=code, output=output):
+                result = analyze_test_outcome(code, output, "", allow_skips=True)
+                self.assertEqual((result["failed"], result["errors"]), (failed, errors))
+                self.assertIs(result["collection_error"], collection_error)
+                self.assertIs(result["red_valid"], red_valid)
+                self.assertIs(result["green_valid"], False)
+                if code == 0:
+                    self.assertEqual(result["reason"], "test command exited 0 despite reporting failures or errors")
+                elif not red_valid:
+                    self.assertEqual(result["reason"], "test command exited non-zero without reporting a test failure")
+        self.assertEqual(result["skipped"], 3)
+
+    def test_isolated_verification_command_cleans_private_home_on_exit_and_timeout(self):
+        with mock.patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch.verify import _run_verify_command
+
+        fields = ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "GIT_CONFIG_GLOBAL",
+                  "GIT_CONFIG_NOSYSTEM", "PATH", "VIRTUAL_ENV", "CONDA_SHLVL", "PYTHONUTF8", "CODEX_fixture_token")
+        script = dedent(f"""\
+            import json
+            import os
+            import stat
+            from pathlib import Path
+            fields = {fields!r}
+            env = {{key: os.environ.get(key) for key in fields}}
+            assert stat.S_IMODE(Path(env["HOME"]).stat().st_mode) == 0o700
+            assert all(Path(env[key]).is_dir() for key in fields[1:4])
+            print(json.dumps(env), flush=True)
+        """)
+        env = {"VIRTUAL_ENV": str(self.temp / "venv"), "CONDA_SHLVL": "2", "PYTHONUTF8": "1",
+               "CODEX_fixture_token": "fixture-value"}
+        with mock.patch.dict(os.environ, env):
+            for suffix, timeout, expected in (("", 10, 0), ("import time; time.sleep(20)\n", 1, 124)):
+                with self.subTest(timeout=timeout):
+                    code, timed_out, stdout, stderr = _run_verify_command(
+                        [sys.executable, "-B", "-c", script + suffix], self.repo, self.repo,
+                        timeout, isolate_home=True,
+                    )
+                    self.assertEqual(code, expected, stderr)
+                    self.assertIs(timed_out, expected == 124)
+                    child = json.loads(stdout)
+                    home = Path(child["HOME"])
+                    self.assertNotEqual(str(home), os.environ.get("HOME"))
+                    self.assertFalse(home.exists())
+                    for key, relative in zip(fields[1:4], (".config", ".cache", ".local/share")):
+                        self.assertEqual(Path(child[key]), home / relative)
+                    self.assertEqual(child["GIT_CONFIG_GLOBAL"], os.devnull)
+                    self.assertEqual(child["GIT_CONFIG_NOSYSTEM"], "1")
+                    self.assertEqual(child["PATH"], os.environ["PATH"])
+                    for key in fields[7:10]:
+                        self.assertEqual(child[key], env[key])
+                    self.assertIsNone(child["CODEX_fixture_token"])
+
     def test_tdd_accepts_runtime_error_in_test_as_red(self):
         test = self.UNIT_TEST.replace("self.assertEqual(result, 2)",
                                       "if result != 2:\n            raise RuntimeError('fixture')")
@@ -3000,8 +3317,11 @@ class AppTests(unittest.TestCase):
         self.assertIs(proof["red_ok"], True)
         self.assertIn("FAILED (errors=1)", proof["red"]["stderr_tail"])
         self.assertEqual(proof["red"]["outcome"]["collected"], 1)
+        self.assertEqual(proof["red"]["outcome"]["errors"], 1)
         self.assertIs(proof["red"]["outcome"]["collection_error"], False)
         self.assertIs(proof["green_ok"], True)
+        self.assertEqual(proof["trust_mode"], "local_host_user")
+        self.assertIs(proof["home_isolated"], False)
 
     def test_trusted_contract_command_is_pinned_to_base_oid(self):
         self._unit_fixture(contract={"verify_commands": {"unit": self.UNIT_ARGV}, "protected_paths": ["tests/**"]},
@@ -3273,11 +3593,15 @@ class AppTests(unittest.TestCase):
         overlay = self.temp / "overlay"
         self._write(overlay, "tests/test_app.py", self.UNIT_TEST)
         self._implement_value(2)
-        summary = self._implement("--tdd", "--tdd-test-dir", overlay, "--verify-cmd", json.dumps(self.UNIT_ARGV))
+        summary = self._implement("--tdd", "--tdd-test-dir", overlay, "--verify-cmd", json.dumps(self.UNIT_ARGV),
+                                  "--verify-isolate-home")
         self.assertEqual((summary["status"], summary["exit_code"]), ("ok", 0))
         proof = self._read_json(self.out / "verification.json")
         self.assertIs(proof["red_ok"], True)
         self.assertIs(proof["green_ok"], True)
+        for record in (proof, proof["red"], proof["green"]):
+            self.assertEqual(record["trust_mode"], "local_host_user_isolated_home")
+            self.assertIs(record["home_isolated"], True)
         self.assertIn("AssertionError: 1 != 2", proof["red"]["stderr_tail"])
         self.assertEqual(proof["red"]["base_oid"], summary["tdd"]["test_snapshot_commit"])
         self._assert_proof(proof["green"], self.UNIT_ARGV, 0)

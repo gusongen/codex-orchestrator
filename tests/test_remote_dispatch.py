@@ -17,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -31,6 +32,7 @@ SHIM = SCRIPTS / "remote_dispatch.sh"
 sys.path.insert(0, str(SCRIPTS))
 
 from codex_orch.remote.backends import BatchCliBackendStub, ExecutionBackend, SshHostBackend, backend_for_host
+from codex_orch.remote import controller as controller_module
 from codex_orch.remote.controller import RemoteController, main, resolve_cluster_path
 from codex_orch.remote.ssh_transport import RelayError, _RELAY_REMOTE, compute_file_sha256
 from codex_orch.remote.gpu_probe import REMOTE_PROBE_SCRIPT, build_probe_request, parse_probe_response, probe_host
@@ -41,7 +43,8 @@ from codex_orch.remote.models import (
 )
 from codex_orch.remote.scheduler import (
     advance_dag_states, compute_free_gpus, has_active_tasks, init_run_state, is_terminal,
-    mark_dispatch_started, mark_relay_failed, mark_task_relaying, needs_cross_host_relay,
+    mark_dispatch_launch_failed, mark_dispatch_started, mark_dispatch_submitting,
+    mark_relay_failed, mark_task_relaying, needs_cross_host_relay,
     plan_dispatches, reconcile_host_probe, task_counts,
 )
 from codex_orch.remote.ssh_transport import ControlSocketManager, SshResult, SshTransport, safe_extract_tar_bytes
@@ -104,7 +107,8 @@ class FakeClusterTransport:
             )
         return HostProbeSnapshot(host.id, True, self.disk.get(host.id, 100), gpus, statuses)
 
-    def launch_detached(self, host, *, task, run_id, out_dir, attempt_dir, gpu_ids, rendered_cmd):
+    def launch_detached(self, host, *, task, run_id, out_dir, attempt_dir, gpu_ids, rendered_cmd,
+                        submission_key=None):
         key = (task.id, int(attempt_dir.rsplit("-", 1)[1]))
         if key in self.attempts:
             raise AssertionError(f"Duplicate launch: {key}")
@@ -271,6 +275,13 @@ elif action == 'probe':
         )
 elif action == 'submit':
     response['job_id'] = 'job/' + request['task_id']
+elif action == 'lookup':
+    if controls.get('lookup_exit'):
+        sys.exit(controls['lookup_exit'])
+    if 'lookup_found' in controls:
+        response['found'] = controls['lookup_found']
+        if response['found'] is True:
+            response['job_id'] = 'job/' + request['task_id']
 elif action == 'pull':
     dest = Path(request['local_dest_dir'])
     assert dest.is_dir()
@@ -345,13 +356,132 @@ print(json.dumps(response))
         self.assertEqual((self.run_dir / "results/job/metric.txt").read_text(), "updated")
         self.assertEqual(len(list(manifests.glob("*.json"))), 2)
         current, legacy = [json.loads((self.run_dir / name).read_text())
-                           for name in ("state.v4.2.json", "state.json")]
+                           for name in ("state.v4.4.json", "state.json")]
         attempt = current["tasks"]["job"]["attempts"][0]
         self.assertEqual((attempt["external_job_id"], attempt["job_state"]), ("job/job", "succeeded"))
-        stripped = {"external_job_id", "job_state", "last_log_line", "last_log_change_at"}
+        stripped = {"external_job_id", "job_state", "last_log_line", "last_log_change_at",
+                    "submission_key", "cancel_requested_at", "last_kill_at", "kill_attempts"}
         self.assertEqual(set(attempt) - set(legacy["tasks"]["job"]["attempts"][0]), stripped)
         self.assertEqual(set(current["hosts"]["batch"]) - set(legacy["hosts"]["batch"]),
                          {"mount_error", "next_preflight_at", "preflight_failures", "preflight_error"})
+
+    def test_batch_recovers_persisted_submission_before_probing(self):
+        self.config([self.task("job")], {"batch": self.batch_host()})
+        self.initialize()
+        original = BatchCliBackendStub.launch
+
+        def crash_after_submit(backend, **kwargs):
+            with (self.run_dir / "state.lock").open("r+b") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            summary = self.status()
+            self.assertEqual(summary["tasks"]["job"]["state"], "submitting")
+            self.assertEqual(summary["host_gpu_summary"]["batch"]["leased_gpu_ids"], [0])
+            self.assertTrue(original(backend, **kwargs)[0])
+            raise SystemExit
+
+        with patch.object(BatchCliBackendStub, "launch", new=crash_after_submit), self.assertRaises(SystemExit):
+            self.tick()
+        self.assertEqual(self.adapter_calls("submit")[0]["submission_key"], "offline:job:a1")
+        self.assertEqual(self.adapter_calls("submit")[0]["attempt"], 1)
+        self.batch_controls(lookup_found=True, job="succeeded")
+        self.assertTrue(self.tick()["terminal"])
+        self.assertEqual(self.adapter_calls("lookup")[0]["submission_key"], "offline:job:a1")
+        self.assertEqual(self.adapter_calls("probe")[-1]["active_attempts"][0]["external_job_id"], "job/job")
+        attempts = self.status()["tasks"]["job"]["attempts"]
+        self.assertEqual([(row["attempt"], row["state"]) for row in attempts], [(1, "completed")])
+        self.assertEqual(len(self.adapter_calls("submit")), 1)
+
+    def test_ambiguous_submission_retains_lease_until_lookup_recovers(self):
+        self.config([self.task("first", 100), self.task("second")], {"a": self.host(count=1)})
+        self.initialize()
+        original = self.transport.launch_detached
+        pgids = []
+
+        def launch(*args, **kwargs):
+            ok, pgid, _ = original(*args, **kwargs)
+            self.assertTrue(ok)
+            pgids.append(pgid)
+            return False, None, "SSH connection dropped"
+
+        result = {"ok": False, "error": "unreachable"}
+        with patch.object(self.transport, "lookup_submission", create=True, return_value=result) as lookup, \
+                patch.object(self.transport, "launch_detached", side_effect=launch) as mocked_launch:
+            self.assertEqual(self.tick()["task_counts"], {"ready": 1, "submitting": 1})
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual(self.tick(1)["dispatched"], [])
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual([row[2] for row in self.transport.calls if row[0] == "probe"], [[], []])
+            self.transport.unreachable.add("a")
+            with patch.object(self.controller, "_spawn", return_value=987654) as spawn:
+                resumed = self.controller.start_detached(self.run_dir, None, None, resume=True)
+                self.assertTrue(resumed["ok"])
+                spawn.assert_called_once()
+            self.transport.unreachable.clear()
+            result.update(ok=True, found=True, pgid=pgids[0])
+            self.assertEqual(self.tick(1)["task_counts"], {"ready": 1, "running": 1})
+            mocked_launch.assert_called_once()
+        self.assertEqual(self.status()["tasks"]["first"]["attempts"][0]["pgid"], pgids[0])
+
+    def test_immediate_lookup_recovers_timed_out_launch_without_a_second_attempt(self):
+        self.config([self.task("job", 100)], {"a": self.host()})
+        self.initialize()
+        original = self.transport.launch_detached
+        response = {"ok": True, "found": True}
+
+        def launch(*args, **kwargs):
+            response["pgid"] = original(*args, **kwargs)[1]
+            return False, None, "SSH launch timed out"
+
+        with patch.object(self.transport, "launch_detached", side_effect=launch) as submit, \
+                patch.object(self.transport, "lookup_submission", create=True, return_value=response) as lookup:
+            self.assertEqual(self.tick()["dispatched"][0]["pgid"], response["pgid"])
+            submit.assert_called_once()
+            lookup.assert_called_once()
+        self.assertEqual(len(self.status()["tasks"]["job"]["attempts"]), 1)
+
+    def test_batch_submission_lookup_unsupported_missing_and_host_lost(self):
+        cases = [
+            ({}, 0, "launch_interrupted_unverified"),
+            ({"lookup_exit": 2}, 0, "launch_interrupted_unverified"),
+            ({"lookup_found": 1}, 0, "launch_interrupted_unverified"),
+            ({"lookup_found": False}, 0, "launch_interrupted_not_found"),
+            ({"lookup_exit": 17}, 601, "host_lost"),
+        ]
+        for index, (controls, elapsed, reason) in enumerate(cases):
+            with self.subTest(controls=controls):
+                self.run_dir = self.root / f"run-{index}"
+                self.config([self.task("job", retry_policy={
+                    "max_infra_retries": 0 if controls.get("lookup_found") is False else 2,
+                    "retry_on_host_lost": False,
+                })], {"batch": self.batch_host()})
+                self.initialize()
+                self.batch_controls(**controls)
+                with patch.object(BatchCliBackendStub, "launch", side_effect=SystemExit), \
+                        self.assertRaises(SystemExit):
+                    self.tick()
+                if elapsed:
+                    self.assertEqual(self.tick(1)["task_counts"], {"submitting": 1})
+                self.assertTrue(self.tick(elapsed)["terminal"])
+                changes = self.events()
+                self.assertEqual(next(event for event in changes if event["kind"] == "task_failed")
+                                 ["details"]["reason"], reason)
+                self.assertEqual(any(event["kind"] == "task_submit_reconcile_unsupported" for event in changes),
+                                 reason == "launch_interrupted_unverified")
+
+    def test_batch_mirror_and_relay_use_excludes_and_requested_timeouts(self):
+        host_data = self.batch_host()
+        self.config([self.task("job")], {"batch": host_data})
+        backend = backend_for_host(load_cluster_config(self.cluster).hosts["batch"], None)
+        cache = self.root / "cache"
+        self.assertTrue(backend.mirror(remote_out_dir="/out", remote_mirror_dir="/mirror",
+                                       excludes=("*.tmp",)).ok)
+        self.assertTrue(backend.relay_pull("/source", cache, 256, timeout_s=75).ok)
+        self.assertTrue(backend.relay_push(cache, "/dest").ok)
+        self.assertTrue(backend.stage_local_input("/source", "/inputs/data"))
+        self.assertEqual(self.adapter_calls("mirror")[0]["excludes"], ["*.tmp"])
+        self.assertEqual(self.adapter_calls("relay_pull")[0]["timeout_s"], 75)
+        self.assertEqual(self.adapter_calls("relay_push")[0]["timeout_s"], 300.0)
+        self.assertEqual(self.adapter_calls("relay_push")[-1]["remote_dst_path"], "/inputs/data")
 
     def test_batch_cancel_and_stop_use_external_job_id(self):
         self.config([self.task("one"), self.task("two")], {"batch": self.batch_host()})
@@ -461,9 +591,14 @@ print(json.dumps(response))
         self.config([self.task("job", 20, allowed_hosts=["a"])])
         self.initialize()
         self.tick()
-        current = self.run_dir / "state.v4.2.json"
+        current = self.run_dir / "state.v4.4.json"
+        previous = self.run_dir / "state.v4.2.json"
         intermediate = self.run_dir / "state.v4.1.json"
         data = json.loads(current.read_text())
+        for field in ("submission_key", "cancel_requested_at", "last_kill_at", "kill_attempts"):
+            data["tasks"]["job"]["attempts"][0].pop(field)
+        data["tasks"]["job"]["attempts"][0]["last_log_line"] = "v4.2 log"
+        previous.write_text(json.dumps(data))
         for host in data["hosts"].values():
             host.pop("preflight_error")
         for attempt in data["tasks"]["job"]["attempts"]:
@@ -474,6 +609,10 @@ print(json.dumps(response))
         self.tick()
         self.assertEqual(self.status()["tasks"]["job"]["attempts"][0]["last_log_line"], "")
         current.unlink()
+        self.tick()
+        self.assertEqual(self.status()["tasks"]["job"]["attempts"][0]["last_log_line"], "v4.2 log")
+        current.unlink()
+        previous.unlink()
         self.tick()
         self.assertEqual(self.status()["tasks"]["job"]["attempts"][0]["last_log_line"], "v4.1 log")
         current.unlink()
@@ -902,6 +1041,76 @@ print(json.dumps(response))
         events = [json.loads(row) for row in (self.run_dir / "events.jsonl").read_text().splitlines()]
         self.assertEqual(events[-1]["details"]["reason"], "stall_timeout")
 
+    def test_watchdog_retains_gpu_lease_after_cancel_escalation_until_process_exits(self):
+        self.config([self.task("job", 500, timeout_s=2, retry_policy={"max_retries": 1, "backoff_s": 30}),
+                     self.task("next")],
+                    {"a": self.host(count=1, gpu_cooldown_s=90)})
+        self.initialize()
+        self.tick()
+        with patch.object(self.transport, "kill_pgid", side_effect=[
+            self.transport.result(False), self.transport.result(), self.transport.result(), self.transport.result(),
+        ]) as kill:
+            self.tick(3)
+            attempt = self.status()["tasks"]["job"]["attempts"][0]
+            self.assertEqual((attempt["state"], attempt["last_kill_at"], attempt["kill_attempts"]),
+                             ("cancelling", 0.0, 1))
+            self.tick(1)
+            self.tick(2)
+            self.assertEqual(kill.call_count, 2)
+            self.tick(18)
+            self.tick(20)
+            self.assertEqual(self.tick(20)["dispatched"], [])
+            self.assertEqual(kill.call_count, 4)
+            status = self.status()
+            self.assertEqual(status["tasks"]["job"]["state"], "running")
+            self.assertEqual(status["hosts"]["a"]["gpu_cooldown_until"], {"0": self.clock() + 90})
+            self.assertEqual(status["tasks"]["job"]["attempts"][0]["last_kill_at"], self.clock())
+            # A still-live process holds the lease even after the cooldown expires.
+            self.assertEqual(self.tick(91)["dispatched"], [])
+            self.assertEqual(kill.call_count, 4)
+        status = self.status()
+        job = status["tasks"]["job"]
+        self.assertEqual(status["task_counts"], {"running": 1, "ready": 1})
+        self.assertEqual(status["host_gpu_summary"]["a"]["leased_gpu_ids"], [0])
+        self.assertEqual(job["retries_used"], 0)
+        self.assertEqual(len(job["attempts"]), 1)
+        self.assertEqual((job["attempts"][0]["state"], job["attempts"][0]["kill_attempts"]), ("cancelling", 5))
+        self.assertEqual(sum(event["kind"] == "task_timeout" for event in self.events()), 1)
+        self.assertEqual([event["details"]["kill_attempts"] for event in self.events()
+                          if event["kind"] == "task_cancel_retry"], [2, 3, 4])
+        self.assertEqual([event["details"] for event in self.events() if event["kind"] == "task_cancel_escalated"],
+                         [{"attempt": 1, "kill_attempts": 4, "reason": "timeout", "lease_retained": True}])
+
+        self.transport.attempts[("job", 1)]["killed"] = True
+        self.assertEqual([row["task_id"] for row in self.tick(1)["dispatched"]], ["next"])
+        job = self.status()["tasks"]["job"]
+        self.assertEqual((job["state"], job["retries_used"], job["attempts"][0]["state"]), ("ready", 1, "failed"))
+
+    def test_missing_remote_handle_fails_all_kill_paths_closed(self):
+        self.config([self.task("job", 100, timeout_s=2)], {"a": self.host(count=1)})
+        self.initialize()
+        self.tick()
+        path = self.run_dir / "state.v4.4.json"
+        data = json.loads(path.read_text())
+        data["tasks"]["job"]["attempts"][0]["pgid"] = None
+        path.write_text(json.dumps(data))
+        with patch.object(self.transport, "kill_pgid") as kill:
+            cancelled = self.controller.cancel(self.run_dir, task_id="job")
+            self.assertFalse(cancelled["ok"])
+            self.assertEqual(cancelled["failed_kills"], ["job"])
+            cordoned = self.controller.cordon(self.run_dir, host_id="a", preempt=True)
+            self.assertFalse(cordoned["ok"])
+            self.assertEqual(cordoned["failed_kills"], ["job"])
+            self.assertEqual(self.tick(3)["preempted"], [])
+            stopped = self.controller.stop(self.run_dir, kill_remote=True)
+            self.assertFalse(stopped["ok"])
+            self.assertEqual(stopped["failed_kills"], ["job"])
+            kill.assert_not_called()
+        self.assertEqual(self.status()["tasks"]["job"]["state"], "running")
+        self.assertEqual([event["details"]["error"] for event in self.events()
+                          if event["kind"] == "remote_kill_failed"],
+                         ["Missing remote job handle (pgid/external_job_id)"] * 4)
+
     def test_cross_host_marker_precheck_unlocks_dependent_without_launch(self):
         self.config([self.task("existing", done_markers=["done"]),
                      self.task("ineligible", done_markers=["done"], allowed_hosts=["a"]),
@@ -1048,8 +1257,8 @@ print(json.dumps(response))
                 events = [json.loads(row) for row in (self.run_dir / "events.jsonl").read_text().splitlines()]
                 self.assertEqual([row["kind"] for row in events
                                   if row["task_id"] == "child" and row["kind"] != "task_ready"],
-                                 ["relay_started", "relay_completed", "task_started"] if target == "b"
-                                 else ["task_started"])
+                                 ["relay_started", "relay_completed", "task_submitting", "task_started"] if target == "b"
+                                 else ["task_submitting", "task_started"])
 
     def test_relay_failures_preserve_retry_policy_and_block_descendants(self):
         for retryable in (False, True):
@@ -1093,6 +1302,125 @@ print(json.dumps(response))
             self.tick()
             self.assertFalse(isolated.exists())
         self.assertEqual(json.loads(registry.read_text())["runs"], entries)
+
+    def test_dispatch_registry_caps_terminal_runs_and_keeps_ownership(self):
+        self.config([self.task("job")])
+        with patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conversation-42"}):
+            self.initialize()
+        registry = Path(os.environ["PLUGIN_DATA"]) / "dispatch_runs.json"
+        entries = json.loads(registry.read_text())["runs"]
+        run_key = str(self.run_dir.resolve())
+        owner = {"workspace_dir": str(Path.cwd().resolve()), "conversation_id": "conversation-42"}
+        self.assertEqual({key: entries[run_key][key] for key in owner}, owner)
+        now = time.time()
+        for index in range(70):
+            directory = self.root / f"run-{index}"
+            directory.mkdir()
+            entries[str(directory)] = {"run_dir": str(directory), "updated_at": now - index,
+                                       "terminal": index < 35}
+        registry.write_text(json.dumps({"runs": entries}))
+        (self.run_dir / "controller.meta.json").unlink()
+        self.tick()
+        entries = json.loads(registry.read_text())["runs"]
+        self.assertEqual(sum(not entry["terminal"] for entry in entries.values()), 36)
+        self.assertEqual(sum(entry["terminal"] for entry in entries.values()), 32)
+        self.assertNotIn(str(self.root / "run-34"), entries)
+        self.assertEqual({key: entries[run_key][key] for key in owner}, owner)
+
+    def test_add_tasks_prepares_all_files_and_heals_split_commit(self):
+        self.config([self.task("parent")])
+        self.initialize()
+        self.tick()
+        self.tick(2)
+        new_tasks = self.root / "added.json"
+        new_tasks.write_text(json.dumps([self.task("child", depends_on=["parent"])]))
+        filenames = ("manifest.json", "manifest.snapshot.json", "state.v4.4.json", "state.json", "events.jsonl")
+        paths = [self.run_dir / name for name in filenames]
+        before = [path.read_bytes() for path in paths]
+        fsync, replace_file = os.fsync, os.replace
+        writes = []
+
+        def fail_fourth_fsync(fd):
+            writes.append(fd)
+            if len(writes) == 4:
+                raise OSError("disk full")
+            fsync(fd)
+
+        with patch.object(controller_module.os, "fsync", side_effect=fail_fourth_fsync), \
+                self.assertRaisesRegex(OSError, "disk full"):
+            self.controller.add_tasks(self.run_dir, new_tasks)
+        self.assertEqual([path.read_bytes() for path in paths], before)
+        event_inode = paths[-1].stat().st_ino
+
+        def interrupt_state_commit(src, dst):
+            if dst == paths[2]:
+                raise OSError("interrupted commit")
+            replace_file(src, dst)
+
+        with patch.object(controller_module.os, "replace", side_effect=interrupt_state_commit), \
+                self.assertRaisesRegex(OSError, "interrupted commit"):
+            self.controller.add_tasks(self.run_dir, new_tasks)
+        self.assertNotEqual(paths[0].read_bytes(), before[0])
+        self.assertEqual(paths[2].read_bytes(), before[2])
+        self.assertEqual([row["task_id"] for row in self.tick()["dispatched"]], ["child"])
+        self.assertEqual(paths[-1].stat().st_ino, event_inode)
+        self.assertEqual(self.status()["tasks"]["child"]["state"], "running")
+
+    def test_terminal_controller_rechecks_work_added_while_pulls_drain(self):
+        self.config([self.task("parent")], {"a": self.host(count=1)})
+        self.initialize()
+        self.tick()
+        self.clock.advance(2)
+        new_tasks = self.root / "added.json"
+        new_tasks.write_text(json.dumps([self.task("child", depends_on=["parent"])]))
+        run_tick = self.controller.run_tick
+        futures = []
+
+        def add_while_draining():
+            metadata = json.loads((self.run_dir / "controller.meta.json").read_text())
+            self.assertEqual(metadata["pid"], os.getpid())
+            self.assertTrue(metadata["lock_backed"])
+            lock = self.run_dir / "controller.lock"
+            self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+            with lock.open("r+b") as handle, self.assertRaises(BlockingIOError):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.controller.add_tasks(self.run_dir, new_tasks, auto_resume=True)
+
+        def tick_and_enqueue(*args, **kwargs):
+            receipt = run_tick(*args, **kwargs)
+            if receipt["terminal"] and not futures:
+                futures.append(kwargs["pull_executor"].submit(add_while_draining))
+            return receipt
+
+        with patch.object(self.controller, "run_tick", side_effect=tick_and_enqueue), \
+                patch.object(self.controller, "_spawn") as spawn:
+            self.assertEqual(self.controller.run_loop(self.run_dir, poll_interval_s=2, max_ticks=5), 0)
+            spawn.assert_not_called()
+        self.assertTrue(futures[0].result()["controller_alive"])
+        self.assertEqual(self.status()["tasks"]["child"]["state"], "completed")
+        self.assertFalse((self.run_dir / "controller.pid").exists())
+        with (self.run_dir / "controller.lock").open("r+b") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_stop_unlinks_reused_pid_and_unheld_controller_lease(self):
+        self.config([self.task("job")])
+        self.initialize()
+        pid = os.getpid()
+        metadata = self.run_dir / "controller.meta.json"
+        pidfile = self.run_dir / "controller.pid"
+        for lock_backed in (False, True):
+            with self.subTest(lock_backed=lock_backed):
+                if lock_backed:
+                    (self.run_dir / "controller.lock").touch()
+                metadata.write_text(json.dumps({"pid": pid, "process_start": "old-start",
+                                                "lock_backed": lock_backed}))
+                pidfile.write_text(f"{pid}\n")
+                with patch.object(controller_module, "_alive", return_value=True), \
+                        patch.object(controller_module, "_process_start", return_value="new-start"), \
+                        patch.object(controller_module.os, "kill") as kill:
+                    self.assertTrue(self.controller.stop(self.run_dir)["ok"])
+                    kill.assert_not_called()
+                self.assertFalse(pidfile.exists())
 
     def test_schema_and_inventory(self):
         reference = SKILL / "references"
@@ -1464,7 +1792,8 @@ print(json.dumps(response))
 
     def test_detached_start_first_tick_and_resume(self):
         self.config([self.task("job", 5)])
-        with patch("codex_orch.remote.controller.subprocess.Popen") as popen:
+        with patch("codex_orch.remote.controller.subprocess.Popen") as popen, \
+                patch.object(controller_module, "_process_start", return_value="mock-start"):
             popen.return_value.pid = os.getpid()
             receipt = self.controller.start_detached(self.run_dir, self.cluster, self.manifest)
             self.assertEqual(receipt["dispatched"][0]["task_id"], "job")
@@ -1507,6 +1836,60 @@ print(json.dumps(response))
 
 
 class LocalTransportTests(unittest.TestCase):
+    def test_ssh_submission_lookup_and_idempotent_launch(self):
+        transport = SshTransport(socket_dir=self.root / "sockets")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        setsid = bin_dir / "setsid"
+        session = "import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])"
+        setsid.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(session)} \"$@\"\n")
+        setsid.chmod(0o700)
+        run_remote = transport.run_remote
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                out_dir = self.root / f"out-{fallback}"
+                attempt_dir = self.root / f"attempt-{fallback}"
+                task = TaskSpec("job", "true")
+                started, release = out_dir / "started", out_dir / "release"
+                cmd = f'printf "start\\n" >> {shlex.quote(str(started))}\n' + (
+                    f'for i in 1 2 3 4 5; do [ ! -f {shlex.quote(str(release))} ] || break; sleep 1; done'
+                )
+                kwargs = {"task": task, "run_id": "run", "out_dir": str(out_dir),
+                          "attempt_dir": str(attempt_dir), "gpu_ids": [], "rendered_cmd": cmd,
+                          "submission_key": "run:job:a1"}
+
+                def remote(host, command, **options):
+                    if fallback:
+                        command = command.replace("if command -v python3 >/dev/null 2>&1; then", "if false; then", 1)
+                        command = f"PATH={shlex.quote(str(bin_dir))}:\"$PATH\"\n{command}"
+                    return run_remote(host, command, **options)
+
+                def lookup(key=kwargs["submission_key"]):
+                    return transport.lookup_submission(self.host, attempt_dir=str(attempt_dir), submission_key=key)
+
+                def wait_for(path):
+                    deadline = time.monotonic() + 4
+                    while not path.is_file() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(path.is_file(), str(path))
+
+                with patch.object(transport, "_argv", return_value=["bash", "-c"]), \
+                        patch.object(transport, "run_remote", side_effect=remote):
+                    self.assertEqual(lookup(), {"ok": True, "found": False, "pgid": None, "done_payload": None})
+                    ok, pgid, error = transport.launch_detached(self.host, **kwargs)
+                    self.assertTrue(ok, error)
+                    try:
+                        wait_for(started)
+                        self.assertEqual(lookup(), {"ok": True, "found": True, "pgid": pgid, "done_payload": None})
+                        self.assertFalse(lookup("other:key:a1")["found"])
+                        self.assertEqual(transport.launch_detached(self.host, **kwargs), (True, pgid, None))
+                    finally:
+                        release.touch()
+                    wait_for(attempt_dir / "done.json")
+                    self.assertEqual(lookup()["done_payload"]["submission_key"], kwargs["submission_key"])
+                    self.assertEqual(transport.launch_detached(self.host, **kwargs), (True, pgid, None))
+                    self.assertEqual(started.read_text().splitlines(), ["start"])
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory(dir="/tmp", prefix="rd-")
         self.addCleanup(directory.cleanup)
@@ -2553,6 +2936,26 @@ esac
         mark_dispatch_started(state, assignments[0], 1, pgid=20)
         self.assertEqual(state.tasks["job"].state, "running")
         self.assertEqual(state.tasks["job"].active_attempt.pgid, 20)
+
+    def test_submitting_reserves_cpu_and_reuses_the_attempt_on_launch_failure(self):
+        cluster, _, specs, state = self.runtime(
+            [self.host(accelerator="cpu", max_concurrent_cpu_tasks=1)],
+            [TaskSpec(name, "true", gpus=0) for name in ("job", "next")],
+        )
+        assignments, _ = plan_dispatches(state, cluster, specs, state.run_id, 0)
+        assignment = assignments[0]
+        mark_task_relaying(state, assignment, 0)
+        event = mark_dispatch_submitting(state, assignment, 0, submission_key="run:job:a1")
+        runtime = state.tasks[assignment.task_id]
+        self.assertEqual(event.kind, "task_submitting")
+        self.assertTrue(has_active_tasks(state))
+        self.assertIsNone(runtime.active_attempt)
+        self.assertIs(runtime.leased_attempt, runtime.submitting_attempt)
+        self.assertEqual(plan_dispatches(state, cluster, specs, state.run_id, 1)[0], [])
+        attempt = runtime.submitting_attempt
+        mark_dispatch_launch_failed(state, assignment, specs[assignment.task_id], 2)
+        self.assertEqual(runtime.attempts, [attempt])
+        self.assertEqual(attempt.state, "failed")
 
 
 if __name__ == "__main__":

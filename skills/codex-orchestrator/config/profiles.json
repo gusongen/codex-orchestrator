@@ -1,5 +1,5 @@
 {
-  "version": "4.3.0",
+  "version": "4.4.0",
   "valid_modes": ["consult", "implement", "review", "resume", "research", "critique", "analyze"],
   "valid_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "inherit"],
   "valid_speeds": ["default", "fast", "ultrafast", "inherit"],
@@ -49,26 +49,26 @@
       "implement": "high",
       "review": "max",
       "resume": "high",
-      "research": "max",
+      "research": "high",
       "critique": "max",
-      "analyze": "max"
+      "analyze": "high"
     },
     "speed_by_mode": {
-      "implement": "fast",
+      "implement": "ultrafast",
       "consult": "fast",
-      "review": "default",
-      "critique": "default",
-      "research": "default",
-      "analyze": "default"
+      "review": "fast",
+      "critique": "fast",
+      "research": "fast",
+      "analyze": "fast"
     },
     "timeout_by_mode": {
       "consult": 300,
       "implement": 1200,
-      "review": 1200,
+      "review": 1800,
       "resume": 600,
-      "research": 1200,
-      "critique": 1200,
-      "analyze": 1200,
+      "research": 1800,
+      "critique": 1800,
+      "analyze": 1800,
       "default": 1200
     }
   },
@@ -77,7 +77,7 @@
       "supports_ultrafast": true,
       "supports_verbosity": true,
       "low_medium_speed": "ultrafast",
-      "high_speed": "fast",
+      "high_speed": "ultrafast",
       "max_speed": "default"
     },
     "gpt-6.2-astra": {
@@ -86,7 +86,7 @@
       "supports_verbosity": true,
       "low_medium_speed": "fast",
       "high_speed": "fast",
-      "max_speed": "default"
+      "max_speed": "fast"
     }
   },
   "fallback_model_capabilities": {

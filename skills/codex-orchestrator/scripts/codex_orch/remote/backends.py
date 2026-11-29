@@ -2,24 +2,39 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
 import subprocess
+import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 
 from ..env import build_child_env, redact_secrets
 from .gpu_probe import probe_host
 from .models import AttemptProbeStatus, GpuSlotSnapshot, HostConfig, HostProbeSnapshot, TaskSpec, ValidationError
-from .ssh_transport import SshResult, SshTransport
+from .ssh_transport import DEFAULT_RELAY_MAX_BYTES, RelayError, SshResult, SshTransport
+
+
+@dataclass(frozen=True)
+class BackendCapabilities:
+    supports_lookup_submission: bool = False
+    supports_direct_relay: bool = False
+    supports_ssh_target: bool = False
+    requires_preflight: bool = False
+    stages_inputs_via_relay: bool = False
+    supports_marker_checks: bool = False
 
 
 @runtime_checkable
 class ExecutionBackend(Protocol):
     kind: str
 
+    @property
+    def capabilities(self) -> BackendCapabilities: ...
     def preflight(self, rendered_cmd: str, *, timeout_s: float = 120.0) -> SshResult: ...
     def probe(
         self, active_attempts: Sequence[dict[str, Any]], *, timeout_s: float = 25.0,
@@ -28,12 +43,45 @@ class ExecutionBackend(Protocol):
     def sync(self, *, local_dir: Path, remote_dir: str, **kwargs: Any) -> SshResult: ...
     def launch(
         self, *, task: TaskSpec, run_id: str, out_dir: str, attempt_dir: str,
-        gpu_ids: Sequence[int], rendered_cmd: str,
+        gpu_ids: Sequence[int], rendered_cmd: str, attempt: int | None = None,
+        submission_key: str | None = None,
     ) -> tuple[bool, int | str | None, str | None]: ...
+    def lookup_submission(
+        self, *, task_id: str, attempt: int, attempt_dir: str, submission_key: str,
+        timeout_s: float = 30.0,
+    ) -> dict[str, Any]: ...
     def kill(self, target: int | str) -> SshResult: ...
     def pull(self, *, remote_out_dir: str, local_dest_dir: Path, **kwargs: Any) -> SshResult: ...
     def mirror(self, *, remote_out_dir: str, remote_mirror_dir: str, **kwargs: Any) -> SshResult: ...
+    def relay_pull(
+        self, remote_src_path: str, local_cache_path: Path, max_bytes: int | None, *,
+        timeout_s: float = 300.0,
+    ) -> SshResult: ...
+    def relay_push(
+        self, local_cache_path: Path, remote_dst_path: str, stage_dst_path: str | None = None, *,
+        timeout_s: float = 300.0,
+    ) -> SshResult: ...
+    def stage_local_input(self, src_path: str, dst_path: str, **kwargs: Any) -> bool: ...
     def close(self) -> None: ...
+
+
+def cache_adapter_relay(backend: ExecutionBackend, remote_src_path: str, local_cache_path: Path,
+                        max_bytes: int | None) -> SshResult:
+    limit = DEFAULT_RELAY_MAX_BYTES if max_bytes is None else max_bytes
+    local_cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".relay-", dir=local_cache_path.parent) as temporary:
+        candidate = Path(temporary) / "file"
+        result = backend.relay_pull(remote_src_path, candidate, limit)
+        if not result.ok:
+            return result
+        if candidate.is_symlink() or not candidate.is_file():
+            raise RelayError("Adapter did not produce a regular relay file.",
+                             reason="relay_missing_source", retryable=False)
+        if candidate.stat().st_size > limit:
+            raise RelayError("Relay download exceeds the byte limit.",
+                             reason="relay_exceeds_max_bytes", retryable=False)
+        os.replace(candidate, local_cache_path)
+        return result
 
 
 class SshHostBackend:
@@ -44,6 +92,13 @@ class SshHostBackend:
         self.transport = transport
         self.probe_fn = probe_fn
 
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        return BackendCapabilities(
+            supports_lookup_submission=callable(getattr(self.transport, "lookup_submission", None)),
+            supports_direct_relay=True, supports_ssh_target=True,
+        )
+
     def preflight(self, rendered_cmd, *, timeout_s=120.0):
         return self.transport.run_preflight(self.host, rendered_cmd, timeout_s=timeout_s)
 
@@ -53,8 +108,23 @@ class SshHostBackend:
     def sync(self, **kwargs):
         return self.transport.sync_directory_tar(self.host, **kwargs)
 
-    def launch(self, **kwargs):
+    def launch(self, *, attempt=None, submission_key=None, **kwargs):
+        if submission_key is not None:
+            launch = self.transport.launch_detached
+            try:
+                inspect.signature(launch).bind_partial(self.host, submission_key=submission_key)
+            except (TypeError, ValueError):
+                pass
+            else:
+                kwargs["submission_key"] = submission_key
         return self.transport.launch_detached(self.host, **kwargs)
+
+    def lookup_submission(self, *, task_id, attempt, attempt_dir, submission_key, timeout_s=30.0):
+        if not self.capabilities.supports_lookup_submission:
+            return {"ok": False, "unsupported": True}
+        return self.transport.lookup_submission(
+            self.host, attempt_dir=attempt_dir, submission_key=submission_key, timeout_s=timeout_s,
+        )
 
     def kill(self, pgid):
         return self.transport.kill_pgid(self.host, pgid)
@@ -66,6 +136,27 @@ class SshHostBackend:
         return self.transport.mirror_remote_outputs(
             self.host, out_dir=remote_out_dir, mirror_dir=remote_mirror_dir, **kwargs,
         )
+
+    def relay_file(self, remote_src_path, destination, remote_dst_path, *, local_cache_path, max_bytes):
+        return self.transport.relay_file(
+            self.host, remote_src_path, destination.host, remote_dst_path,
+            local_cache_path=local_cache_path, max_bytes=max_bytes,
+        )
+
+    def relay_pull(self, remote_src_path, local_cache_path, max_bytes, *, timeout_s=300.0):
+        kwargs = {} if timeout_s == 300.0 else {"timeout_s": timeout_s}
+        self.transport.download_relay_file(self.host, remote_src_path, local_cache_path, max_bytes, **kwargs)
+        return SshResult(True, 0, "", "", 0)
+
+    def relay_push(self, local_cache_path, remote_dst_path, stage_dst_path=None, *, timeout_s=300.0):
+        kwargs = {} if timeout_s == 300.0 else {"timeout_s": timeout_s}
+        self.transport.upload_relay_file(self.host, remote_dst_path, local_cache_path, **kwargs)
+        if stage_dst_path and not self.stage_local_input(remote_dst_path, stage_dst_path):
+            raise RelayError("Could not stage the relayed input.", reason="relay_stage_failed", retryable=True)
+        return SshResult(True, 0, "", "", 0)
+
+    def stage_local_input(self, src_path, dst_path):
+        return self.transport.stage_local_input(self.host, src_path, dst_path)
 
     def close(self):
         close_host = getattr(self.transport, "close_host", None)
@@ -83,13 +174,21 @@ class BatchCliBackend:
             raise ValidationError("BatchCliBackend requires backend='batch_cli'.")
         self.host = host
 
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        return BackendCapabilities(
+            supports_lookup_submission=True, requires_preflight=True,
+            stages_inputs_via_relay=True, supports_marker_checks=True,
+        )
+
     def _invoke(self, action, *, call_timeout=None, **fields):
         host = self.host
         settings = host.backend_config
         argv = settings.get("adapter_argv")
         if not argv:
             return SshResult(False, 6, "", "", 0, error="batch_cli host requires backend_config.adapter_argv"), {}
-        timeout = settings.get("timeout_s", 60.0)
+        relay_timeout = call_timeout if action in ("relay_pull", "relay_push") else None
+        timeout = settings.get("timeout_s", 60.0 if relay_timeout is None else relay_timeout)
         if call_timeout is not None:
             timeout = min(timeout, call_timeout)
         payload = {
@@ -228,12 +327,18 @@ class BatchCliBackend:
             )
         return attempts
 
-    def launch(self, *, task, run_id, out_dir, attempt_dir, gpu_ids, rendered_cmd):
+    def launch(self, *, task, run_id, out_dir, attempt_dir, gpu_ids, rendered_cmd,
+               attempt=None, submission_key=None):
+        optional = {}
+        if attempt is not None:
+            optional["attempt"] = attempt
+        if submission_key is not None:
+            optional["submission_key"] = submission_key
         result, reply = self._invoke(
             "submit", task_id=task.id, task_name=task.name, run_id=run_id, out_dir=out_dir,
             attempt_dir=attempt_dir, gpus=task.gpus, gpu_ids=list(gpu_ids), rendered_cmd=rendered_cmd,
             task_env=task.env, done_markers=task.done_markers, timeout_s=task.timeout_s,
-            allow_shell_errors=task.allow_shell_errors,
+            allow_shell_errors=task.allow_shell_errors, **optional,
         )
         if not result.ok:
             return False, None, result.error
@@ -241,6 +346,24 @@ class BatchCliBackend:
         if not isinstance(job_id, str) or not job_id.strip():
             return False, None, "batch_cli submit requires a non-empty job_id"
         return True, job_id, None
+
+    def lookup_submission(self, *, task_id, attempt, attempt_dir, submission_key, timeout_s=30.0):
+        result, reply = self._invoke(
+            "lookup", call_timeout=timeout_s, timeout_s=timeout_s, task_id=task_id, attempt=attempt,
+            attempt_dir=attempt_dir, submission_key=submission_key,
+        )
+        if result.exit_code == 2 or reply.get("unsupported") is True:
+            return {"ok": False, "unsupported": True}
+        if not result.ok:
+            return {"ok": False, "error": result.error}
+        if type(reply.get("found")) is not bool:
+            return {"ok": False, "unsupported": True}
+        if reply["found"]:
+            job_id = reply.get("external_job_id") or reply.get("job_id")
+            if not isinstance(job_id, str) or not job_id.strip():
+                return {"ok": False, "error": "batch_cli lookup did not return a valid job_id"}
+            reply["external_job_id"] = job_id
+        return reply
 
     def _timed_action(self, action, timeout_s, **payload):
         timeout = self.host.backend_config.get("timeout_s", 60.0) if timeout_s is None else timeout_s
@@ -267,19 +390,37 @@ class BatchCliBackend:
     def mirror(self, *, remote_out_dir, remote_mirror_dir, excludes=(), timeout_s=None):
         return self._timed_action(
             "mirror", timeout_s, remote_out_dir=remote_out_dir, remote_mirror_dir=remote_mirror_dir,
+            excludes=list(excludes),
         )
 
-    def relay_pull(self, remote_src_path, local_cache_path, max_bytes):
-        return self._invoke(
-            "relay_pull", remote_src_path=remote_src_path,
-            local_cache_path=str(local_cache_path), max_bytes=max_bytes,
-        )[0]
+    def relay_pull(self, remote_src_path, local_cache_path, max_bytes, *, timeout_s=300.0):
+        limit = DEFAULT_RELAY_MAX_BYTES if max_bytes is None else max_bytes
+        return self._timed_action(
+            "relay_pull", timeout_s, remote_src_path=remote_src_path,
+            local_cache_path=str(local_cache_path), max_bytes=limit,
+        )
 
-    def relay_push(self, local_cache_path, remote_dst_path, stage_dst_path):
-        return self._invoke(
-            "relay_push", local_cache_path=str(local_cache_path),
+    def relay_push(self, local_cache_path, remote_dst_path, stage_dst_path=None, *, timeout_s=300.0):
+        return self._timed_action(
+            "relay_push", timeout_s, local_cache_path=str(local_cache_path),
             remote_dst_path=remote_dst_path, stage_dst_path=stage_dst_path,
-        )[0]
+        )
+
+    def stage_local_input(self, src_path, dst_path, *, local_cache_path=None, max_bytes=None):
+        if local_cache_path is None:
+            with tempfile.TemporaryDirectory(prefix="dispatch-relay-") as temporary:
+                return self.stage_local_input(
+                    src_path, dst_path, local_cache_path=Path(temporary) / "file", max_bytes=max_bytes,
+                )
+        result = cache_adapter_relay(self, src_path, local_cache_path, max_bytes)
+        reason = "relay_source_unreachable"
+        if result.ok:
+            result = self.relay_push(local_cache_path, dst_path)
+            reason = "relay_upload_failed"
+        if not result.ok:
+            raise RelayError(result.error or reason, reason="relay_unsupported" if result.unsupported else reason,
+                             retryable=not result.unsupported)
+        return True
 
     def close(self):
         pass

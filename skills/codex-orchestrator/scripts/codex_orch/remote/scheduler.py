@@ -201,6 +201,10 @@ def _start_gpu_cooldown(
     })]
 
 
+CANCEL_RETRY_INTERVAL_S = 20.0
+MAX_CANCEL_ATTEMPTS = 4
+
+
 def _reconcile_attempt(
     task: TaskSpec, runtime: TaskRuntime, attempt: TaskAttempt, snapshot: HostProbeSnapshot,
     host: HostConfig, host_rt: HostRuntime, now: float, preempts: list[PreemptAction],
@@ -224,6 +228,28 @@ def _reconcile_attempt(
         attempt.exit_code = payload.get("exit_code")
     timed_out = attempt.state == "cancelling"
     if timed_out and status.pgid_alive and payload is None:
+        last_kill = attempt.last_kill_at
+        if last_kill is None:
+            last_kill = attempt.cancel_requested_at if attempt.cancel_requested_at is not None else 0.0
+        retry_immediately = attempt.last_kill_at == 0.0 and attempt.cancel_requested_at != 0.0
+        if not retry_immediately and now - last_kill < CANCEL_RETRY_INTERVAL_S:
+            return
+        reason = attempt.cancel_reason or "timeout"
+        if attempt.kill_attempts < MAX_CANCEL_ATTEMPTS:
+            attempt.kill_attempts += 1
+            attempt.last_kill_at = now
+            preempts.append(_preempt(task.id, attempt, reason))
+            events.append(SchedulerEvent(now, "task_cancel_retry", task.id, host.id, {
+                "attempt": attempt.attempt, "kill_attempts": attempt.kill_attempts, "reason": reason,
+            }))
+        elif attempt.kill_attempts == MAX_CANCEL_ATTEMPTS:
+            # Persist the escalation while the cancelling attempt still owns its lease.
+            attempt.kill_attempts = MAX_CANCEL_ATTEMPTS + 1
+            attempt.last_kill_at = now
+            events.append(SchedulerEvent(now, "task_cancel_escalated", task.id, host.id, {
+                "attempt": attempt.attempt, "kill_attempts": MAX_CANCEL_ATTEMPTS,
+                "reason": reason, "lease_retained": True,
+            }))
         return
     if not timed_out and attempt.cancel_reason is None and payload is not None and attempt.exit_code == 0 and (
         not task.done_markers or status.done_markers_present or payload.get("skipped_existing")
@@ -299,6 +325,9 @@ def _reconcile_attempt(
                 "attempt": attempt.attempt, "stall_timeout_s": task.stall_timeout_s, "idle_s": round(silent_s, 2),
                 "stall_reason": stall_reason,
             }))
+        if attempt.state == "cancelling":
+            attempt.cancel_requested_at = attempt.last_kill_at = now
+            attempt.kill_attempts = 1
         return
 
     nr_reason = None
@@ -421,7 +450,7 @@ def reconcile_existing_done_tasks(
                 runtime = state.tasks.get(task_id)
                 if task is None or not task.done_markers or runtime is None or runtime.state != "ready":
                     continue
-                if any(attempt.state in ("running", "cancelling") for attempt in runtime.attempts):
+                if any(attempt.state in ("running", "submitting", "cancelling") for attempt in runtime.attempts):
                     continue
                 out_dir = f"{host.work_root.rstrip('/')}/{state.run_id}/outputs/{task_id}"
                 runtime.state = "completed"
@@ -480,7 +509,9 @@ def reconcile_host_probe(
         _reconcile_attempt(
             tasks_by_id[task_id], runtime, attempt, snapshot, host, host_rt, now, preempts, pulls, events,
         )
-    managed_gpus = {gpu for _, _, attempt in _active_on(state, host.id) for gpu in attempt.gpu_ids}
+    managed_gpus = {gpu for runtime in state.tasks.values()
+                    if (attempt := runtime.leased_attempt) is not None and attempt.host_id == host.id
+                    for gpu in attempt.gpu_ids}
     _reconcile_external(state, host, host_rt, tasks_by_id, managed_gpus, now, preempts, events)
     if host_rt.mount_error:
         host_rt.state = "mount_error"
@@ -602,7 +633,7 @@ def plan_dispatches(
     unknown_estimates = set()
     drain_by_host: dict[str, float] = {host_id: 0.0 for host_id in cluster.hosts}
     for task_id, runtime in state.tasks.items():
-        attempt = runtime.active_attempt
+        attempt = runtime.leased_attempt
         if attempt is not None:
             active_tasks[attempt.host_id] += 1
             if tasks_by_id[task_id].est_duration_s == 0:
@@ -733,14 +764,37 @@ def _record_attempt(state: RunState, assignment: DispatchAssignment, now: float)
     return attempt
 
 
+def mark_dispatch_submitting(
+    state: RunState, assignment: DispatchAssignment, now: float, *, submission_key: str,
+) -> SchedulerEvent:
+    attempt = _record_attempt(state, assignment, now)
+    attempt.state = state.tasks[assignment.task_id].state = "submitting"
+    attempt.submission_key = submission_key
+    _release_task_drains(state, assignment.task_id, now)
+    return SchedulerEvent(now, "task_submitting", assignment.task_id, assignment.host_id, {
+        "attempt": attempt.attempt, "gpu_ids": list(attempt.gpu_ids), "submission_key": submission_key,
+    })
+
+
+def _dispatch_attempt(state: RunState, assignment: DispatchAssignment, now: float) -> TaskAttempt:
+    attempt = state.tasks[assignment.task_id].submitting_attempt
+    if attempt is None:
+        return _record_attempt(state, assignment, now)
+    if (attempt.attempt, attempt.host_id, attempt.attempt_dir) != (
+        assignment.attempt, assignment.host_id, assignment.attempt_dir,
+    ):
+        raise ValidationError(f"Stale dispatch assignment for task {assignment.task_id!r}")
+    return attempt
+
+
 def mark_dispatch_started(
     state: RunState, assignment: DispatchAssignment, now: float, *, pgid: int | None = None,
     external_job_id: str | None = None,
 ) -> SchedulerEvent:
-    attempt = _record_attempt(state, assignment, now)
+    attempt = _dispatch_attempt(state, assignment, now)
     attempt.pgid = pgid
     attempt.external_job_id = external_job_id
-    state.tasks[assignment.task_id].state = "running"
+    attempt.state = state.tasks[assignment.task_id].state = "running"
     _release_task_drains(state, assignment.task_id, now)
     return SchedulerEvent(
         now, "task_started", assignment.task_id, assignment.host_id,
@@ -751,14 +805,14 @@ def mark_dispatch_started(
 
 def mark_dispatch_launch_failed(
     state: RunState, assignment: DispatchAssignment, task: TaskSpec, now: float, *,
-    reason: str = "launch_failed",
+    reason: str = "launch_failed", retryable: bool = True,
 ) -> SchedulerEvent:
     if task.id != assignment.task_id:
         raise ValidationError(f"Launch failure assignment is for a different task: {assignment.task_id!r}")
-    attempt = _record_attempt(state, assignment, now)
+    attempt = _dispatch_attempt(state, assignment, now)
     return _finish_failure(
         task, state.tasks[task.id], attempt, kind="infra_error", reason=reason, now=now,
-        retryable=_non_retryable_reason(task, None, reason) is None,
+        retryable=retryable and _non_retryable_reason(task, None, reason) is None,
     )
 
 
@@ -793,7 +847,7 @@ def mark_relay_failed(
 
 
 def has_active_tasks(state: RunState) -> bool:
-    return any(runtime.state in ("running", "relaying") for runtime in state.tasks.values())
+    return any(runtime.state in ("running", "submitting", "relaying") for runtime in state.tasks.values())
 
 
 def task_counts(state: RunState) -> dict[str, int]:

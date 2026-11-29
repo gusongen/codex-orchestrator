@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -26,7 +26,7 @@ from threading import Lock
 from typing import Any, Callable, Sequence
 
 from ..env import ensure_private_dir, plugin_data_dir, redact_secrets
-from .backends import backend_for_host
+from .backends import backend_for_host, cache_adapter_relay
 from .gpu_probe import probe_host
 from .models import (
     TERMINAL_TASK_STATES, VALID_ID_RE, ClusterConfig, DispatchManifest, HostConfig, HostProbeSnapshot,
@@ -35,17 +35,20 @@ from .models import (
     validate_manifest_against_cluster,
 )
 from .scheduler import (
-    PreemptAction, PullAction, SchedulerEvent, _downstream_counts, _finish_failure, _start_gpu_cooldown, advance_dag_states,
+    DispatchAssignment, PreemptAction, PullAction, SchedulerEvent, _downstream_counts, _finish_failure,
+    _start_gpu_cooldown, advance_dag_states,
     build_summary, compute_free_gpus, init_run_state, is_run_terminal,
-    mark_dispatch_launch_failed, mark_dispatch_started, plan_dispatches, reconcile_existing_done_tasks,
+    mark_dispatch_launch_failed, mark_dispatch_started, mark_dispatch_submitting, plan_dispatches,
+    reconcile_existing_done_tasks,
     reconcile_host_probe,
     mark_relay_failed, mark_task_relaying, needs_cross_host_relay,
 )
-from .ssh_transport import DEFAULT_RELAY_MAX_BYTES, RelayError, SshTransport, compute_file_sha256
+from .ssh_transport import RelayError, SshTransport, compute_file_sha256
 
 
-_STATE_FILES = ("state.v4.2.json", "state.v4.1.json", "state.json")
+_STATE_FILES = ("state.v4.4.json", "state.v4.2.json", "state.v4.1.json", "state.json")
 _WATCHDOG_REASONS = ("timeout", "stall_timeout")
+_OWNERSHIP_FIELDS = ("workspace_dir", "conversation_id")
 
 
 def resolve_cluster_path(explicit: str | None) -> Path:
@@ -74,7 +77,8 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _atomic_text(path: Path, content: str) -> None:
+@contextmanager
+def _prepared_text(path: Path, content: str):
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
@@ -84,14 +88,32 @@ def _atomic_text(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        yield temporary
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
+def _atomic_text(path: Path, content: str) -> None:
+    with _prepared_text(path, content) as temporary:
+        os.replace(temporary, path)
+
+
+def _write_json_files(run_dir: Path, records) -> None:
+    with ExitStack() as stack:
+        prepared = []
+        for name, data in records:
+            path = run_dir / name
+            temporary = stack.enter_context(_prepared_text(
+                path, json.dumps(data, sort_keys=True, allow_nan=False) + "\n",
+            ))
+            prepared.append((temporary, path))
+        for temporary, path in prepared:
+            os.replace(temporary, path)
+
+
 def _write_json(path: Path, data: Any) -> None:
-    _atomic_text(path, json.dumps(data, sort_keys=True, allow_nan=False) + "\n")
+    _write_json_files(path.parent, ((path.name, data),))
 
 
 @contextmanager
@@ -112,6 +134,14 @@ def _append_events(run_dir: Path, events: Sequence[SchedulerEvent]) -> None:
         handle.write(_event_records(events))
         handle.flush()
         os.fsync(handle.fileno())
+
+
+def _confirmed_launch_failure(reason: str | None) -> bool:
+    detail = (reason or "").lower()
+    return any(message in detail for message in (
+        "validation failed", "validation error", "invalid task", "could not invoke adapter",
+        "requires backend_config.adapter_argv", "remote environment variable names must be shell identifiers",
+    ))
 
 
 def _event_records(events: Sequence[SchedulerEvent]) -> str:
@@ -144,12 +174,20 @@ def _update_dispatch_registry(run_dir: Path, summary: dict[str, Any]) -> None:
                         continue
                     runs[key] = entry
             resolved = str(run_dir.resolve())
+            metadata = _controller_metadata(run_dir)
+            previous = runs.get(resolved, {})
+            ownership = {key: previous.get(key) or metadata.get(key) for key in _OWNERSHIP_FIELDS}
             runs[resolved] = {key: summary[key] for key in (
                 "run_id", "controller_pid", "terminal", "task_counts",
             )}
+            runs[resolved].update({key: value for key, value in ownership.items() if value})
             runs[resolved].update(run_dir=resolved, updated_at=now)
-            recent = sorted(runs, key=lambda key: runs[key]["updated_at"], reverse=True)[:32]
-            _write_json(path, {"version": "1", "runs": {key: runs[key] for key in recent}})
+            active = {key: entry for key, entry in runs.items() if entry.get("terminal") is not True}
+            terminal = sorted(
+                ((key, entry) for key, entry in runs.items() if entry.get("terminal") is True),
+                key=lambda pair: pair[1]["updated_at"], reverse=True,
+            )[:32]
+            _write_json(path, {"version": "1", "runs": {**active, **dict(terminal)}})
     except (OSError, RuntimeError, ValueError, OverflowError):
         pass
 
@@ -174,6 +212,72 @@ def _alive(pid: int | None) -> bool:
     return True
 
 
+def _process_start(pid: int) -> str:
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            return stat.rsplit(") ", 1)[1].split()[19]
+        except (OSError, IndexError):
+            pass
+    try:
+        result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                                text=True, timeout=2.0, check=False)
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _controller_metadata(run_dir: Path) -> dict:
+    try:
+        data = _read_json(run_dir / "controller.meta.json")
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _run_ownership(local_dir: Path | None) -> dict:
+    metadata = {"workspace_dir": str((local_dir if local_dir is not None else Path.cwd()).resolve())}
+    conversation = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    if VALID_ID_RE.fullmatch(conversation) and redact_secrets(conversation) == conversation:
+        metadata["conversation_id"] = conversation
+    return metadata
+
+
+def _write_controller_owner(run_dir: Path, pid: int, *, lock_backed: bool) -> None:
+    metadata = _controller_metadata(run_dir)
+    metadata.update(pid=pid, process_start=_process_start(pid), lock_backed=lock_backed)
+    _write_json(run_dir / "controller.meta.json", metadata)
+    _atomic_text(run_dir / "controller.pid", f"{pid}\n")
+
+
+def _controller_alive(run_dir: Path, pid: int | None) -> bool:
+    if pid is None:
+        return False
+    metadata = _controller_metadata(run_dir)
+    recorded_pid = metadata.get("pid")
+    if metadata.get("lock_backed") is True:
+        if recorded_pid != pid:
+            return False
+        try:
+            fd = os.open(run_dir / "controller.lock", os.O_WRONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(fd)
+            return False
+    if not _alive(pid):
+        return False
+    recorded_start = metadata.get("process_start") if recorded_pid == pid else None
+    return not recorded_start or _process_start(pid) == recorded_start
+
+
 def _existing_run(run_dir: Path) -> Path:
     run_dir = Path(run_dir).expanduser().absolute()
     if run_dir.is_symlink() or not any((run_dir / name).is_file() for name in _STATE_FILES):
@@ -189,11 +293,19 @@ def _read_current(run_dir: Path, current: str, compatible: str) -> Any:
 
 
 def _load_run(run_dir: Path) -> tuple[ClusterConfig, DispatchManifest, RunState]:
-    return (
-        ClusterConfig.from_dict(_read_current(run_dir, "cluster.json", "cluster.snapshot.json")),
-        DispatchManifest.from_dict(_read_current(run_dir, "manifest.json", "manifest.snapshot.json")),
-        _load_state(run_dir),
-    )
+    cluster = ClusterConfig.from_dict(_read_current(run_dir, "cluster.json", "cluster.snapshot.json"))
+    manifest = DispatchManifest.from_dict(_read_current(run_dir, "manifest.json", "manifest.snapshot.json"))
+    state = _load_state(run_dir)
+    tasks = {task.id: task for task in manifest.tasks}
+    missing = tasks.keys() - state.tasks.keys()
+    if missing:
+        for task_id in sorted(missing):
+            state.tasks[task_id] = TaskRuntime()
+        events = advance_dag_states(state, tasks, time.time())
+        # A manifest can survive an interrupted add_tasks commit ahead of its snapshots.
+        _write_json_files(run_dir, [*_manifest_records(manifest), *_state_records(state)])
+        _append_events(run_dir, events)
+    return cluster, manifest, state
 
 
 def _load_state(run_dir: Path) -> RunState:
@@ -220,26 +332,35 @@ def _write_cluster(run_dir: Path, cluster: ClusterConfig) -> None:
     _write_json(run_dir / "cluster.snapshot.json", data)
 
 
-def _write_manifest(run_dir: Path, manifest: DispatchManifest) -> None:
+def _manifest_records(manifest: DispatchManifest):
     data = manifest.to_dict()
-    _write_json(run_dir / "manifest.json", data)
+    yield "manifest.json", deepcopy(data)
     for task in [*data["tasks"], data.get("defaults", {})]:
         for key in ("allow_shell_errors", "log_stall_grace_s", "max_drain_wait_s"):
             task.pop(key, None)
-    _write_json(run_dir / "manifest.snapshot.json", data)
+    yield "manifest.snapshot.json", data
 
 
-def _write_state(run_dir: Path, state: RunState) -> None:
+def _write_manifest(run_dir: Path, manifest: DispatchManifest) -> None:
+    _write_json_files(run_dir, _manifest_records(manifest))
+
+
+def _state_records(state: RunState):
     data = state.to_dict()
-    _write_json(run_dir / _STATE_FILES[0], data)
+    yield _STATE_FILES[0], deepcopy(data)
     for host in data["hosts"].values():
         for key in ("mount_error", "next_preflight_at", "preflight_failures", "preflight_error"):
             host.pop(key, None)
     for task in data["tasks"].values():
         for attempt in task["attempts"]:
-            for key in ("last_log_line", "last_log_change_at", "external_job_id", "job_state"):
+            for key in ("last_log_line", "last_log_change_at", "external_job_id", "job_state", "submission_key",
+                        "cancel_requested_at", "last_kill_at", "kill_attempts"):
                 attempt.pop(key, None)
-    _write_json(run_dir / "state.json", data)
+    yield "state.json", data
+
+
+def _write_state(run_dir: Path, state: RunState) -> None:
+    _write_json_files(run_dir, _state_records(state))
 
 
 def _task_order(manifest: DispatchManifest) -> list[str]:
@@ -269,9 +390,9 @@ def _task_order(manifest: DispatchManifest) -> list[str]:
     return order
 
 
-def _attempts_on(state: RunState, host_id: str):
+def _attempts_on(state: RunState, host_id: str, *, include_submitting=False):
     for task_id, runtime in state.tasks.items():
-        attempt = runtime.active_attempt
+        attempt = runtime.leased_attempt if include_submitting else runtime.active_attempt
         if attempt is not None and attempt.host_id == host_id:
             yield task_id, runtime, attempt
 
@@ -423,12 +544,12 @@ class RemoteController:
             else:
                 accepts_checks = True
         def observe(host_id, active):
-            host = cluster.hosts[host_id]
+            backend = self._backend(run_dir, cluster.hosts[host_id])
             checks = (
                 {"marker_checks": marker_checks.get(host_id, ())}
-                if marker_checks is not None and (accepts_checks or host.backend == "batch_cli") else {}
+                if marker_checks is not None and (accepts_checks or backend.capabilities.supports_marker_checks) else {}
             )
-            return self._backend(run_dir, host).probe(active, **checks)
+            return backend.probe(active, **checks)
 
         with ThreadPoolExecutor(max_workers=min(16, len(attempts))) as pool:
             futures = [pool.submit(observe, host_id, active) for host_id, active in sorted(attempts.items())]
@@ -458,7 +579,8 @@ class RemoteController:
         probed_hosts = {snapshot.host_id for snapshot in probes}
         hosts = {}
         for host_id, runtime in state.hosts.items():
-            leased = {gpu for _, _, attempt in _attempts_on(state, host_id) for gpu in attempt.gpu_ids}
+            leased = {gpu for _, _, attempt in _attempts_on(state, host_id, include_submitting=True)
+                      for gpu in attempt.gpu_ids}
             hosts[host_id] = {
                 **observed.get(host_id, {}), "state": runtime.state, "preflight_ok": runtime.preflight_ok,
                 "draining_for": runtime.draining_for, "mount_error": runtime.mount_error,
@@ -473,7 +595,7 @@ class RemoteController:
             elif host_id not in probed_hosts and observed.get(host_id, {}).get("preflight_ok") is False:
                 hosts[host_id].pop("error", None)
         pid = _pid(run_dir)
-        summary.update(updated_at=self.clock(), controller_pid=pid, controller_alive=_alive(pid),
+        summary.update(updated_at=self.clock(), controller_pid=pid, controller_alive=_controller_alive(run_dir, pid),
                        pulled_tasks=pulled_tasks, host_gpu_summary=hosts, run_dir=str(run_dir))
         _write_json(run_dir / "summary.json", summary)
         _update_dispatch_registry(run_dir, summary)
@@ -514,7 +636,7 @@ class RemoteController:
                 if manifest.preflight is not None and not skip_preflight:
                     result = backend.preflight(_preflight_command(manifest, host, run_id),
                                                timeout_s=manifest.preflight.timeout_s)
-                elif host.backend == "batch_cli":
+                elif backend.capabilities.requires_preflight:
                     result = backend.preflight("")
                 else:
                     result = None
@@ -564,7 +686,7 @@ class RemoteController:
 
     def _initialize(self, run_dir, cluster, manifest, cluster_path, manifest_path, local_dir, skip_preflight):
         with _locked(run_dir):
-            if _alive(_pid(run_dir)):
+            if _controller_alive(run_dir, _pid(run_dir)):
                 raise ValidationError("A controller is already running.")
             if any((run_dir / name).exists() for name in _STATE_FILES):
                 raise ValidationError(f"Run already initialized at {run_dir}. Use --resume.")
@@ -579,6 +701,7 @@ class RemoteController:
         with _locked(run_dir):
             (run_dir / "stop.flag").unlink(missing_ok=True)
             (run_dir / "controller.pid").unlink(missing_ok=True)
+            _write_json(run_dir / "controller.meta.json", _run_ownership(local_dir))
             _write_cluster(run_dir, cluster)
             _write_json(run_dir / "preflight.json", {
                 "local_dir": str(local_dir) if local_dir is not None else None, "skip_preflight": skip_preflight,
@@ -599,6 +722,11 @@ class RemoteController:
         events, failed = [], set()
         for action in actions:
             if action.target is None:
+                failed.add(action.task_id)
+                events.append(SchedulerEvent(
+                    self.clock(), "remote_kill_failed", action.task_id, action.host_id,
+                    {"reason": action.reason, "error": "Missing remote job handle (pgid/external_job_id)"},
+                ))
                 continue
             result = self._backend(run_dir, cluster.hosts[action.host_id]).kill(action.target)
             if not result.ok:
@@ -613,36 +741,19 @@ class RemoteController:
 
     def _relay_input(self, run_dir, src_host, src_path, dst_host, dst_path, stage_path, relay):
         cache = run_dir / "relay_cache" / relay.from_task / relay.rel_path
-        if src_host.backend == dst_host.backend == "ssh_host":
-            self._transport_for(run_dir).relay_file(
-                src_host, src_path, dst_host, dst_path, local_cache_path=cache, max_bytes=relay.max_bytes,
+        source, destination = (self._backend(run_dir, host) for host in (src_host, dst_host))
+        if source.capabilities.supports_direct_relay and destination.capabilities.supports_direct_relay:
+            source.relay_file(
+                src_path, destination, dst_path, local_cache_path=cache, max_bytes=relay.max_bytes,
             )
+            if stage_path and not destination.stage_local_input(dst_path, stage_path):
+                raise RelayError("Could not stage the relayed input.", reason="relay_stage_failed", retryable=True)
         else:
-            if src_host.backend == "ssh_host":
-                self._transport_for(run_dir).download_relay_file(
-                    src_host, src_path, cache, relay.max_bytes,
-                )
-            else:
-                ensure_private_dir(cache.parent)
-                limit = DEFAULT_RELAY_MAX_BYTES if relay.max_bytes is None else relay.max_bytes
-                with tempfile.TemporaryDirectory(prefix=".relay-", dir=cache.parent) as temporary:
-                    candidate = Path(temporary) / "file"
-                    result = self._backend(run_dir, src_host).relay_pull(src_path, candidate, limit)
-                    self._check_relay_result(result, "relay_source_unreachable")
-                    if candidate.is_symlink() or not candidate.is_file():
-                        raise RelayError("Adapter did not produce a regular relay file.",
-                                         reason="relay_missing_source", retryable=False)
-                    if candidate.stat().st_size > limit:
-                        raise RelayError("Relay download exceeds the byte limit.",
-                                         reason="relay_exceeds_max_bytes", retryable=False)
-                    os.replace(candidate, cache)
-            if dst_host.backend == "batch_cli":
-                result = self._backend(run_dir, dst_host).relay_push(cache, dst_path, stage_path)
-                self._check_relay_result(result, "relay_upload_failed")
-                return
-            self._transport_for(run_dir).upload_relay_file(dst_host, dst_path, cache)
-        if stage_path and not self._transport_for(run_dir).stage_local_input(dst_host, dst_path, stage_path):
-            raise RelayError("Could not stage the relayed input.", reason="relay_stage_failed", retryable=True)
+            transfer = (source.relay_pull(src_path, cache, relay.max_bytes)
+                        if source.capabilities.supports_direct_relay
+                        else cache_adapter_relay(source, src_path, cache, relay.max_bytes))
+            self._check_relay_result(transfer, "relay_source_unreachable")
+            self._check_relay_result(destination.relay_push(cache, dst_path, stage_path), "relay_upload_failed")
 
     @staticmethod
     def _check_relay_result(result, reason):
@@ -650,13 +761,62 @@ class RemoteController:
             raise RelayError(_error(result), reason="relay_unsupported" if result.unsupported else reason,
                              retryable=not result.unsupported)
 
+    def _lookup_submission(self, backend, task_id, attempt):
+        if not backend.capabilities.supports_lookup_submission or not attempt.submission_key:
+            return {"ok": False, "unsupported": True}
+        try:
+            return backend.lookup_submission(
+                task_id=task_id, attempt=attempt.attempt, attempt_dir=attempt.attempt_dir,
+                submission_key=attempt.submission_key,
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "error": redact_secrets(str(exc))}
+
+    def _settle_submission(self, state, assignment, task, host, now, reply, *, missing_reason):
+        attempt = state.tasks[task.id].submitting_attempt
+        if reply.get("ok") is True and reply.get("found") is True:
+            pgid, job_id = reply.get("pgid"), reply.get("external_job_id")
+            if (type(pgid) is int and pgid > 1) or (isinstance(job_id, str) and job_id.strip()):
+                state.hosts[host.id].next_probe_at = now
+                return [mark_dispatch_started(state, assignment, now, pgid=pgid, external_job_id=job_id)]
+        events = []
+        retryable = True
+        if reply.get("ok") is True and reply.get("found") is False:
+            reason = missing_reason
+        elif reply.get("unsupported") is True:
+            reason = "launch_interrupted_unverified"
+            retryable = task.retry_policy.retry_on_host_lost
+            events.append(SchedulerEvent(now, "task_submit_reconcile_unsupported", task.id, host.id,
+                                         {"attempt": assignment.attempt}))
+        elif now - attempt.started_at > state.host_lost_timeout_s:
+            reason = "host_lost"
+            retryable = task.retry_policy.retry_on_host_lost
+        else:
+            return events
+        events.append(mark_dispatch_launch_failed(state, assignment, task, now, reason=reason, retryable=retryable))
+        events.extend(_start_gpu_cooldown(host, state.hosts[host.id], task.id, attempt, now))
+        return events
+
     def _run_tick(self, run_dir, *, force_probe, retry_preflight_now=False):
         with _locked(run_dir):
             cluster, manifest, state = _load_run(run_dir)
         # Dispatch operations serialize host mutations. Readers can continue during remote preflight.
         recovery = self._retry_preflight(run_dir, cluster, manifest, state, force=retry_preflight_now)
+        tasks = {task.id: task for task in manifest.tasks}
+        for task_id, runtime in state.tasks.items():
+            attempt = runtime.submitting_attempt
+            if attempt is None:
+                continue
+            host = cluster.hosts[attempt.host_id]
+            assignment = DispatchAssignment(
+                task_id, host.id, attempt.gpu_ids, attempt.attempt, attempt.out_dir, attempt.attempt_dir,
+            )
+            reply = self._lookup_submission(self._backend(run_dir, host), task_id, attempt)
+            recovery.extend(self._settle_submission(
+                state, assignment, tasks[task_id], host, self.clock(), reply,
+                missing_reason="launch_interrupted_not_found",
+            ))
         with _locked(run_dir):
-            tasks = {task.id: task for task in manifest.tasks}
             now = self.clock()
             # With dispatch.lock held, a persisted relay can only belong to an interrupted tick.
             recovered = recovery
@@ -713,6 +873,11 @@ class RemoteController:
                         payload = snapshot.attempts[event.task_id].done_payload
                         event.details["skipped_existing"] = bool(payload.get("skipped_existing"))
                         state.tasks[event.task_id].attempts[-1].failure_kind = None
+                    elif event.kind == "task_cancel_escalated":
+                        attempt = state.tasks[event.task_id].attempts[-1]
+                        events.extend(_start_gpu_cooldown(
+                            cluster.hosts[snapshot.host_id], state.hosts[snapshot.host_id], event.task_id, attempt, now,
+                        ))
                 if snapshot.ok:
                     planned = {action.task_id for action in kills}
                     for task_id, runtime, attempt in _attempts_on(state, snapshot.host_id):
@@ -760,7 +925,7 @@ class RemoteController:
             for action in preempts:
                 if action.task_id in failed_kills:
                     if action.reason in _WATCHDOG_REASONS:
-                        state.tasks[action.task_id].active_attempt.state = "running"
+                        state.tasks[action.task_id].active_attempt.last_kill_at = 0.0
                 elif action.reason not in _WATCHDOG_REASONS:
                     state.tasks[action.task_id] = pending[action.task_id]
                     kill_events.extend(deferred[action.task_id])
@@ -788,8 +953,9 @@ class RemoteController:
             inputs_dir = f"{run_root}/inputs/{task.id}"
             dep_dirs = {dep: state.tasks[dep].completed_out_dir for dep in task.depends_on
                         if state.tasks[dep].completed_out_dir is not None}
+            backend = self._backend(run_dir, host)
             relays = list(needs_cross_host_relay(state, task, host.id))
-            if host.backend == "batch_cli":
+            if backend.capabilities.stages_inputs_via_relay:
                 relays.extend(relay for relay in task.relay_inputs
                               if state.tasks[relay.from_task].completed_host == host.id and relay.target_rel_path)
             if relays:
@@ -803,7 +969,11 @@ class RemoteController:
                         src_path = f"{dep.completed_out_dir.rstrip('/')}/{relay.rel_path}"
                         stage_path = f"{inputs_dir}/{relay.target_rel_path}" if relay.target_rel_path else None
                         if dep.completed_host == host.id:
-                            self._relay_input(run_dir, host, src_path, host, stage_path, None, relay)
+                            cache = run_dir / "relay_cache" / relay.from_task / relay.rel_path
+                            if not backend.stage_local_input(
+                                src_path, stage_path, local_cache_path=cache, max_bytes=relay.max_bytes,
+                            ):
+                                raise RelayError("Could not stage the input.", reason="relay_stage_failed", retryable=True)
                             continue
                         cache_dir = f"{run_root}/relay_cache/{relay.from_task}"
                         dst_path = f"{cache_dir}/{relay.rel_path}"
@@ -827,13 +997,15 @@ class RemoteController:
                     )])
             options = dict(run_id=state.run_id, out_dir=assignment.out_dir,
                            attempt_dir=assignment.attempt_dir, gpu_ids=assignment.gpu_ids)
+            reply = None
             try:
                 for relay in task.relay_inputs:
                     dep = state.tasks[relay.from_task]
-                    if host.backend == "ssh_host" and dep.completed_host == host.id and relay.target_rel_path:
+                    if (not backend.capabilities.stages_inputs_via_relay
+                            and dep.completed_host == host.id and relay.target_rel_path):
                         src_path = f"{dep.completed_out_dir.rstrip('/')}/{relay.rel_path}"
                         stage_path = f"{inputs_dir}/{relay.target_rel_path}"
-                        if not self._transport_for(run_dir).stage_local_input(host, src_path, stage_path):
+                        if not backend.stage_local_input(src_path, stage_path):
                             raise ValidationError("Could not stage the same-host input.")
                 command = render_task_command(
                     task, host, dep_out_dirs=dep_dirs, inputs_dir=inputs_dir, **options,
@@ -850,31 +1022,47 @@ class RemoteController:
                                 SchedulerEvent(self.clock(), "relay_interrupted", task.id, host.id),
                             ])
                     break
-                ok, handle, reason = self._backend(run_dir, host).launch(
-                    task=task, rendered_cmd=command, **options,
-                )
+                submission_key = f"{state.run_id}:{task.id}:a{assignment.attempt}"
+                with _locked(run_dir):
+                    now = self.clock()
+                    event = mark_dispatch_submitting(state, assignment, now, submission_key=submission_key)
+                    self._persist(run_dir, cluster, state, [event])
+                try:
+                    ok, handle, reason = backend.launch(
+                        task=task, rendered_cmd=command, attempt=assignment.attempt,
+                        submission_key=submission_key, **options,
+                    )
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                    ok, handle, reason = False, None, redact_secrets(str(exc))
+                if not ok and not _confirmed_launch_failure(reason):
+                    reply = self._lookup_submission(backend, task.id, state.tasks[task.id].submitting_attempt)
             with _locked(run_dir):
                 state = _load_state(run_dir)
                 now = self.clock()
-                if ok:
-                    pgid = handle if type(handle) is int else None
-                    external_job_id = handle if isinstance(handle, str) and handle else None
-                    event = mark_dispatch_started(
-                        state, assignment, now, pgid=pgid, external_job_id=external_job_id,
+                if reply is not None:
+                    events = self._settle_submission(
+                        state, assignment, task, host, now, reply, missing_reason="launch_interrupted_not_found",
                     )
-                    record = {**assignment.to_dict(), "pgid": pgid}
-                    if external_job_id is not None:
-                        record["external_job_id"] = external_job_id
-                    dispatched.append(record)
+                elif ok:
+                    events = [mark_dispatch_started(
+                        state, assignment, now, pgid=handle if type(handle) is int else None,
+                        external_job_id=handle if isinstance(handle, str) and handle else None,
+                    )]
                 else:
-                    event = mark_dispatch_launch_failed(
+                    events = [mark_dispatch_launch_failed(
                         state, assignment, task, now, reason=(reason or "launch_failed")[:2048],
-                    )
-                cooldown = [] if ok else _start_gpu_cooldown(
-                    host, state.hosts[host.id], task.id, state.tasks[task.id].attempts[-1], now,
-                )
-                self._persist(run_dir, cluster, state,
-                              [event, *cooldown, *advance_dag_states(state, tasks, now)])
+                    )]
+                    events.extend(_start_gpu_cooldown(
+                        host, state.hosts[host.id], task.id, state.tasks[task.id].attempts[-1], now,
+                    ))
+                if events:
+                    attempt = state.tasks[task.id].active_attempt
+                    if attempt is not None:
+                        record = {**assignment.to_dict(), "pgid": attempt.pgid}
+                        if attempt.external_job_id is not None:
+                            record["external_job_id"] = attempt.external_job_id
+                        dispatched.append(record)
+                    self._persist(run_dir, cluster, state, [*events, *advance_dag_states(state, tasks, now)])
 
         return {
             "run_id": state.run_id, "terminal": is_run_terminal(state),
@@ -1080,7 +1268,7 @@ class RemoteController:
         while True:
             with _locked(directory):
                 state = _load_state(directory)
-                alive = _alive(_pid(directory))
+                alive = _controller_alive(directory, _pid(directory))
                 terminal = is_run_terminal(state)
                 batch = []
                 if events_path.exists():
@@ -1117,10 +1305,11 @@ class RemoteController:
             host = cluster.hosts.get(host_id)
             if host is None:
                 raise ValidationError(f"Unknown host: {host_id}")
-            if host.backend != "ssh_host":
+            backend = self._backend(directory, host)
+            if not backend.capabilities.supports_ssh_target:
                 raise ValidationError(f"Host {host_id!r} does not use SSH.")
             updated = replace(host, ssh_target=ssh_target, ssh_port=host.ssh_port if ssh_port is None else ssh_port)
-            self._backend(directory, host).close()
+            backend.close()
             cluster.hosts[host_id] = updated
             _write_cluster(directory, cluster)
             now = self.clock()
@@ -1140,7 +1329,7 @@ class RemoteController:
         with _locked(run_dir):
             summary = _read_json(run_dir / "summary.json")
             pid = _pid(run_dir)
-            return {**summary, "controller_pid": pid, "controller_alive": _alive(pid), "observed_at": self.clock()}
+            return {**summary, "controller_pid": pid, "controller_alive": _controller_alive(run_dir, pid), "observed_at": self.clock()}
 
     def run_loop(
         self, run_dir: Path, *, poll_interval_s: float = 20.0, max_ticks: int | None = None,
@@ -1153,7 +1342,7 @@ class RemoteController:
             raise ValidationError("The maximum tick count must be nonnegative.")
         run_dir = _existing_run(run_dir)
         received = None
-        registered = False
+        lease_fd = None
         previous = {}
         pid = os.getpid()
 
@@ -1165,46 +1354,82 @@ class RemoteController:
         def stopping():
             return received is not None or (run_dir / "stop.flag").exists()
 
+        def release_controller(cluster, state):
+            nonlocal lease_fd
+            try:
+                for host in cluster.hosts.values():
+                    self._backend(run_dir, host).close()
+            finally:
+                try:
+                    if _pid(run_dir) == pid:
+                        (run_dir / "controller.pid").unlink(missing_ok=True)
+                    metadata = _controller_metadata(run_dir)
+                    if metadata.get("pid") == pid:
+                        _write_json(run_dir / "controller.meta.json",
+                                    {key: metadata[key] for key in _OWNERSHIP_FIELDS if key in metadata})
+                finally:
+                    os.close(lease_fd)
+                    lease_fd = None
+                self._summary(run_dir, cluster, state)
+
         try:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 previous[sig] = signal.signal(sig, on_signal)
             with _locked(run_dir, "dispatch.lock"), _locked(run_dir):
                 cluster, _, state = _load_run(run_dir)
                 owner = _pid(run_dir)
-                if _alive(owner) and not (detached and owner in (pid, os.getppid())):
+                if _controller_alive(run_dir, owner) and not (detached and owner in (pid, os.getppid())):
                     raise ValidationError("A controller is already running.")
+                fd = os.open(run_dir / "controller.lock", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    os.close(fd)
+                    raise ValidationError("A controller is already running.") from exc
+                except OSError:
+                    os.close(fd)
+                    raise
+                lease_fd = fd
                 _write_json(run_dir / "controller.json",
                             {"poll_interval_s": float(poll_interval_s), "caffeinate": bool(caffeinate)})
-                _atomic_text(run_dir / "controller.pid", f"{pid}\n")
-                registered = True
+                _write_controller_owner(run_dir, pid, lock_backed=True)
                 self._summary(run_dir, cluster, state)
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                ticks = 0
-                terminal = is_run_terminal(state)
-                while not terminal and not stopping() and (max_ticks is None or ticks < max_ticks):
-                    if self.run_tick(run_dir, sync_pulls=False, pull_executor=pool)["terminal"]:
-                        break
-                    ticks += 1
-                    if max_ticks is not None and ticks >= max_ticks:
-                        break
-                    remaining = poll_interval_s
-                    while remaining > 0 and not stopping():
-                        duration = min(remaining, 0.5)
-                        self.sleeper(duration)
-                        remaining -= duration
+            ticks = 0
+
+            def can_continue():
+                return not stopping() and (max_ticks is None or ticks < max_ticks)
+
+            while True:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    terminal = is_run_terminal(state)
+                    while not terminal and can_continue():
+                        terminal = self.run_tick(run_dir, sync_pulls=False, pull_executor=pool)["terminal"]
+                        ticks += 1
+                        if terminal or not can_continue():
+                            break
+                        remaining = poll_interval_s
+                        while remaining > 0 and not stopping():
+                            duration = min(remaining, 0.5)
+                            self.sleeper(duration)
+                            remaining -= duration
+                # A concurrent add_tasks may have made the run active while pulls drained.
+                with _locked(run_dir, "dispatch.lock"), _locked(run_dir):
+                    cluster, _, state = _load_run(run_dir)
+                    if can_continue() and not is_run_terminal(state):
+                        continue
+                    release_controller(cluster, state)
+                    break
         finally:
             try:
-                if registered:
-                    try:
-                        with _locked(run_dir):
-                            cluster, _, _ = _load_run(run_dir)
-                        for host in cluster.hosts.values():
-                            self._backend(run_dir, host).close()
-                    finally:
-                        with _locked(run_dir):
-                            if _pid(run_dir) == pid:
-                                (run_dir / "controller.pid").unlink()
-                            self._summary(run_dir, cluster, _load_state(run_dir))
+                if lease_fd is not None:
+                    with _locked(run_dir, "dispatch.lock"), _locked(run_dir):
+                        try:
+                            cluster, _, state = _load_run(run_dir)
+                            release_controller(cluster, state)
+                        finally:
+                            if lease_fd is not None:
+                                os.close(lease_fd)
             finally:
                 self._interrupted = False
                 for sig, handler in previous.items():
@@ -1232,7 +1457,7 @@ class RemoteController:
         with _locked(run_dir, "dispatch.lock"):
             if resume:
                 with _locked(run_dir):
-                    if _alive(_pid(run_dir)):
+                    if _controller_alive(run_dir, _pid(run_dir)):
                         raise ValidationError("A controller is already running.")
                     cluster, _, _ = _load_run(run_dir)
                     (run_dir / "stop.flag").unlink(missing_ok=True)
@@ -1246,8 +1471,11 @@ class RemoteController:
             hosts = tick["host_gpu_summary"]
             with _locked(run_dir):
                 state = _load_state(run_dir)
-            progressed = any(runtime.state == "completed" or any(attempt.pgid or attempt.external_job_id for attempt in runtime.attempts)
-                             for runtime in state.tasks.values())
+            progressed = any(
+                runtime.state in ("completed", "submitting")
+                or any(attempt.pgid or attempt.external_job_id for attempt in runtime.attempts)
+                for runtime in state.tasks.values()
+            )
             healthy = any(host.get("ok") and host["preflight_ok"] and host["state"] == "ready"
                           for host in hosts.values())
             pid = None
@@ -1259,7 +1487,7 @@ class RemoteController:
                 with _locked(run_dir):
                     if not (run_dir / "stop.flag").exists():
                         pid = self._spawn(run_dir, poll_interval_s, caffeinate)
-                        _atomic_text(run_dir / "controller.pid", f"{pid}\n")
+                        _write_controller_owner(run_dir, pid, lock_backed=False)
                         cluster, _, state = _load_run(run_dir)
                         self._summary(run_dir, cluster, state)
             return {"ok": True, "run_id": tick["run_id"], "run_dir": str(run_dir),
@@ -1311,7 +1539,7 @@ class RemoteController:
                 )
                 summary = self._persist(run_dir, cluster, state, [event, *recovery])
                 affected = {
-                    task_id: attempt for task_id, _, attempt in _attempts_on(state, host_id)
+                    task_id: attempt for task_id, _, attempt in _attempts_on(state, host_id, include_submitting=True)
                     if preempt and (gpu is None or gpu in attempt.gpu_ids)
                 }
             if not affected:
@@ -1385,11 +1613,8 @@ class RemoteController:
             now = self.clock()
             events = advance_dag_states(state, {task.id: task for task in combined.tasks}, now)
             events.append(SchedulerEvent(now, "tasks_added", details={"task_ids": added}))
-            event_path = run_dir / "events.jsonl"
-            event_log = event_path.read_text(encoding="utf-8") if event_path.exists() else ""
-            _write_manifest(run_dir, combined)
-            _write_state(run_dir, state)
-            _atomic_text(event_path, event_log + _event_records(events))
+            _write_json_files(run_dir, [*_manifest_records(combined), *_state_records(state)])
+            _append_events(run_dir, events)
             summary = self._summary(run_dir, cluster, state)
             result = {"ok": True, "action": "add_tasks", "added_tasks": added}
             if not summary["controller_alive"]:
@@ -1411,7 +1636,7 @@ class RemoteController:
                     except OSError as exc:
                         result["warning"] = f"Tasks were added, but the controller could not restart: {exc}"
                     else:
-                        _atomic_text(run_dir / "controller.pid", f"{pid}\n")
+                        _write_controller_owner(run_dir, pid, lock_backed=False)
                         summary = self._summary(run_dir, cluster, state)
                 else:
                     result["hint"] = "The controller is stopped. Use start --resume to dispatch ready tasks."
@@ -1429,7 +1654,7 @@ class RemoteController:
                 if task_id is not None and task_id not in state.tasks:
                     raise ValidationError(f"Unknown task: {task_id}")
                 selected = {
-                    tid: runtime.active_attempt for tid, runtime in state.tasks.items()
+                    tid: runtime.leased_attempt for tid, runtime in state.tasks.items()
                     if runtime.state not in TERMINAL_TASK_STATES and (cancel_all or tid == task_id)
                 }
             kills = [PreemptAction(tid, a.attempt, a.host_id, a.pgid, a.gpu_ids, "operator_cancel",
@@ -1486,14 +1711,16 @@ class RemoteController:
             cluster, _, state = _load_run(run_dir)
             _atomic_text(run_dir / "stop.flag", "stop\n")
             pid = _pid(run_dir)
-            if _alive(pid):
+            if _controller_alive(run_dir, pid):
                 try:
                     os.kill(pid, signal.SIGTERM)
                 except ProcessLookupError:
-                    pass
+                    (run_dir / "controller.pid").unlink(missing_ok=True)
+            else:
+                (run_dir / "controller.pid").unlink(missing_ok=True)
             self._persist(run_dir, cluster, state, [SchedulerEvent(self.clock(), "stop_requested")])
         for _ in range(10):
-            if not _alive(pid) or _pid(run_dir) != pid:
+            if _pid(run_dir) != pid or not _controller_alive(run_dir, pid):
                 break
             self.sleeper(0.5)
         failed = set()
@@ -1504,7 +1731,7 @@ class RemoteController:
                     cluster, manifest, state = _load_run(run_dir)
                     actions = [PreemptAction(tid, a.attempt, host_id, a.pgid, a.gpu_ids, "operator_stop",
                                    external_job_id=a.external_job_id)
-                               for host_id in state.hosts for tid, _, a in _attempts_on(state, host_id)]
+                               for host_id in state.hosts for tid, _, a in _attempts_on(state, host_id, include_submitting=True)]
                 events, failed = self._kill(run_dir, cluster, actions)
                 with _locked(run_dir):
                     state = _load_state(run_dir)
@@ -1515,9 +1742,6 @@ class RemoteController:
                         runtime = state.tasks[action.task_id]
                         attempt = runtime.active_attempt
                         if attempt is None or attempt.attempt != action.attempt:
-                            continue
-                        if action.target is None:
-                            failed.add(action.task_id)
                             continue
                         attempt.state = runtime.state = "cancelled"
                         attempt.finished_at = now

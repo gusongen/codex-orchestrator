@@ -10,7 +10,6 @@ import time
 from collections.abc import Mapping
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .context_telemetry import (
@@ -20,7 +19,8 @@ from .context_telemetry import (
     chain_position_from_tags,
     evaluate_context_band,
     hash_user_input,
-    read_transcript_telemetry,
+    language_server_url,
+    read_conversation_telemetry,
     update_conversation_state,
 )
 from .profiles import default_profiles_path, load_profiles, resolve_context_handoff_config
@@ -54,14 +54,12 @@ def _resolve_is_root(cid: str, lookup: dict, environ: Mapping[str, str]) -> bool
     if not address or not token:
         return True
 
-    if "://" not in address:
-        address = "http://" + address
     try:
-        target = urlsplit(address)
-        if (target.scheme not in ("http", "https") or not target.hostname
-                or target.username is not None or "?" in address or "#" in address):
-            return True
-        origin = f"{target.scheme}://{target.netloc}"
+        address = language_server_url(environ)
+    except ValueError:
+        return True
+    origin = "/".join(address.split("/", 3)[:3])
+    try:
         now = time.time()
         until = lookup.get("ls_rpc_unavailable_until")
         if (lookup.get("ls_rpc_unavailable_address") == origin
@@ -246,15 +244,14 @@ def _pre_invocation(
         return {}
 
     epoch = assessment.checkpoint_epoch
-    if (effective_mode != "off" and state.get("post_handoff_turn_active") is True
-            and state.get("handed_off_epoch") == epoch):
+    if effective_mode != "off" and state.get("post_handoff_turn_active") is True:
         if not user_hash or user_hash == state.get("handed_off_turn_hash", ""):
             if state.get("post_handoff_reminded"):
                 return {}
             state["post_handoff_reminded"] = True
             return _inject(
                 "[codex-context-handoff:post_handoff] "
-                f"Handoff to {state['handed_off_to']} already succeeded. "
+                f"Handoff to {state.get('handed_off_to') or 'successor'} already succeeded. "
                 "Do not invoke any more mutating tools. Output the final handoff receipt now.",
                 hook_metadata=hook_metadata,
             )
@@ -368,7 +365,7 @@ def evaluate_context_hook(
         ):
             return {}
 
-        telemetry = read_transcript_telemetry(transcript_path)
+        telemetry = read_conversation_telemetry(transcript_path, cid, environ=environ)
         offline_child = telemetry.is_subagent or _payload_marks_child(payload, cid)
         assessment = evaluate_context_band(telemetry, cfg, model_hint=model_name) if telemetry.exists else None
         user_hash = hash_user_input(last_user)
@@ -380,10 +377,10 @@ def evaluate_context_hook(
         cache_keys = ("ls_rpc_unavailable_until", "ls_rpc_unavailable_address")
 
         def update(state):
+            if offline_child:
+                state["is_root"] = False
             if not isinstance(state.get("is_root"), bool):
-                if offline_child:
-                    state["is_root"] = False
-                elif needs_lookup:
+                if needs_lookup:
                     return None
                 else:
                     if "is_root" in lookup:
@@ -402,11 +399,17 @@ def evaluate_context_hook(
                     hook_metadata=cfg["hook_metadata"], suppress_handoff=suppress_handoff,
                     suppress_noise=suppress_noise,
                 )
+            handed_off_epoch = state.get("handed_off_epoch")
+            handed_off_active = state.get("handed_off") is True and (
+                handed_off_epoch is None or (assessment is not None and handed_off_epoch == assessment.checkpoint_epoch)
+            )
             if (
                 effective_mode == "auto"
                 and assessment is not None
                 and assessment.band in ("hard", "emergency")
-                and not state.get("handed_off")
+                and state.get("is_root") is True
+                and not state.get("pending_handoff")
+                and not handed_off_active
                 and can_handoff
                 and state.get("stop_nudged_epoch") != assessment.checkpoint_epoch
             ):

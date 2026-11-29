@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# codex-orchestrator v4.0.0
+# codex-orchestrator
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"

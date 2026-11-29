@@ -6,10 +6,10 @@
 
 **Dual-Brain Engineering, Research, Session Continuity & Multi-Server GPU Orchestration for Google Antigravity**
 
-[![Version](https://img.shields.io/badge/version-v4.3.0-3B82F6?style=flat-square)](./plugin.json)
+[![Version](https://img.shields.io/badge/version-v4.4.0-3B82F6?style=flat-square)](./plugin.json)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-10B981?style=flat-square)](#-requirements--installation)
 [![Components](https://img.shields.io/badge/skills-9%20%7C%20agents%202%20%7C%20hooks%203-0F172A?style=flat-square)](#-skills--agents)
-[![Conformance](https://img.shields.io/badge/tests-229%20passing-10B981?style=flat-square)](#-verification--conformance)
+[![Conformance](https://img.shields.io/badge/tests-342%20passing-10B981?style=flat-square)](#-verification--conformance)
 [![Spec](https://img.shields.io/badge/spec-SPEC.md-6366F1?style=flat-square)](./SPEC.md)
 
 [Architecture](#-architecture) · [Quick Start](#-quick-start) · [Skills & Agents](#-skills--agents) · [GPU Master Scheduler](#-multi-server-gpu-master-scheduler-dispatch) · [Session Handoff](#-context-hygiene--session-handoff-handoff) · [Verification](#-verification--conformance) · [Changelog](#-release-history)
@@ -20,7 +20,7 @@
 
 ## Overview
 
-**Codex Orchestrator** (`v4.3.0`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
+**Codex Orchestrator** (`v4.4.0`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
 
 - **Gemini** as **Principal Manager, Corpus Collector & Verifier** — owns specifications, objective artifact inspection, host-side Proof-of-Work, and synthesis.
 - **Local OpenAI Codex CLI** as **Staff Implementer, Independent Reviewer & Red-Team Analyst** — executes scoped patches in isolated worktrees, structured reviews, parallel DAG tasks, and blind critiques.
@@ -34,7 +34,7 @@ The [`bin/codex-orch`](./bin/codex-orch) command provides `run`, `parallel`, `di
 ---
 
 
-In v4.3.0, `implement` defaults to `gpt-6.2-sol high fast`, low verbosity, facts stdout, a 1200-second wall timeout, and a 24-command budget. `review`, `critique`, `research`, and `analyze` use `gpt-6.2-astra max default`, high verbosity, and a 1200-second wall timeout. `consult` uses `gpt-6.2-astra high fast` with a 300-second timeout, and `resume` inherits the prior model when available.
+In v4.4.0, `implement` defaults to `gpt-6.2-sol high ultrafast`, low verbosity, facts stdout, a 1200-second wall timeout, and a 24-command budget. `review` and `critique` use `gpt-6.2-astra max fast`, while `research` and `analyze` use `gpt-6.2-astra high fast`, all with high verbosity and an 1800-second wall timeout. Use `review --tree` for whole-repository review in Git and non-Git directories. `consult` uses `gpt-6.2-astra high fast` with a 300-second timeout, and `resume` inherits the prior model when available.
 
 Custom profiles can set `effort_by_mode`, `speed_by_mode`, `timeout_by_mode`, `max_cmds_by_mode`, and model-specific `max_speed`. Worker receipts and facts output report uncached input for resume decisions. The `context_handoff` defaults use 240K and 340K absolute caps with 45% and 65% ratios, and the read-noise threshold and rearm delta are both 8. [CLI reference](./skills/codex-orchestrator/references/cli-reference.md)
 
@@ -83,7 +83,7 @@ flowchart TD
 | Skill | Entrypoint | Purpose |
 | :--- | :--- | :--- |
 | **`/impl`** | [`skills/impl/SKILL.md`](./skills/impl/SKILL.md) | Spec-first scoped implementation via Codex CLI (`--worktree`, Proof-of-Work, optional `--tdd`) and independent verification. |
-| **`/review`** | [`skills/review/SKILL.md`](./skills/review/SKILL.md) | Single-pass structured review (`review-output-schema.json`) on uncommitted Git changes with severity-ranked findings. |
+| **`/review`** | [`skills/review/SKILL.md`](./skills/review/SKILL.md) | Single-pass structured review of uncommitted Git diffs or the whole repository with `--tree`, with severity-ranked findings (`review-output-schema.json`). |
 | **`/dag`** | [`skills/dag/SKILL.md`](./skills/dag/SKILL.md) | Parallel multi-module Codex workflow with shared contracts, auto-injected sibling ownership table, and `base_oid` patch custody. |
 | **`/dispatch`** | [`skills/dispatch/SKILL.md`](./skills/dispatch/SKILL.md) | Centralized dynamic multi-server GPU scheduler with work-stealing, DAG isolation, co-tenancy safety, live `add-tasks`, and artifact relay. |
 | **`/research`** | [`skills/research/SKILL.md`](./skills/research/SKILL.md) | 4-stage multi-model deep research with frozen source corpus, parallel structured citations, optional blind critique, and source spot-checks. |
@@ -220,7 +220,7 @@ agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 
 | Path | Role |
 | :--- | :--- |
-| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.3.0`) and brand icon |
+| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.4.0`) and brand icon |
 | [`SPEC.md`](./SPEC.md) | Formal behavioral specification (exit codes, patch custody, Proof-of-Work, TDD, handoff, and remote GPU scheduler) |
 | [`TODO.md`](./TODO.md) | Roadmap and milestone tracking |
 | [`hooks.json`](./hooks.json) | Root `PreToolUse` (`codex-delegate-guard`, `codex-read-guard`) and `PreInvocation` + `Stop` (`codex-context-handoff`) registrations |
@@ -236,6 +236,13 @@ agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 ---
 
 ## Release History
+
+- **`v4.4.0` — Architecture Hardening & Transaction Safety.** Whole-repository review, stricter patch custody and verification, bounded guard reads, durable handoff reconciliation, and remote dispatch recovery.
+- **`v4.3.0` — Full-Power Routing & Budget Telemetry.** Mode-specific model, effort, speed, and command budgets, uncached-input telemetry, and 240K/340K context watermark ceilings.
+- **`v4.2.0` — Batch Execution.** Protocol v1 batch adapters support submission, cancellation, cross-backend relays, and artifact receipts.
+- **`v4.1.1` — Maintenance release.**
+- **`v4.1.0` — Cross-Hop Control and CLI Integration.** The unified entrypoint, non-Git verification and review, and live dispatch controls shipped in this release.
+- **`v4.0.1` — Isolation and Transport Hardening.** Plugin data isolation, FUSE and shell transport fixes, and stricter handoff validation and guards shipped in this release.
 
 ### `v4.0.0` — Remote Multi-Server GPU/PPU Master Scheduler
 

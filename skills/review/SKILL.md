@@ -10,12 +10,13 @@ Run an independent structured QA review via `~/.gemini/config/plugins/codex-orch
 Execute strictly in order:
 
 1. **Snapshot Target Repo**:
-   * Run `git -C "<repo>" status --short` and `git -C "<repo>" diff --stat HEAD` via `run_command` to confirm the exact scope under review.
+   * For Git diff review, run `git -C "<repo>" status --short` and `git -C "<repo>" diff --stat HEAD` via `run_command` to confirm the scope.
 2. **Run Single-Pass Structured Review**:
    * Invoke directly via `run_command` (no wrapper subagent needed for single-turn review):
-     `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh review --dir "<repo>" --uncommitted --structured --timeout 1200 --out-dir /tmp/codex-orchestrator/review-$(date +%Y%m%d-%H%M%S) --prompt "Review all uncommitted changes thoroughly for correctness bugs, edge cases, backward-compatibility breaks, numerical/concurrency issues, and missing test coverage. Focus on any user-specified concerns."` `review` defaults to `gpt-6.2-astra max default`.
-   * Note: passing `--structured` and `--prompt` automatically routes `review` through read-only exec with a bounded Git status/diff snapshot so structured JSON output works in one pass.
-   * For non-Git review, use `review --dir "<directory>" --structured --prompt "<scope>"` and omit the Git snapshot and `--uncommitted`.
+     `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh review --dir "<repo>" --uncommitted --structured --timeout 1800 --out-dir /tmp/codex-orchestrator/review-$(date +%Y%m%d-%H%M%S) --prompt "Review all uncommitted changes thoroughly for correctness bugs, edge cases, backward-compatibility breaks, numerical/concurrency issues, and missing test coverage. Focus on any user-specified concerns."` `review` defaults to `gpt-6.2-astra max fast`.
+   * For an architectural review of the whole repository, including a clean checkout, use `--tree` in place of `--uncommitted` and ask for whole-repository findings in the prompt.
+   * `--structured` and `--prompt` route the review through read-only exec. Git diff reviews include a bounded status and diff snapshot.
+   * For non-Git review, use `review --dir "<directory>" --structured --prompt "<scope>"`. Add `--tree` when the scope is the whole directory.
 3. **Spot-Check & Fact-Check**:
    * Confirm `structured_valid: true` in `summary.json`. Read the receipt defined by `review-output-schema.json` in `last_message.md`, including P0–P3 `findings[]` and `unverified_areas[]`. Spot-check at least two cited `file:line` anchors directly with `read_file` when available.
 4. **Chinese Risk Brief**:

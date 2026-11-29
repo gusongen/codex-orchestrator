@@ -12,15 +12,16 @@ Every request contains `protocol_version` (the string `"1"`), `action`, `host_id
 | --- | --- | --- |
 | `preflight` | `rendered_cmd`, `timeout_s` | Verify adapter connectivity, configuration, and storage. Run the provided preflight command when it is non-empty. |
 | `probe` | `active_attempts`, `marker_checks`, `timeout_s` | Return optional `disk_free_gb`, `mount_error`, `warning`, `gpus`, `attempts`, and `existing_done_tasks` (task ID array). |
-| `submit` | `task_id`, `task_name`, `run_id`, `out_dir`, `attempt_dir`, `gpus` (requested count), `gpu_ids` (assigned indices), `rendered_cmd`, `task_env`, `done_markers`, `timeout_s` (task wall-clock limit or null), `allow_shell_errors` | Return a non-empty string `job_id` on success. |
+| `submit` | `task_id`, `task_name`, `run_id`, `out_dir`, `attempt_dir`, `gpus` (requested count), `gpu_ids` (assigned indices), `rendered_cmd`, `task_env`, `done_markers`, `timeout_s` (task wall-clock limit or null), `allow_shell_errors`, optional `attempt` (integer) and `submission_key` (string) | Return a non-empty string `job_id` on success. Persist the association with `submission_key` if the adapter supports `lookup`. |
+| `lookup` (optional) | `task_id`, `attempt`, `attempt_dir`, `submission_key`, `timeout_s` | Return `{"ok": true, "found": true, "job_id": "<job-id>"}` if the submission exists or `{"ok": true, "found": false, "job_id": null}` if it is known to be absent. |
 | `cancel` | `job_id`, `timeout_s` | Cancel the job identified by the exact string returned by submit. |
 | `pull` | `remote_out_dir`, `local_dest_dir`, `excludes`, `max_mb`, `timeout_s` | Populate the existing local staging directory with regular output files within the requested limit. The controller hashes and publishes them for immutable v2 receipts. |
 | `sync` | `local_dir`, `remote_dir`, `excludes`, `timeout_s` | Copy the local tree to the execution environment. |
-| `mirror` | `remote_out_dir`, `remote_mirror_dir`, `timeout_s` | Mirror the output directory in the execution environment. |
+| `mirror` | `remote_out_dir`, `remote_mirror_dir`, `timeout_s`, `excludes` | Mirror the output directory in the execution environment while honoring the exclusion list. |
 | `relay_pull` | `remote_src_path`, `local_cache_path`, `max_bytes` | Write one regular file to the local path within the byte limit. |
 | `relay_push` | `local_cache_path`, `remote_dst_path`, `stage_dst_path` | Upload the cached file and stage it at the additional path when that path is non-null. |
 
-For unimplemented relay actions, reply with `{"ok": false, "unsupported": true}`. The controller treats that failure as non-retryable. Configure adapters only from trusted inventory. Adapters run with the controller account's local permissions and own all provider-specific operations and credentials.
+The submission and mirror fields are additive in Protocol v1. Adapters without `lookup` support may return exit code `2` or reply with `{"ok": false, "unsupported": true}`. For unimplemented relay actions, reply with `{"ok": false, "unsupported": true}`. The controller treats that relay failure as non-retryable. Configure adapters only from trusted inventory. Adapters run with the controller account's local permissions and own all provider-specific operations and credentials.
 
 ## Probe observations
 

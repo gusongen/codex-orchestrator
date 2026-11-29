@@ -1,5 +1,16 @@
 # Codex Orchestrator — Backlog & TODO
 
+## Architecture Hardening & Transaction Safety (v4.4.0 — Shipped)
+
+- [x] Add whole-repository review and harden Git and non-Git custody, host verification, TDD GREEN, and guard payload handling.
+- [x] Make handoff creation recoverable across checkpoint epochs and scope dispatch discovery to the owning conversation or workspace.
+- [x] Reconcile interrupted dispatch submissions, retry unconfirmed cancellations, and coordinate controller liveness with lock and ownership metadata.
+
+## Full-Power Routing & Budget Telemetry (v4.3.0 — Shipped)
+
+- [x] Declare per-mode model, effort, speed, command budgets, and wall timeouts in the bundled profile.
+- [x] Report uncached input tokens, use them for resume warnings, and raise the soft and hard context watermark ceilings to 240K and 340K.
+
 ## Batch Execution (`v4.2.0` — Shipped)
 
 - [x] Implement the generic `batch_cli` Protocol v1 for submission, status, logs, cancellation, cross-backend relays, and artifact receipts.
@@ -55,7 +66,7 @@
 
 - [x] **Option 1 (Implemented in `v3.6.0`) — Context Watermark Hook (`PreInvocation` + `Stop`)**
   * Reads latest `input_tokens + cache_read_tokens` after the last `CHECKPOINT` from `transcriptPath` via zero-dependency `context_telemetry.py` + `hook_context_guard.py` (`timeout: 5s`, fail-open), sharing `$ANTIGRAVITY_APP_DATA_DIR/plugin_data/codex-orchestrator/handoff_state` with `handoff.sh`.
-  * Applies model-family `cpLimit` dual-constraint thresholds (`Soft = min(200K, 45%)`, `Hard = min(300K, 65%)`, `Emergency = 80%`) with `CODEX_HANDOFF_*` env overrides, single-shot per-epoch firing, and `continuationActive` + `fullyIdle` `Stop` guard (`auto` mode). Omits `systemMessage.metadata` by default to work around Antigravity `v2.35.1`'s `ScrubInternalFields` Go panic on `map<string, string>` metadata (`CODEX_HANDOFF_HOOK_METADATA=1` opt-in once fixed upstream).
+  * In `v3.6.0`, model-family `cpLimit` thresholds were `Soft = min(200K, 45%)`, `Hard = min(300K, 65%)`, and `Emergency = 80%`. `v4.3.0` raised the soft and hard token ceilings to 240K and 340K. The hook supports `CODEX_HANDOFF_*` overrides, fires once per band per epoch, and checks `continuationActive` and `fullyIdle` in the `Stop` hook in `auto` mode. It omits `systemMessage.metadata` by default to work around Antigravity `v2.35.1`'s `ScrubInternalFields` Go panic on `map<string, string>` metadata (`CODEX_HANDOFF_HOOK_METADATA=1` opt-in on compatible hosts).
 - [ ] **Option 2 (Backlog — Headless CLI / unattended pipelines) — External `agy` Auto-Compact Wrapper**
   * Wrap multi-stage headless pipelines to inspect transcript token usage between stages and run `agy --conversation <ID> -p "/compact <next stage instruction>"` automatically when over threshold.
 - [x] **Option 3 (Implemented in `v3.6.0`) — Automated Session Handoff (`/handoff` + `handoff.sh`)**

@@ -3,12 +3,12 @@ name: codex-orchestrator
 description: Orchestrate local OpenAI Codex CLI, isolated workers, native research and remote-runner, verified patches, and session handoff.
 ---
 
-# Codex Orchestrator (v4.1)
+# Codex Orchestrator (v4.4)
 
 ## Fold-First Routing
 
 1. **Tier 0 — Main loop**. Handle single-fact lookups, docs/config edits, and small fixes within the active guard limit. Use bounded `read_file` with `StartLine`/`EndLine` and at most 200 lines for edits or spot-checks.
-2. **Tier 1 — Direct Codex**. Use `scripts/run_codex.sh` for a single-pass `implement`, `consult`, `review --structured`, `research`, `critique`, or `analyze`. The unified `bin/codex-orch` entrypoint exposes `run`, `parallel`, `dispatch`, and `handoff`.
+2. **Tier 1 — Direct Codex**. Use `scripts/run_codex.sh` for a single-pass `implement`, `consult`, `review --structured`, `research`, `critique`, or `analyze`. Use `review --tree` for a whole-repository review. The unified `bin/codex-orch` entrypoint exposes `run`, `parallel`, `dispatch`, and `handoff`.
 3. **Tier 2 — Subagents and parallel work**.
    - Dispatch built-in `research` with `invoke_subagent(TypeName="research")` for read-only local code or doc audits across >= 3 files or any > 20 KB file with zero Codex invocations. Ask for exact evidence anchors. `/research` pairs Gemini corpus collection with Codex research.
    - Use `remote-runner` (prefer `Model="flash"`) for cross-host sync, Launch-Verify-Return, and remote probing or polling expected to take >= 2 turns.

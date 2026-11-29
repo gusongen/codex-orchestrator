@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import json
 import math
 import os
@@ -17,10 +18,16 @@ from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .context_telemetry import (
+    ConversationStateError,
+    evaluate_context_band,
+    language_server_url,
+    load_conversation_state,
+    read_conversation_telemetry,
+    resolve_model_tier_fallback,
     chain_position_from_tags,
     conversation_state_lock,
     save_conversation_state,
@@ -34,7 +41,7 @@ _SERVICE = "product.v1.ConversationService"
 _TIERS = ("pro", "flash", "flash_lite")
 _MIN_PACKET_BYTES = 400
 _MAX_PACKET_BYTES = 24576
-_SECTIONS = re.compile(r"^##[ \t]+(?:(\d+)\.[ \t]+)?[^\n]*", re.MULTILINE)
+_SECTIONS = re.compile(r"^ {0,3}##[ \t]+(?:(\d+)\.(?:[ \t]+|(?=\r?$)))?[^\n]*", re.MULTILINE)
 _COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _PATH_SUFFIX = re.compile(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$")
 _LOCAL_PATH = r"(?:file://(?=/)|~(?=/)|[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.-]+)?:)?/(?!/)"
@@ -42,8 +49,7 @@ _CJK_PUNCTUATION = "，。；：、（）【】《》“”‘’！？"
 _TRAILING_PUNCTUATION = _CJK_PUNCTUATION + ".,;:!)]\"'"
 _PATH_TEMPLATE = re.compile(r"\{[^{}]*,[^{}]*\}|[*?]|<[^<>]+>")
 _PATH_REFERENCE = re.compile(
-    r"\[[^\]\n]*\]\((?:<(" + _LOCAL_PATH + r"[^>\n]+)>|("
-    + _LOCAL_PATH + r"(?:[^()\n]|\([^()\n]*\))+))\)"
+    r"\[[^\]\n]*\]\((?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+))\)"
     r"|`([^`\n]+)`"
     r'|"(' + _LOCAL_PATH + r'[^"\n]+)"'
     r"|(?<![A-Za-z0-9_.:/\\~?=&%#@-])(" + _LOCAL_PATH
@@ -58,19 +64,28 @@ _COMMAND_ARGS = re.compile(r"\s-(?:-\S*|\w)|\s(?:[;&|<>]|\$\()|\s(?:/|~/)")
 _ARTIFACTS = ("summary.json", "parallel-summary.json", "verification.json",
               "changes.patch", "spec.md", "contract.md", "corpus")
 _ID = re.compile(r"[A-Za-z0-9_.-]+")
+_ATTEMPT_TAG = re.compile(r"attempt:[0-9a-f]{12}")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_RELATIVE_REFERENCE = re.compile(r"[^\s:;&#|$\\]+/[^\s:;&#|$\\]+")
+_DEFINITIVE_CREATE_ERRORS = (400, 401, 404, 405, 409, 413, 422, 429)
 _CONFLICT = re.compile(rb"^(?:<<<<<<< |>>>>>>> )", re.MULTILINE)
 
 
 class _PreflightError(ValueError):
-    pass
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
 
 
 class _ServiceUnavailable(Exception):
     pass
 
 
-class _CreateTimeout(_ServiceUnavailable):
+class _CreateTimeout(TimeoutError):
     pass
+
+
+_RPC_FAILURES = (HTTPException, OSError, ValueError, RecursionError, _ServiceUnavailable)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -85,7 +100,7 @@ class _Parser(argparse.ArgumentParser):
 
 def _secret_safe(text, environ):
     token = environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
-    if token:
+    if len(token) >= 8:
         text = text.replace(token, "[REDACTED]")
     return redact_secrets(text)
 
@@ -162,16 +177,38 @@ def _workspace_errors(workspace):
     return errors
 
 
+def _mask_fenced_code(text):
+    fence = ""
+    lines = []
+    for line in text.split("\n"):
+        marker = _FENCE.match(line)
+        if fence:
+            lines.append(" " * len(line))
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker and (marker[1].startswith("~") or "`" not in marker[2]):
+            fence = marker[1]
+            lines.append(" " * len(line))
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def _referenced_paths(text, workspaces=()):
-    local_roots = (Path.home(), *(Path(os.path.abspath(Path(root).expanduser())) for root in workspaces))
+    workspace_roots = tuple(Path(os.path.abspath(Path(root).expanduser())) for root in workspaces)
+    local_roots = (Path.home(), *workspace_roots)
     for match in _PATH_REFERENCE.finditer(text):
         angle, linked, backticked, quoted, bare = match.groups()
         reference = (angle or linked or backticked or quoted or bare).strip()
-        if not _PATH_START.match(reference):
-            continue
         if bare:
             reference = reference.rstrip(_TRAILING_PUNCTUATION)
         reference = _PATH_SUFFIX.sub("", reference)
+        if not _PATH_START.match(reference):
+            if (workspace_roots and (backticked or angle or linked) and not _PATH_TEMPLATE.search(reference)
+                    and _RELATIVE_REFERENCE.fullmatch(reference) and not reference.startswith(("/", "-"))):
+                candidates = [root / reference for root in workspace_roots]
+                yield next((path for path in candidates if path.exists()), candidates[0])
+            continue
         explicit_uri = reference.startswith("file://")
         host_path = _HOST_PATH.match(reference) if not explicit_uri else None
         if host_path:
@@ -233,16 +270,22 @@ def _validate_packet(packet_path, workspaces, environ):
 
     # Ignore headings and references embedded in comments when checking content.
     clean = _COMMENT.sub("", text)
-    headings = list(_SECTIONS.finditer(clean))
+    visible = _mask_fenced_code(clean)
+    headings = list(_SECTIONS.finditer(visible))
     sections = {}
+    section_links = {}
     for index, heading in enumerate(headings):
         number = heading.group(1)
+        if number == "9":
+            errors.append("Packet section 9 is reserved for the deterministic runtime snapshot")
         if number is None or len(number) != 1 or number not in "12345678":
             continue
         if number in sections:
             errors.append(f"Duplicate packet section {number}")
         end = headings[index + 1].start() if index + 1 < len(headings) else len(clean)
         sections[number] = clean[heading.end():end].strip()
+        if number in ("6", "7"):
+            section_links[number] = visible[heading.end():end]
 
     info["sections"] = sorted(int(number) for number in sections)
     for number in "12345678":
@@ -253,7 +296,7 @@ def _validate_packet(packet_path, workspaces, environ):
 
     if has_secret:
         return errors, info, text
-    references = sections.get("6", "") + "\n" + sections.get("7", "")
+    references = "\n".join(section_links.values())
     paths = sorted(set(_referenced_paths(references, workspaces)))
     info["referenced_paths"] = [str(path) for path in paths]
     for path in paths:
@@ -396,34 +439,106 @@ def _brain_dir(conversation_id, app_data_dir):
 def _dispatch_json(path):
     try:
         return _object(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
+
+
+def _dispatch_scope(entry, workspaces, conversation_id):
+    owner = entry.get("conversation_id")
+    workspace = entry.get("workspace_dir")
+    comparisons = []
+    if conversation_id and isinstance(owner, str) and owner:
+        comparisons.append(owner == conversation_id)
+    if workspaces and isinstance(workspace, str) and workspace:
+        try:
+            path = Path(workspace).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            comparisons.append(False)
+        else:
+            comparisons.append(any(path.is_relative_to(root) or root.is_relative_to(path) for root in workspaces))
+    return not comparisons or any(comparisons), any(comparisons)
+
+
+def _controller_alive(path, pid):
+    metadata_path = path / "controller.meta.json"
+    metadata = _dispatch_json(metadata_path)
+    lock_backed = metadata.get("lock_backed")
+    lock_held = False
+    try:
+        with (path / "controller.lock").open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_held = True
+            else:
+                if metadata_path.exists() and lock_backed is not False:
+                    return False
+    except OSError:
+        pass
+    if lock_backed is True and not lock_held:
+        return False
+    if pid is None:
+        return lock_held
+    recorded_start = metadata.get("process_start")
+    if recorded_start and (lock_backed is False or metadata.get("pid") == pid):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            process_start = stat.rsplit(") ", 1)[1].split()[19]
+        except (OSError, IndexError):
+            pass
+        else:
+            if process_start != recorded_start:
+                return False
+    if lock_held:
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
 
 
 def collect_dispatch_runs_snapshot(
     *, dispatch_run_dirs: Sequence[str | Path] = (), app_data_dir: str | Path = "",
     environ: Mapping[str, str] | None = None, max_entries: int = 8,
+    workspaces=(), conversation_id="", registry_errors: list[str] | None = None,
 ) -> list[dict]:
     env = os.environ if environ is None else environ
     entries = {}
+    scoped = {}
+    workspace_paths = tuple(Path(path).expanduser().resolve() for path in workspaces)
     if app_data_dir:
         env = {**env, "ANTIGRAVITY_APP_DATA_DIR": os.fspath(app_data_dir)}
     if any(env.get(key, "").strip() for key in (
         "CODEX_ORCH_PLUGIN_DATA", "PLUGIN_DATA", "ANTIGRAVITY_APP_DATA_DIR",
     )):
-        registry = _dispatch_json(plugin_data_dir(env) / "dispatch_runs.json")
-        for entry in _object(registry.get("runs")).values():
+        runs_by_id = {}
+        try:
+            registry = json.loads((plugin_data_dir(env) / "dispatch_runs.json").read_text(encoding="utf-8"))
+            if not isinstance(registry, dict) or not isinstance(registry.get("runs", {}), dict):
+                raise ValueError("Dispatch registry is not a runs object")
+            runs_by_id = registry.get("runs", {})
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, RecursionError) as exc:
+            if registry_errors is not None:
+                registry_errors.append(f"Cannot read dispatch registry ({type(exc).__name__})")
+        for entry in runs_by_id.values():
             if isinstance(entry, dict) and isinstance(entry.get("run_dir"), str) and entry["run_dir"]:
                 try:
                     path = Path(entry["run_dir"]).expanduser().resolve()
                 except (OSError, RuntimeError, ValueError):
                     continue
                 entries[path] = entry
+                scoped[path] = _dispatch_scope(entry, workspace_paths, conversation_id)
     explicit = {Path(path).expanduser().resolve() for path in dispatch_run_dirs}
-    candidates = explicit | {path for path, entry in entries.items() if not entry.get("terminal")}
+    candidates = explicit | {path for path, entry in entries.items()
+                             if scoped[path][0] and not entry.get("terminal")}
     runs = []
     for path in candidates:
-        if not path.is_dir():
+        if path not in explicit and not path.is_dir():
             continue
         entry = entries.get(path, {})
         summary_path = path / "summary.json"
@@ -431,7 +546,8 @@ def collect_dispatch_runs_snapshot(
         if not summary:
             summary_path = path / "state.json"
             summary = _dispatch_json(summary_path)
-        if not summary and not summary_path.is_file() and not (path / "summary.json").is_file():
+        if (path not in explicit and not summary and not summary_path.is_file()
+                and not (path / "summary.json").is_file()):
             continue
         counts = {key: value for key, value in _object(summary.get("task_counts")).items()
                   if type(value) is int and value >= 0}
@@ -450,17 +566,8 @@ def collect_dispatch_runs_snapshot(
                 pid = int((path / "controller.pid").read_text(encoding="utf-8").strip())
             except (OSError, ValueError):
                 pass
-        alive = False
-        if type(pid) is int and pid > 1:
-            try:
-                os.kill(pid, 0)
-                alive = True
-            except PermissionError:
-                alive = True
-            except (OSError, OverflowError):
-                pass
-        else:
-            pid = None
+        pid = pid if type(pid) is int and pid > 1 else None
+        alive = _controller_alive(path, pid)
         hosts = {}
         for host_id, host in _object(summary.get("host_gpu_summary", summary.get("hosts"))).items():
             if isinstance(host, dict):
@@ -478,13 +585,23 @@ def collect_dispatch_runs_snapshot(
             except OSError:
                 updated = 0
         run_id = summary.get("run_id", entry.get("run_id"))
-        runs.append(dict(
+        run = dict(
             run_id=run_id if isinstance(run_id, str) else path.name, run_dir=str(path),
             controller_pid=pid, controller_alive=alive, terminal=bool(terminal),
             task_counts=counts, hosts=hosts, updated_at=updated,
-        ))
-    runs.sort(key=lambda run: (run["terminal"], -run["updated_at"], run["run_id"], run["run_dir"]))
-    return _safe_data(runs[:max(0, max_entries)], env)
+        )
+        priority = (not scoped.get(path, (True, False))[1], run["terminal"],
+                    -run["updated_at"], run["run_id"], run["run_dir"])
+        runs.append((priority, path in explicit, run))
+    runs.sort(key=lambda entry: entry[0])
+    remaining = max(0, max_entries - sum(pinned for _, pinned, _ in runs))
+    discovered = 0
+    selected = []
+    for _, pinned, run in runs:
+        if pinned or discovered < remaining:
+            selected.append(run)
+            discovered += not pinned
+    return _safe_data(selected, env)
 
 
 def collect_runtime_snapshot(
@@ -499,14 +616,18 @@ def collect_runtime_snapshot(
     conversation_artifacts = all_docs[:15]
     if len(all_docs) > 15:
         conversation_artifacts.append(f"... ({len(all_docs) - 15} more conversation artifacts truncated)")
+    registry_errors = []
     snapshot = {
         "workspaces": [_workspace_snapshot(path) for path in workspace_paths],
         "artifact_dirs": [_artifact_snapshot(path) for path in artifact_paths],
         "conversation_artifacts": conversation_artifacts,
         "dispatch_runs": collect_dispatch_runs_snapshot(
             dispatch_run_dirs=dispatch_run_dirs, app_data_dir=app_data_dir, environ=environ,
+            workspaces=workspace_paths, conversation_id=conversation_id, registry_errors=registry_errors,
         ),
     }
+    if registry_errors:
+        snapshot["dispatch_registry_error"] = registry_errors[0]
     return _safe_data(snapshot, os.environ if environ is None else environ)
 
 
@@ -563,18 +684,19 @@ def _rpc(method, payload, environ):
     token = environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
     if not address or not token:
         raise _ServiceUnavailable("Language Server address or credentials are missing")
-    if "://" not in address:
-        address = "http://" + address
-    target = urlsplit(address)
-    if (target.scheme not in ("http", "https") or not target.hostname or
-            target.username is not None or target.query or target.fragment):
-        raise ValueError("Invalid Language Server address")
-    request = Request(
-        f"{address}/{_SERVICE}/{method}", method="POST",
-        data=_json(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
-                 "x-antigravity-csrf-token": token},
-    )
+    try:
+        address = language_server_url(environ)
+        request = Request(
+            f"{address}/{_SERVICE}/{method}", method="POST",
+            data=_json(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+                     "x-antigravity-csrf-token": token},
+        )
+        if "\r" in token or "\n" in token:
+            raise ValueError("Invalid Language Server credentials")
+        token.encode("latin-1")
+    except (ValueError, RecursionError) as exc:
+        raise _PreflightError(str(exc)) from None
     try:
         with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=10) as response:
             data = json.load(response)
@@ -601,6 +723,8 @@ def _rpc(method, payload, environ):
 
 
 def _conversation(response):
+    if not isinstance(response, dict):
+        raise ValueError("Invalid ConversationService response")
     conversation = response.get("conversationMetadata", response.get("conversation", response))
     if not isinstance(conversation, dict) or not conversation:
         raise ValueError("Invalid ConversationService conversation")
@@ -628,32 +752,47 @@ def _successor_id(conversation, cid, environ, *, fallback=None):
     return None
 
 
+def _attempt_tag_valid(value):
+    return isinstance(value, str) and bool(_ATTEMPT_TAG.fullmatch(value))
+
+
+def _conversation_tags(conversation):
+    meta_tags = _object(conversation.get("metadata")).get("tags")
+    return conversation.get("tags") if meta_tags is None else meta_tags
+
+
 def _reconcile_create(attempt_tag, cid, environ):
-    if not isinstance(attempt_tag, str) or not re.fullmatch(r"attempt:[0-9a-f]{12}", attempt_tag):
+    if not _attempt_tag_valid(attempt_tag):
         return None
     try:
         result = _rpc("ListConversations", {
             "tags": [attempt_tag], "pageSize": 5, "includeArchived": True,
         }, environ)
-    except (HTTPException, OSError, ValueError, RecursionError, _ServiceUnavailable):
+    except _RPC_FAILURES:
         return None
-    conversations = result.get("conversations")
+    conversations = _object(result).get("conversations")
+    matches = set()
     if isinstance(conversations, list):
         for row in conversations:
             try:
-                conversation = _conversation(_object(row))
-            except ValueError:
+                conversation = _conversation(row)
+                new_id = _successor_id(conversation, cid, environ)
+                if not new_id:
+                    continue
+                tags = _conversation_tags(conversation)
+                if tags is None:
+                    full = _conversation(_rpc("GetConversation", {"conversationId": new_id}, environ))
+                    if (full.get("conversationId") or full.get("id") or new_id) != new_id:
+                        continue
+                    tags = _conversation_tags(full)
+                if isinstance(tags, list) and attempt_tag in tags:
+                    matches.add(new_id)
+            except _RPC_FAILURES:
                 continue
-            tags = _object(conversation.get("metadata")).get("tags", conversation.get("tags"))
-            if tags is not None and (not isinstance(tags, list) or attempt_tag not in tags):
-                continue
-            new_id = _successor_id(conversation, cid, environ)
-            if new_id:
-                return new_id
-    return None
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
-def _commit_handoff(cid, state, new_id, *, epoch, chain, hop, is_root, created_at, environ, resume_mode="pause"):
+def _commit_handoff(cid, state, new_id, *, epoch, chain, hop, is_root, created_at):
     state.update(conversation_id=cid, handed_off=True, handed_off_epoch=epoch,
                  handed_off_to=new_id, chain_id=chain, hop_index=hop - 1,
                  post_handoff_turn_active=True,
@@ -662,8 +801,9 @@ def _commit_handoff(cid, state, new_id, *, epoch, chain, hop, is_root, created_a
     state.pop("pending_handoff", None)
     if is_root is not None:
         state["is_root"] = is_root
-    save_conversation_state(cid, _safe_data(state, environ), environ=environ)
 
+
+def _seed_successor(new_id, chain, hop, resume_mode, environ):
     def seed_successor(successor):
         successor.update(conversation_id=new_id, is_root=True, chain_id=chain, hop_index=hop)
         if resume_mode == "auto":
@@ -671,8 +811,9 @@ def _commit_handoff(cid, state, new_id, *, epoch, chain, hop, is_root, created_a
 
     try:
         update_conversation_state(new_id, seed_successor, environ=environ)
-    except OSError:
-        pass
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _app_data_dir(environ):
@@ -699,14 +840,19 @@ def _settings(args, environ):
 
 def _inspect(args, environ):
     from .context_hook import _effective_mode, _resolve_is_root
-    from .context_telemetry import (evaluate_context_band, load_conversation_state,
-                                    read_transcript_telemetry)
-
     cid = args.conversation_id or environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
     cfg = _settings(args, environ)
-    telemetry = read_transcript_telemetry(_transcript_path(args.transcript, cid, environ) or None)
+    telemetry = read_conversation_telemetry(
+        _transcript_path(args.transcript, cid, environ) or None, cid if _safe_id(cid) else "",
+        environ=environ, write_cursor=False,
+    )
     assessment = evaluate_context_band(telemetry, cfg, model_hint=args.model)
-    state = load_conversation_state(cid, environ=environ, create=False) if cid else {}
+    corruption = {}
+    try:
+        state = load_conversation_state(cid, environ=environ, create=False, strict=True) if _safe_id(cid) else {}
+    except ConversationStateError:
+        state = {}
+        corruption["state_corrupt"] = True
     resolved_state = dict(state)
     if not isinstance(resolved_state.get("is_root"), bool) and telemetry.is_subagent:
         resolved_state["is_root"] = False
@@ -729,6 +875,7 @@ def _inspect(args, environ):
             "invoked_subagents": list(telemetry.invoked_subagents),
         },
         "state": {key: resolved_state[key] for key in state_keys if key in resolved_state},
+        **corruption,
     }
 
 
@@ -749,10 +896,55 @@ def _output_dir(requested, chain, hop, *, cid="", environ=None):
     return Path(tempfile.mkdtemp(prefix=f"hop-{hop:02d}-", dir=parent)).resolve()
 
 
-def _create(args, environ, packet_text, cid):
-    from .context_telemetry import (evaluate_context_band, load_conversation_state,
-                                    read_transcript_telemetry, resolve_model_tier_fallback)
+def _load_handoff_state(cid, environ):
+    try:
+        return load_conversation_state(cid, environ=environ, strict=True)
+    except ConversationStateError as exc:
+        raise _PreflightError(str(exc)) from exc
 
+
+def _change_pending(cid, attempt_tag, environ, change):
+    with conversation_state_lock(cid, environ=environ):
+        state = _load_handoff_state(cid, environ)
+        if _object(state.get("pending_handoff")).get("attempt_tag") != attempt_tag:
+            return False
+        change(state)
+        save_conversation_state(cid, state, environ=environ)
+        return True
+
+
+def _rollback_pending(cid, attempt_tag, environ):
+    if cid:
+        return _change_pending(cid, attempt_tag, environ, lambda state: state.pop("pending_handoff"))
+    return True
+
+
+def _seed_result(new_id, chain, hop, resume_mode, environ):
+    seeded = _seed_successor(new_id, chain, hop, resume_mode, environ)
+    result = {"successor_state_seeded": seeded}
+    if not seeded:
+        result["warning"] = "The successor was created, but its local handoff state could not be seeded."
+    return result
+
+
+def _resolve_prior_handoff(cid, pending, environ):
+    attempt_tag = pending.get("attempt_tag")
+    found = _reconcile_create(attempt_tag, cid, environ)
+    chain, hop = pending.get("chain_id"), pending.get("hop_index")
+    if found and _safe_id(chain) and type(hop) is int and hop > 1:
+        committed = _change_pending(cid, attempt_tag, environ, lambda state: _commit_handoff(
+            cid, state, found, epoch=pending.get("epoch"), chain=chain, hop=hop,
+            is_root=state.get("is_root"), created_at=pending.get("created_at"),
+        ))
+        details = _seed_result(found, chain, hop, pending.get("resume_mode", "pause"), environ) if committed else {}
+        raise _PreflightError(f"A prior handoff attempt already created successor {found}", **details)
+    raise _PreflightError(
+        "A prior handoff attempt has an unknown outcome. Verify existing conversations or pass --force.",
+        attempt_tag=attempt_tag,
+    )
+
+
+def _create(args, environ, packet_text, cid):
     cfg = _settings(args, environ)
     available = bool(environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip() and
                      environ.get("ANTIGRAVITY_CSRF_TOKEN"))
@@ -768,163 +960,188 @@ def _create(args, environ, packet_text, cid):
         raise _PreflightError("Conversation ID or output directory contains a secret")
 
     transcript = _transcript_path(args.transcript, cid, environ)
-    telemetry = read_transcript_telemetry(transcript or None)
-    state = load_conversation_state(cid, environ=environ) if cid else {}
-    if (state.get("handed_off") is True and state.get("handed_off_epoch") == telemetry.checkpoint_epoch
-            and not args.force):
-        raise _PreflightError("A handoff already exists for this checkpoint epoch")
-    pending = _object(state.get("pending_handoff"))
-    if pending.get("epoch") == telemetry.checkpoint_epoch and not args.force:
-        found = None if args.dry_run else _reconcile_create(pending.get("attempt_tag"), cid, environ)
-        if found:
-            _commit_handoff(
-                cid, state, found, epoch=telemetry.checkpoint_epoch, chain=pending["chain_id"],
-                hop=pending["hop_index"], is_root=state.get("is_root"),
-                created_at=pending["created_at"], environ=environ, resume_mode=pending.get("resume_mode", "pause"),
-            )
-            raise _PreflightError(f"A prior handoff attempt already created successor {found}")
-        raise _PreflightError(
-            "A prior handoff attempt for this checkpoint epoch has an unknown outcome; "
-            "verify existing conversations or pass --force"
-        )
-
-    source = {}
-    unavailable = ""
-    if not args.dry_run:
-        try:
-            source = _conversation(_rpc("GetConversation", {"conversationId": cid}, environ))
-        except _ServiceUnavailable as exc:
-            unavailable = str(exc)
-    metadata = _object(source.get("metadata"))
-    root_id = metadata.get("rootConversationId", source.get("rootConversationId"))
-    parent_id = metadata.get("parentConversationId", source.get("parentConversationId"))
-    is_root = (not parent_id and
-               (not root_id or root_id == cid)) if source else state.get("is_root")
-    if is_root is False and not args.allow_child:
-        raise _PreflightError("Child conversations require --allow-child")
-    chain, prev_hop = _chain_position(cid, source, state)
-    hop = prev_hop + 1
-    if hop > max_hops:
-        raise _PreflightError(f"Next hop {hop} exceeds the maximum of {max_hops}")
-    if not _safe_id(chain) or (len(token) >= 8 and token in chain):
-        raise _PreflightError("Invalid or sensitive chain ID")
-
-    out = _output_dir(args.out_dir, chain, hop, cid=cid, environ=environ)
-    packet_path = out / f"handoff-hop-{hop:02d}.md"
-    manifest_path = out / "handoff-manifest.json"
-    receipt_path = out / "handoff-receipt.json"
-    prompt_path = out / "handoff-bootstrap.txt"
-    annotations = _object(source.get("annotations"))
-    title = normalize_handoff_title(args.title or annotations.get("title") or
-                                   _object(source.get("state")).get("summary") or "", hop)
-    explicit = args.model.strip()
-    model = (explicit if explicit.lower() != "auto" else "") or cfg["model_override"] or telemetry.active_model or "pro"
-    snapshot = collect_runtime_snapshot(
-        workspaces=args.workspace, artifact_dirs=args.artifact_dir, conversation_id=cid,
-        app_data_dir=_app_data_dir(environ), dispatch_run_dirs=args.dispatch_run_dir, environ=environ,
-    )
-    assessment = evaluate_context_band(telemetry, cfg, model_hint=model)
-    manifest = {
-        "chain_id": chain, "hop_index": hop, "max_hops": max_hops, "resume_mode": args.resume_mode,
-        "source_conversation_id": cid, "source_transcript_path": transcript,
-        "checkpoint_epoch": telemetry.checkpoint_epoch, "title": title, "model_requested": model,
-        "packet_path": str(packet_path), "manifest_path": str(manifest_path),
-        "runtime_snapshot": snapshot, "assessment": assessment.to_dict(),
-    }
-    _write(packet_path, _secret_safe(packet_text.rstrip(), environ) +
-           "\n\n## 9. Deterministic Runtime Snapshot\n\n```json\n" + _json(snapshot) + "```\n")
-    _write(manifest_path, _json(_safe_data(manifest, environ)))
-    prompt = _secret_safe(build_bootstrap_prompt(
-        packet_path=packet_path, manifest_path=manifest_path, prev_conversation_id=cid,
-        prev_transcript_path=transcript, chain_id=chain, hop_index=hop, max_hops=max_hops,
-        resume_mode=args.resume_mode,
-        has_git_workspace=any(w.get("is_git_repo") for w in snapshot["workspaces"]),
-    ), environ)
-    receipt = dict(manifest, receipt_path=str(receipt_path), model_used=model, model_fallback_applied=False)
-    if args.dry_run:
-        _write(prompt_path, prompt + "\n")
-        receipt.update(status="dry_run", exit_code=0, fallback_prompt_path=str(prompt_path))
-        _write(receipt_path, _json(_safe_data(receipt, environ)))
-        return receipt
-
+    telemetry = read_conversation_telemetry(transcript or None, cid, environ=environ)
+    state = {}
+    prior = {}
     attempt_tag = f"attempt:{uuid.uuid4().hex[:12]}"
-    tags = ["codex-handoff", f"chain:{chain}", f"hop:{hop}", f"from:{cid[:8]}"]
-    if args.resume_mode == "auto":
-        tags.append("handoff-mode:auto")
-    tags.append(attempt_tag)
-    payload = {
-        "title": title, "model": model, "tags": tags,
-        "prompt": [{"text": prompt}],
+    epoch = telemetry.checkpoint_epoch
+    reservation = {
+        "attempt_tag": attempt_tag, "phase": "preparing", "epoch": epoch,
+        "created_at": datetime.now(timezone.utc).isoformat(), "resume_mode": args.resume_mode,
     }
-    project_id = metadata.get("projectId", source.get("projectId")) or environ.get("ANTIGRAVITY_PROJECT_ID")
-    environment_id = metadata.get("environmentId", source.get("environmentId"))
-    if project_id:
-        payload["projectId"] = project_id
-    if environment_id:
-        payload["environmentId"] = environment_id
+    if cid:
+        with conversation_state_lock(cid, environ=environ):
+            state = _load_handoff_state(cid, environ)
+            pending = _object(state.get("pending_handoff"))
+            if _attempt_tag_valid(pending.get("attempt_tag")) and not args.force:
+                prior = pending.copy()
+            else:
+                handed_off_epoch = state.get("handed_off_epoch")
+                if (state.get("handed_off") is True and handed_off_epoch in (None, epoch)
+                        and not args.force):
+                    raise _PreflightError("A handoff already exists for this checkpoint epoch")
+                state["pending_handoff"] = reservation
+                save_conversation_state(cid, state, environ=environ)
+    if prior:
+        _resolve_prior_handoff(cid, prior, environ)
 
-    attempt_recorded = False
+    sending = False
     try:
-        if unavailable:
-            raise _ServiceUnavailable(unavailable)
-        state["pending_handoff"] = {
-            "epoch": telemetry.checkpoint_epoch, "chain_id": chain, "hop_index": hop,
-            "attempt_tag": attempt_tag, "created_at": datetime.now(timezone.utc).isoformat(),
-            "resume_mode": args.resume_mode,
+        source = {}
+        unavailable = ""
+        if not args.dry_run:
+            try:
+                source = _conversation(_rpc("GetConversation", {"conversationId": cid}, environ))
+            except _ServiceUnavailable as exc:
+                unavailable = str(exc)
+        metadata = _object(source.get("metadata"))
+        root_id = metadata.get("rootConversationId", source.get("rootConversationId"))
+        parent_id = metadata.get("parentConversationId", source.get("parentConversationId"))
+        is_root = (not parent_id and
+                   (not root_id or root_id == cid)) if source else state.get("is_root")
+        if (is_root is False or telemetry.is_subagent) and not args.allow_child:
+            raise _PreflightError("Child conversations require --allow-child")
+        chain, prev_hop = _chain_position(cid, source, state)
+        hop = prev_hop + 1
+        if hop > max_hops:
+            raise _PreflightError(f"Next hop {hop} exceeds the maximum of {max_hops}")
+        if not _safe_id(chain) or (len(token) >= 8 and token in chain):
+            raise _PreflightError("Invalid or sensitive chain ID")
+
+        out = _output_dir(args.out_dir, chain, hop, cid=cid, environ=environ)
+        packet_path = out / f"handoff-hop-{hop:02d}.md"
+        manifest_path = out / "handoff-manifest.json"
+        receipt_path = out / "handoff-receipt.json"
+        prompt_path = out / "handoff-bootstrap.txt"
+        annotations = _object(source.get("annotations"))
+        title = normalize_handoff_title(args.title or annotations.get("title") or
+                                       _object(source.get("state")).get("summary") or "", hop)
+        explicit = args.model.strip()
+        model = (explicit if explicit.lower() != "auto" else "") or cfg["model_override"] or telemetry.active_model or "pro"
+        snapshot = collect_runtime_snapshot(
+            workspaces=args.workspace, artifact_dirs=args.artifact_dir, conversation_id=cid,
+            app_data_dir=_app_data_dir(environ), dispatch_run_dirs=args.dispatch_run_dir, environ=environ,
+        )
+        assessment = evaluate_context_band(telemetry, cfg, model_hint=model)
+        manifest = {
+            "chain_id": chain, "hop_index": hop, "max_hops": max_hops, "resume_mode": args.resume_mode,
+            "source_conversation_id": cid, "source_transcript_path": transcript,
+            "checkpoint_epoch": telemetry.checkpoint_epoch, "title": title, "model_requested": model,
+            "packet_path": str(packet_path), "manifest_path": str(manifest_path),
+            "runtime_snapshot": snapshot, "assessment": assessment.to_dict(),
         }
-        save_conversation_state(cid, state, environ=environ)
-        attempt_recorded = True
+        _write(packet_path, _secret_safe(packet_text.rstrip(), environ) +
+               "\n\n## 9. Deterministic Runtime Snapshot\n\n```json\n" + _json(snapshot) + "```\n")
+        _write(manifest_path, _json(_safe_data(manifest, environ)))
+        prompt = _secret_safe(build_bootstrap_prompt(
+            packet_path=packet_path, manifest_path=manifest_path, prev_conversation_id=cid,
+            prev_transcript_path=transcript, chain_id=chain, hop_index=hop, max_hops=max_hops,
+            resume_mode=args.resume_mode,
+            has_git_workspace=any(w.get("is_git_repo") for w in snapshot["workspaces"]),
+        ), environ)
+        receipt = dict(manifest, receipt_path=str(receipt_path), model_used=model, model_fallback_applied=False)
+
+        def write_receipt():
+            _write(receipt_path, _json(_safe_data(receipt, environ)))
+            return receipt
+
+        def fallback_receipt(status, exit_code, **details):
+            _write(prompt_path, prompt + "\n")
+            receipt.update(status=status, exit_code=exit_code, fallback_prompt_path=str(prompt_path), **details)
+            return write_receipt()
+
+        if args.dry_run:
+            return fallback_receipt("dry_run", 0)
+        if unavailable:
+            return fallback_receipt("ls_api_unreachable", 7, error=unavailable)
+
+        tags = ["codex-handoff", f"chain:{chain}", f"hop:{hop}", f"from:{cid[:8]}"]
+        if args.resume_mode == "auto":
+            tags.append("handoff-mode:auto")
+        tags.append(attempt_tag)
+        payload = {
+            "title": title, "model": model, "tags": tags,
+            "prompt": [{"text": prompt}],
+        }
+        project_id = metadata.get("projectId", source.get("projectId")) or environ.get("ANTIGRAVITY_PROJECT_ID")
+        environment_id = metadata.get("environmentId", source.get("environmentId"))
+        if project_id:
+            payload["projectId"] = project_id
+        if environment_id:
+            payload["environmentId"] = environment_id
+
+        sending_state = {**reservation, "phase": "sending", "chain_id": chain, "hop_index": hop}
+        if not _change_pending(cid, attempt_tag, environ, lambda state: state.update(pending_handoff=sending_state)):
+            raise _PreflightError("The handoff reservation changed before CreateConversation")
+        sending = True
+    finally:
+        if not sending:
+            _rollback_pending(cid, attempt_tag, environ)
+
+    def send():
         try:
-            response = _rpc("CreateConversation", _safe_data(payload, environ), environ)
+            return _rpc("CreateConversation", _safe_data(payload, environ), environ)
         except HTTPError as exc:
             if exc.code not in (400, 422) or model in _TIERS:
                 raise
             payload["model"] = resolve_model_tier_fallback(model, cfg)
             receipt.update(model_used=payload["model"], model_fallback_applied=True)
-            response = _rpc("CreateConversation", _safe_data(payload, environ), environ)
-        new_id = _successor_id(_conversation(response), cid, environ, fallback=response.get("conversationId"))
+            return _rpc("CreateConversation", _safe_data(payload, environ), environ)
+
+    def unknown_outcome(**details):
+        receipt.update(status="create_outcome_unknown", exit_code=7, reconciliation_required=True,
+                       attempt_tag=attempt_tag, **details)
+        return write_receipt()
+
+    create_error = None
+    try:
+        response = send()
+        conversation = _conversation(response)
+        new_id = _successor_id(conversation, cid, environ, fallback=response.get("conversationId"))
         if not new_id:
             raise ValueError("CreateConversation returned no valid successor ID")
-    except _CreateTimeout:
+    except _ServiceUnavailable as exc:
+        if not _rollback_pending(cid, attempt_tag, environ):
+            raise _PreflightError("The handoff reservation changed. Check for an active attempt before retrying.")
+        return fallback_receipt("ls_api_unreachable", 7, error=str(exc))
+    except _PreflightError:
+        _rollback_pending(cid, attempt_tag, environ)
+        raise
+    except _RPC_FAILURES as exc:
+        if isinstance(exc, HTTPError) and (exc.code in _DEFINITIVE_CREATE_ERRORS or 300 <= exc.code < 400):
+            _rollback_pending(cid, attempt_tag, environ)
+            raise
+        create_error = exc
+
+    if create_error is not None:
         new_id = _reconcile_create(attempt_tag, cid, environ)
         if not new_id:
-            receipt.update(
-                status="create_outcome_unknown", exit_code=7, reconciliation_required=True,
-                attempt_tag=attempt_tag,
-                error="CreateConversation timed out. Check ListConversations for this attempt tag before retrying.",
+            return unknown_outcome(
+                error="CreateConversation returned no confirmed outcome. Check existing conversations before retrying."
             )
-            _write(receipt_path, _json(_safe_data(receipt, environ)))
-            return receipt
-        receipt["reconciled_after_timeout"] = True
-    except _ServiceUnavailable as exc:
-        if attempt_recorded:
-            state.pop("pending_handoff")
-            save_conversation_state(cid, state, environ=environ)
-        _write(prompt_path, prompt + "\n")
-        receipt.update(status="ls_api_unreachable", exit_code=7, error=str(exc),
-                       fallback_prompt_path=str(prompt_path))
-        _write(receipt_path, _json(_safe_data(receipt, environ)))
-        return receipt
-    except (HTTPError, ValueError):
-        if attempt_recorded:
-            state.pop("pending_handoff")
-            save_conversation_state(cid, state, environ=environ)
-        raise
+        receipt["reconciled_after_create_error"] = True
+        if isinstance(create_error, TimeoutError) or (
+            isinstance(create_error, HTTPError) and create_error.code in (408, 504)
+        ):
+            receipt["reconciled_after_timeout"] = True
 
     receipt.update(status="ok", exit_code=0, new_conversation_id=new_id,
                    created_at=datetime.now(timezone.utc).isoformat())
-    receipt_text = _json(_safe_data(receipt, environ))
     try:
-        try:
-            _write(receipt_path, receipt_text)
-        finally:
-            _commit_handoff(
-                cid, state, new_id, epoch=telemetry.checkpoint_epoch, chain=chain,
-                hop=hop, is_root=is_root, created_at=receipt["created_at"], environ=environ,
-                resume_mode=args.resume_mode,
-            )
+        committed = _change_pending(cid, attempt_tag, environ, lambda state: _commit_handoff(
+            cid, state, new_id, epoch=epoch, chain=chain, hop=hop, is_root=is_root,
+            created_at=receipt["created_at"],
+        ))
+    except (OSError, _PreflightError) as exc:
+        return unknown_outcome(error=f"Successor created but source state could not be saved: {exc}")
+    if not committed:
+        return unknown_outcome(error="Successor created but the handoff reservation changed before commit.")
+
+    receipt.update(_seed_result(new_id, chain, hop, args.resume_mode, environ))
+    try:
+        write_receipt()
         chain_dir = ensure_private_dir(ensure_private_dir(_HANDOFFS) / chain)
-        _write(chain_dir / "latest.json", receipt_text)
+        _write(chain_dir / "latest.json", _json(_safe_data(receipt, environ)))
     except OSError as exc:
         receipt.update(status="error", exit_code=1, error=f"Successor created but local persistence failed: {exc}")
 
@@ -944,23 +1161,14 @@ def _create(args, environ, packet_text, cid):
     for update in updates:
         try:
             _rpc("UpdateConversation", _safe_data(update, environ), environ)
-        except (OSError, ValueError, _ServiceUnavailable):
+        except _RPC_FAILURES:
             continue
     return receipt
 
 
 def _run_create(args, environ, packet_text):
     cid = args.conversation_id or environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
-    if args.dry_run or not cid:
-        return _create(args, environ, packet_text, cid)
-
-    if not _safe_id(cid):
-        raise _PreflightError("Invalid source conversation ID")
-    token = environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
-    if len(token) >= 8 and token in cid:
-        raise _PreflightError("Conversation ID contains a secret")
-    with conversation_state_lock(cid, environ=environ):
-        return _create(args, environ, packet_text, cid)
+    return _create(args, environ, packet_text, cid)
 
 
 def _parser():
@@ -1004,7 +1212,7 @@ def main(argv=None) -> int:
             else:
                 result = _run_create(args, environ, packet_text)
     except _PreflightError as exc:
-        result = {"status": "preflight_failed", "exit_code": 2, "error": str(exc)}
+        result = {"status": "preflight_failed", "exit_code": 2, "error": str(exc), **exc.details}
     except Exception as exc:
         result = {"status": "error", "exit_code": 1, "error": f"{type(exc).__name__}: {exc}"}
     print(_json(_safe_data(result, environ)), end="")

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import compact_stdout, env, non_git, schema_check, supervisor
+from . import compact_stdout, env, non_git, schema_check, supervisor, verify
 from . import __version__
 
 
@@ -33,7 +33,8 @@ USAGE = f"""run_codex.sh v{__version__}
 Usage:
   run_codex.sh consult   --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [options]
   run_codex.sh implement --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [options]
-  run_codex.sh review    --dir <DIR> [--uncommitted | --base <BRANCH> | --commit <SHA>] [--spec <FILE> | --prompt <TEXT>] [options]
+  run_codex.sh review    --dir <DIR> [--uncommitted | --base <BRANCH> | --commit <SHA> | --tree]
+                         [--spec <FILE> | --prompt <TEXT>] [options]
   run_codex.sh resume    --dir <DIR> (--id <SESSION_ID> | --last) (--spec <FILE> | --prompt <TEXT>) [--sandbox read-only|workspace-write] [options]
   run_codex.sh research  --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [options]
   run_codex.sh critique  --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [options]
@@ -74,9 +75,9 @@ Common options:
   --out-dir <DIR>          Artifact directory (default: /tmp/codex-orchestrator/<mode>-<ts>-<pid>)
   -h, --help               Show this help message
 
-Review uses read-only exec for non-Git directories or with a prompt, schema,
-image, or positive command budget. Otherwise it uses native Git review with
---uncommitted as the default target.
+Review uses read-only exec for --tree, non-Git directories, or with a prompt,
+schema, image, or positive command budget. Otherwise it uses native Git review
+with --uncommitted as the default target.
 Resume uses a read-only sandbox by default. Writable resume inherits prior
 writable directories when --add-dir is omitted and a prior summary is available.
 
@@ -87,6 +88,7 @@ Host proof-of-work options (implement):
   --verify-cmd <COMMAND> | --verify-preset <NAME>
                            Verify without a shell (in place for non-Git workspaces)
   --verify-timeout <SEC>   Verification timeout (default: 120)
+  --verify-isolate-home    Use a temporary home for host verification
   --tdd                    Require a valid Git HEAD and independent RED and GREEN verification
   --tdd-test-dir <DIR>     Overlay repo-relative test files before RED
   --tdd-test-path <GLOB>   Protect matching tests (repeatable)
@@ -169,6 +171,7 @@ class Options:
     verify_cmd: str | None = None
     verify_preset: str | None = None
     verify_timeout: int | None = None
+    verify_isolate_home: bool = False
     tdd: bool = False
     tdd_test_dir: str | None = None
     tdd_test_path: list[str] = field(default_factory=list)
@@ -199,8 +202,10 @@ VALUE_FLAGS = frozenset("""
     tdd-test-path
 """.split())
 BOOL_FLAGS = frozenset("""
-    fast ephemeral worktree keep-worktree structured no-clarity-footer web-search last tdd tdd-from-working-tree tdd-allow-skips
+    fast ephemeral worktree keep-worktree structured no-clarity-footer web-search last verify-isolate-home
+    tdd tdd-from-working-tree tdd-allow-skips
 """.split())
+VALUELESS_REVIEW_TARGETS = {"uncommitted", "tree"}
 REPEATABLE = {"config", "add-dir", "image", "allowed-path", "protected-path", "tdd-test-path"}
 CHOICE_FLAGS = {
     "mcp_choice": ("--no-mcp", "--with-mcp"),
@@ -260,10 +265,10 @@ def parse_args(argv):
                 raise UsageError(f"{first} and {second} are mutually exclusive")
             setattr(options, choice, flag)
             continue
-        if name not in VALUE_FLAGS and name != "uncommitted":
+        if name not in VALUE_FLAGS and name not in VALUELESS_REVIEW_TARGETS:
             raise UsageError(f"unknown option '{flag}'", show_usage=True)
 
-        value = "" if name == "uncommitted" else next(args, None)
+        value = "" if name in VALUELESS_REVIEW_TARGETS else next(args, None)
         if name == "invocation-id" and not value:
             raise UsageError("--invocation-id requires a non-empty ID")
         if value is None:
@@ -289,9 +294,9 @@ def parse_args(argv):
                 value = int(value)
             except ValueError as error:
                 raise UsageError(f"{flag} integer is too large") from error
-        if name in ("base", "commit", "uncommitted"):
-            if options.review_target and options.review_target != ("uncommitted" if name == "uncommitted" else ""):
-                raise UsageError("--uncommitted, --base, and --commit are mutually exclusive")
+        if name in VALUELESS_REVIEW_TARGETS or name in ("base", "commit"):
+            if options.review_target and not (options.review_target == name and name in VALUELESS_REVIEW_TARGETS):
+                raise UsageError("--uncommitted, --base, --commit, and --tree are mutually exclusive")
             options.review_target, options.review_arg = name, value
         elif name in REPEATABLE:
             if name == "image":
@@ -490,13 +495,7 @@ class HostPolicy:
     repo: Path
     base_oid: str | None
     cwd_rel: str
-    source: str
-    timeout: int
-    verify_argv: list[str]
-    verify_source: str
-    cli_allowed: list[str]
-    contract_allowed: list[str]
-    protected: list[str]
+    plan: verify.HostVerificationPlan
     isolated: bool
 
 
@@ -505,7 +504,7 @@ def preflight_host(options, target, is_git, out, *, mode_timeout):
                    or options.tdd_from_working_tree or options.tdd_allow_skips)
     explicit = (options.contract is not None or options.allowed_path or options.protected_path
                 or options.verify_cmd is not None or options.verify_preset is not None
-                or options.verify_timeout is not None or options.tdd or tdd_options)
+                or options.verify_timeout is not None or options.verify_isolate_home or options.tdd or tdd_options)
     requires_head = options.worktree or options.tdd or tdd_options
     head = None
     if is_git and (options.mode == "implement" or requires_head):
@@ -516,8 +515,6 @@ def preflight_host(options, target, is_git, out, *, mode_timeout):
         if explicit:
             raise UsageError("host verification and path policy options require implement")
         return None
-    from . import verify
-
     base_oid, repo = None, target
     if head is not None:
         if head.returncode:
@@ -546,45 +543,32 @@ def preflight_host(options, target, is_git, out, *, mode_timeout):
         if not Path(options.tdd_test_dir).is_dir() or not os.access(options.tdd_test_dir, os.R_OK | os.X_OK):
             raise UsageError(f"--tdd-test-dir is not an accessible directory: {options.tdd_test_dir}")
 
-    if base_oid is None and options.contract is None:
-        if options.verify_preset is not None:
-            raise UsageError("--verify-preset requires an explicit --contract in a non-Git workspace")
-        contract, source = {}, "none"
-    else:
-        contract, source = verify.load_trusted_contract(repo, base_oid, contract_path=options.contract)
-    cli_allowed = options.allowed_path
-    contract_allowed = contract.get("allowed_paths", [])
-    protected = list(dict.fromkeys([*contract.get("protected_paths", []), *options.protected_path]))
-    verify.validate_path_globs(cli_allowed, "--allowed-path")
-    verify.validate_path_globs(options.protected_path, "--protected-path")
+    if base_oid is None and options.contract is None and options.verify_preset is not None:
+        raise UsageError("--verify-preset requires an explicit --contract in a non-Git workspace")
+    plan = verify.resolve_host_verification_plan(
+        repo, base_oid, contract_path=options.contract, verify_cmd=options.verify_cmd,
+        verify_preset=options.verify_preset, verify_timeout_s=options.verify_timeout or 120,
+        extra_allowed=options.allowed_path, extra_protected=options.protected_path,
+        isolate_home=options.verify_isolate_home or verify.verify_isolate_home_from_env(),
+    )
     verify.validate_path_globs(options.tdd_test_path, "--tdd-test-path")
-    limit = contract.get("max_timeout_s")
-    timeout = options.verify_timeout or 120
-    if limit is not None:
-        if options.timeout is not None and options.timeout > limit:
-            raise UsageError(f"--timeout {options.timeout} exceeds contract max_timeout_s {limit}")
-        timeout = min(timeout, limit)
-        if options.timeout is None:
-            options.timeout = min(mode_timeout or limit, limit)
-        elif options.timeout == 0:
-            options.timeout = limit
-
-    argv, verify_source = [], source
-    if options.verify_cmd is not None or options.verify_preset is not None:
-        argv, verify_source = verify.resolve_verify_argv(
-            contract, verify_cmd=options.verify_cmd, verify_preset=options.verify_preset,
+    try:
+        options.timeout = verify.clamp_worker_timeout(
+            options.timeout, mode_timeout=mode_timeout, max_timeout_s=plan.max_timeout_s,
         )
+    except ValueError as exc:
+        raise UsageError(str(exc)) from exc
 
     if base_oid is None:
-        return HostPolicy(repo, None, ".", source, timeout, argv, verify_source,
-                          cli_allowed, contract_allowed, protected, False)
+        return HostPolicy(repo, None, ".", plan, False)
 
     isolated = options.worktree or options.tdd
-    if not isolated and contract.get("dirty_policy") == "fail":
-        dirty = git_checked(repo, "status", "--porcelain", "--untracked-files=all")
+    if not isolated and plan.dirty_policy == "fail":
+        dirty = git_checked(repo, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
         if dirty:
             raise UsageError("host verification requires a clean checkout; use --worktree for isolation")
-    if not (argv or cli_allowed or contract_allowed or protected or options.tdd or options.worktree):
+    if not (plan.verify_argv or plan.extra_allowed or plan.contract_allowed or plan.protected_paths
+            or options.tdd or options.worktree):
         return None
     if not isolated:
         try:
@@ -596,8 +580,7 @@ def preflight_host(options, target, is_git, out, *, mode_timeout):
             tracked = git_checked(repo, "--literal-pathspecs", "ls-files", "-z", "--", out_rel.as_posix())
             # A candidate captured in place would include the runner's own artifacts.
             isolated = bool(ignored.returncode or tracked)
-    return HostPolicy(repo, base_oid, target.relative_to(repo).as_posix(), source, timeout,
-                      argv, verify_source, cli_allowed, contract_allowed, protected, isolated)
+    return HostPolicy(repo, base_oid, target.relative_to(repo).as_posix(), plan, isolated)
 
 
 @dataclass
@@ -620,6 +603,8 @@ class Run:
 def preflight(options):
     from . import profiles
 
+    if options.review_target and options.mode != "review":
+        raise UsageError("review target options --uncommitted, --base, --commit, and --tree require review")
     if not Path(options.dir).is_dir() or not options.dir or not os.access(options.dir, os.X_OK):
         raise UsageError(f"target directory does not exist: {options.dir}")
     target = Path(os.path.realpath(options.dir))
@@ -687,10 +672,12 @@ def preflight(options):
         is_git = False
     if options.mode == "review":
         options.review_target = options.review_target or "uncommitted"
-        if not is_git and options.review_target != "uncommitted":
+        if not is_git and options.review_target in ("base", "commit"):
             raise UsageError("--base and --commit require a Git repository")
         custom = options.schema or options.spec or options.prompt or options.image or options.max_cmds
-        options.review_engine = "read-only-exec" if custom or not is_git else "native-review"
+        options.review_engine = (
+            "read-only-exec" if custom or not is_git or options.review_target == "tree" else "native-review"
+        )
     if options.max_cmds is None:
         options.max_cmds = profiles.default_max_cmds(config, mode=options.mode, review_engine=options.review_engine)
 
@@ -866,6 +853,7 @@ def review_prompt(run):
         header = f"# Code Review Target\n\nReview the workspace files in place.\nFile inventory: {inventory}\n"
         return (header + precedence).encode("utf-8")
     target, arg = run.options.review_target, run.options.review_arg
+    snapshot_dir = run.target
     if target == "uncommitted":
         unborn = git(run.target, "rev-parse", "--verify", "HEAD").returncode != 0
         if unborn:
@@ -875,6 +863,16 @@ def review_prompt(run):
             instructions = "Inspect with `git status --short` and `git diff HEAD`.\n"
             commands = [("diff", "--stat", "HEAD")]
         description = "Review uncommitted changes.\n"
+    elif target == "tree":
+        snapshot_dir = Path(os.fsdecode(git_checked(run.target, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
+        description = "Review the entire repository working tree in place.\n"
+        instructions = (
+            "Inspect tracked and non-ignored workspace files directly (for example via git ls-files "
+            "and git status --short); do not restrict the review to uncommitted diffs.\n"
+        )
+        if snapshot_dir != run.target:
+            instructions += f"Run repository-wide inspection from {shell_quote(str(snapshot_dir))}.\n"
+        commands = [("ls-files", "--cached", "--others", "--exclude-standard")]
     elif target == "base":
         ref = f"{arg}...HEAD"
         description = f"Review the diff against base branch {arg}.\n"
@@ -887,12 +885,19 @@ def review_prompt(run):
     snapshot = []
     for command in [("status", "--short"), *commands]:
         child_env = dict(os.environ, GIT_OPTIONAL_LOCKS="0") if command[0] == "status" else None
+        limit = 40 if target == "tree" and command[0] == "status" else 80
         with subprocess.Popen(
-            ["git", "-C", str(run.target), *command], stdout=subprocess.PIPE,
+            ["git", "-C", str(snapshot_dir), *command], stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, env=child_env,
         ) as child:
+            if command[0] == "ls-files":
+                # Git lists untracked paths before cached paths in this command.
+                # Keep the tail so many untracked files cannot hide the tracked sample.
+                tail = deque(child.stdout, maxlen=limit - len(snapshot))
+                snapshot.extend(b"    " + line.removesuffix(b"\n") + b"\n" for line in tail)
+                continue
             for line in child.stdout:
-                if len(snapshot) < 80:
+                if len(snapshot) < limit:
                     snapshot.append(b"    " + line.removesuffix(b"\n") + b"\n")
     header = "# Code Review Target\n\n" + description + instructions + "\nCompact Git snapshot\n\n"
     return os.fsencode(header) + b"".join(snapshot) + precedence.encode("utf-8")
@@ -980,7 +985,7 @@ def codex_command(run, attempt, target):
         toml_roots = json.dumps(roots, ensure_ascii=False).replace("\x7f", "\\u007f")
         configs.append(f"sandbox_workspace_write.writable_roots={toml_roots}")
     if not opts.web_search:
-        configs.append('web_search="disabled"')
+        configs.extend(('web_search="disabled"', "features.apps=false"))
     if run.verbosity != "inherit":
         configs.append(f'model_verbosity="{run.verbosity}"')
     for config in [*configs, *opts.config]:
@@ -1055,26 +1060,23 @@ class ProofOfWork:
         if run.options.tdd:
             self.tdd = {"base_oid": self.host.base_oid, "red_ok": False, "green_ok": False,
                         "verification_json": str(attempt.file("verification.json"))}
-        self.metadata = {"contract_source": self.host.source, "base_oid": self.host.base_oid}
+        self.metadata = {"contract_source": self.host.plan.contract_source, "base_oid": self.host.base_oid}
 
     def verify_tree(self, *, base_oid, patches, tree, artifact):
-        from . import verify
-
+        plan = self.host.plan
         return verify.run_host_verification(
             self.host.repo, base_oid=base_oid, patches=patches, expected_tree_oid=tree,
-            verify_argv=self.host.verify_argv, out_path=self.attempt.file(artifact),
-            worktrees_parent=self.parent, cwd_rel=self.host.cwd_rel, timeout_s=self.host.timeout,
-            policy_source=self.host.verify_source,
+            verify_argv=plan.verify_argv, out_path=self.attempt.file(artifact),
+            worktrees_parent=self.parent, cwd_rel=self.host.cwd_rel, timeout_s=plan.verify_timeout_s,
+            policy_source=plan.verify_source, isolate_home=plan.isolate_home,
             test_snapshot_tree=self.tdd.get("test_snapshot_tree") if self.tdd else None,
         )
 
     def prepare(self):
-        from . import verify
-
         opts, host = self.run.options, self.host
         if host.base_oid is None:
             self.before = non_git.snapshot(self.run.target, self.run.out.resolve())
-            return self.run.target, host.protected
+            return self.run.target, host.plan.protected_paths
 
         self.parent = Path(tempfile.mkdtemp(prefix="codex_orch_worktrees_", dir="/tmp"))
         anchor, protected = host.base_oid, []
@@ -1107,9 +1109,8 @@ class ProofOfWork:
         return self.run.target, protected
 
     def finish(self, *, worker_succeeded=True):
-        from . import verify
-
         host, opts = self.host, self.run.options
+        plan = host.plan
         root = self.worker or host.repo
         base = host.base_oid
         if self.tdd is not None:
@@ -1132,24 +1133,19 @@ class ProofOfWork:
         else:
             self.metadata["patch"] = export
 
-        # CLI restrictions further constrain a trusted contract allowlist.
         snapshot = self.tdd or {}
-        policy = verify.check_path_policies(
-            export["changed_files"], allowed_paths=host.contract_allowed or host.cli_allowed,
-            protected_paths=[*host.protected, *snapshot.get("protected_test_globs", ())],
+        policy = verify.check_scoped_path_policies(
+            export["changed_files"], contract_allowed=plan.contract_allowed, extra_allowed=plan.extra_allowed,
+            protected_paths=[*plan.protected_paths, *snapshot.get("protected_test_globs", ())],
             exact_protected_paths=snapshot.get("protected_test_exact", ()),
         )
-        if host.contract_allowed and host.cli_allowed:
-            cli_policy = verify.check_path_policies(export["changed_files"], allowed_paths=host.cli_allowed)
-            policy["allowed_violations"] = sorted(set(policy["allowed_violations"] + cli_policy["allowed_violations"]))
-            policy["ok"] = policy["ok"] and cli_policy["ok"]
         self.metadata["path_policy"] = policy
-        if base is None and host.verify_argv and worker_succeeded:
+        if base is None and plan.verify_argv and worker_succeeded:
             self.verification = verify.run_non_git_verification(
-                root, snapshot_digest=expected, verify_argv=host.verify_argv,
-                out_path=self.attempt.file("verification.json"), timeout_s=host.timeout,
-                policy_source=host.verify_source, protected_violations=policy["protected_violations"],
-                allowed_violations=policy["allowed_violations"],
+                root, snapshot_digest=expected, verify_argv=plan.verify_argv,
+                out_path=self.attempt.file("verification.json"), timeout_s=plan.verify_timeout_s,
+                policy_source=plan.verify_source, protected_violations=policy["protected_violations"],
+                allowed_violations=policy["allowed_violations"], isolate_home=plan.isolate_home,
             )
         if not policy["ok"]:
             status = "protected_path_violation" if policy["protected_violations"] or self.tdd else "scope_violation"
@@ -1164,7 +1160,7 @@ class ProofOfWork:
                 raise RuntimeError("the combined patch did not reconstruct the implementation tree")
             self.tdd["patch_file"] = export["patch_file"]
             self.metadata["patch"] = export
-        if not host.verify_argv:
+        if not plan.verify_argv:
             return "ok", 0
 
         artifact = "verification-green.json" if self.tdd is not None else "verification.json"
@@ -1209,6 +1205,7 @@ class ProofOfWork:
             print(f"Error: {self.verification['error']}", file=sys.stderr)
         if self.verification is not None:
             path = self.attempt.file("verification.json")
+            self.verification.update(verify.verification_trust_metadata(self.host.plan.isolate_home))
             self.verification["verification_json"] = str(path)
             write_json(path, self.verification)
             self.metadata["verification"] = self.verification
@@ -1462,7 +1459,7 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
         "structured": opts.structured, "structured_valid": structured_valid, "schema_file": opts.schema or "",
         "web_search": opts.web_search, "images": opts.image, "ephemeral": opts.ephemeral,
         "worktree": opts.worktree or bool(run.host and run.host.isolated),
-        "review_engine": opts.review_engine, "add_dirs": opts.add_dir,
+        "review_engine": opts.review_engine, "review_target": opts.review_target, "add_dirs": opts.add_dir,
         "modified_files": modified, "max_cmds": opts.max_cmds,
         "budget_exceeded": opts.max_cmds > 0 and commands > opts.max_cmds,
         "budget_utilization": commands / opts.max_cmds if opts.max_cmds else None,

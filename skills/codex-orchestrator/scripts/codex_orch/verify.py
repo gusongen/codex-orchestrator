@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
@@ -30,7 +31,7 @@ _GIT_REPO_ENV = frozenset({
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
     "GIT_QUARANTINE_PATH",
 })
-_CREDENTIAL_KEY = re.compile(r"(?:^|_)(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS?)(?:_|$)")
+_CREDENTIAL_KEY = re.compile(r"(?:^|_)(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS?)(?:_|$)", re.IGNORECASE)
 _TAIL_BYTES = 32768
 _TAIL_CHARS = 8000
 
@@ -40,7 +41,7 @@ _COLLECTION_ERROR = re.compile(
     r"|Failed to import test module:", re.IGNORECASE
 )
 _UNITTEST_COLLECTED = re.compile(r"(?m)^\s*Ran (\d+) tests?\b")
-_UNITTEST_SUMMARY = re.compile(r"(?m)^\s*(?:OK|FAILED)(?: \(([^()\n]*)\))?\s*$")
+_UNITTEST_SUMMARY = re.compile(r"(?m)^\s*(OK|FAILED)(?: \(([^()\n]*)\))?\s*$")
 _PYTEST_COLLECTED = re.compile(r"\bcollected (\d+) items?\b")
 _PYTEST_COUNTS = re.compile(
     r"\b(\d+) (passed|failed|skipped|errors?|xfailed|xpassed|deselected)\b"
@@ -199,6 +200,40 @@ def check_path_policies(
     }
 
 
+def check_scoped_path_policies(
+    changed_files: Sequence[str],
+    *,
+    contract_allowed: Sequence[str] = (),
+    extra_allowed: Sequence[str] = (),
+    protected_paths: Sequence[str] = (),
+    exact_protected_paths: Sequence[str] = (),
+) -> dict:
+    policy = check_path_policies(
+        changed_files, allowed_paths=contract_allowed or extra_allowed,
+        protected_paths=protected_paths, exact_protected_paths=exact_protected_paths,
+    )
+    if contract_allowed and extra_allowed and contract_allowed != extra_allowed:
+        extra = check_path_policies(changed_files, allowed_paths=extra_allowed)
+        policy["allowed_violations"] = sorted(set(policy["allowed_violations"] + extra["allowed_violations"]))
+        policy["ok"] = policy["ok"] and extra["ok"]
+    return policy
+
+
+def _check_dirty_submodules(worktree: Path, *, index: Path) -> None:
+    dirty = []
+    for entry in _git(worktree, "ls-files", "-s", "-z", index=index).stdout.split(b"\0"):
+        if not entry.startswith(b"160000 "):
+            continue
+        rel_path = os.fsdecode(entry.partition(b"\t")[2])
+        submodule = worktree / rel_path
+        if (submodule / ".git").exists() and _git(
+            submodule, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none",
+        ).stdout:
+            dirty.append(rel_path)
+    if dirty:
+        raise ValueError(f"worker worktree contains dirty initialized submodule(s): {', '.join(dirty)}")
+
+
 def snapshot_worktree_tree(worktree: Path) -> str:
     if _git(worktree, "ls-files", "-u").stdout:
         raise ValueError("worker index contains unmerged entries")
@@ -217,6 +252,7 @@ def snapshot_worktree_tree(worktree: Path) -> str:
             index.unlink()
             _git(worktree, "read-tree", staged_tree, index=index)
         _git(worktree, "add", "-A", "--", ".", index=index)
+        _check_dirty_submodules(worktree, index=index)
         return _oid(worktree, "write-tree", index=index)
 
 
@@ -266,6 +302,68 @@ def resolve_verify_argv(
     return argv, "cli"
 
 
+@dataclass
+class HostVerificationPlan:
+    contract: dict
+    contract_source: str
+    verify_argv: list[str]
+    verify_source: str
+    verify_timeout_s: int
+    max_timeout_s: int | None
+    contract_allowed: list[str]
+    extra_allowed: list[str]
+    protected_paths: list[str]
+    dirty_policy: str | None
+    isolate_home: bool
+
+
+def verify_isolate_home_from_env() -> bool:
+    return os.environ.get("CODEX_ORCH_VERIFY_ISOLATE_HOME", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def resolve_host_verification_plan(
+    repo: Path,
+    base_oid: str | None,
+    *,
+    contract_path: str | Path | None = None,
+    loaded_contract: tuple[dict, str] | None = None,
+    verify_cmd: str | None = None,
+    verify_preset: str | None = None,
+    verify_timeout_s: int = 120,
+    extra_allowed: Sequence[str] = (),
+    extra_protected: Sequence[str] = (),
+    dirty_policy: str | None = None,
+    isolate_home: bool = False,
+) -> HostVerificationPlan:
+    if loaded_contract is None:
+        loaded_contract = ({}, "none") if base_oid is None and contract_path is None else (
+            load_trusted_contract(repo, base_oid, contract_path=contract_path)
+        )
+    contract, source = loaded_contract
+    validate_path_globs(extra_allowed, "allowed paths")
+    validate_path_globs(extra_protected, "protected paths")
+    argv, verify_source = resolve_verify_argv(contract, verify_cmd=verify_cmd, verify_preset=verify_preset)
+    limit = contract.get("max_timeout_s")
+    return HostVerificationPlan(
+        contract=contract, contract_source=source, verify_argv=argv, verify_source=verify_source,
+        verify_timeout_s=min(verify_timeout_s, limit) if limit is not None else verify_timeout_s,
+        max_timeout_s=limit, contract_allowed=contract.get("allowed_paths", []),
+        extra_allowed=list(extra_allowed),
+        protected_paths=list(dict.fromkeys([*contract.get("protected_paths", []), *extra_protected])),
+        dirty_policy=dirty_policy or contract.get("dirty_policy"), isolate_home=isolate_home,
+    )
+
+
+def clamp_worker_timeout(timeout: int | None, *, mode_timeout: int, max_timeout_s: int | None) -> int:
+    if max_timeout_s is None:
+        return mode_timeout if timeout is None else timeout
+    if timeout is None:
+        return min(mode_timeout or max_timeout_s, max_timeout_s)
+    if timeout > max_timeout_s:
+        raise ValueError(f"--timeout {timeout} exceeds contract max_timeout_s {max_timeout_s}")
+    return timeout or max_timeout_s
+
+
 @contextmanager
 def _detached_worktree(
     repo: Path, base_oid: str, parent: Path, lock: threading.Lock | None, prefix: str
@@ -308,9 +406,21 @@ def _read_tail(stream) -> str:
     return redact_secrets(tail.decode("utf-8", errors="replace"))[-_TAIL_CHARS:]
 
 
-def _run_verify_command(argv: list[str], worktree: Path, cwd: Path, timeout_s: int) -> tuple[int, bool, str, str]:
+def verification_trust_metadata(isolate_home: bool) -> dict:
+    return {
+        "trust_mode": "local_host_user_isolated_home" if isolate_home else "local_host_user",
+        "home_isolated": bool(isolate_home),
+    }
+
+
+def _run_verify_command(
+    argv: list[str], worktree: Path, cwd: Path, timeout_s: int, *, isolate_home: bool = False,
+) -> tuple[int, bool, str, str]:
+    source = build_child_env()
+    if isolate_home:
+        source.update((key, value) for key, value in os.environ.items() if key.startswith("CONDA_"))
     env = {
-        key: value for key, value in build_child_env().items()
+        key: value for key, value in source.items()
         if not _CREDENTIAL_KEY.search(key) and redact_secrets(value) == value
     }
     for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -318,7 +428,16 @@ def _run_verify_command(argv: list[str], worktree: Path, cwd: Path, timeout_s: i
     env["PWD"] = str(cwd)
     env["GIT_CEILING_DIRECTORIES"] = str(worktree.parent)
     deadline = time.monotonic() + timeout_s
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+    home_context = tempfile.TemporaryDirectory(prefix="codex_orch_verify_home_") if isolate_home else nullcontext()
+    with home_context as home, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        if home is not None:
+            env.update(HOME=home, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+            for variable, relative in (
+                ("XDG_CONFIG_HOME", ".config"), ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".local/share"),
+            ):
+                directory = Path(home) / relative
+                directory.mkdir(parents=True)
+                env[variable] = str(directory)
         proc = subprocess.Popen(
             argv, cwd=cwd, env=env, shell=False, stdin=subprocess.DEVNULL, stdout=stdout,
             stderr=stderr, start_new_session=True,
@@ -354,9 +473,11 @@ def run_host_verification(
     protected_violations: Sequence[str] = (),
     allowed_violations: Sequence[str] = (),
     test_snapshot_tree: str | None = None,
+    isolate_home: bool = False,
 ) -> dict:
     started = time.monotonic()
     result = {
+        **verification_trust_metadata(isolate_home),
         "ok": False,
         "base_oid": base_oid,
         "test_snapshot_tree": test_snapshot_tree,
@@ -392,7 +513,9 @@ def run_host_verification(
             if expected_tree_oid is not None and reconstructed != expected_tree_oid:
                 raise ValueError(f"verification tree mismatch: expected {expected_tree_oid}, reconstructed {reconstructed}")
             cwd = _verify_cwd(worktree, cwd_rel)
-            exit_code, timed_out, stdout, stderr = _run_verify_command(result["argv"], worktree, cwd, timeout_s)
+            exit_code, timed_out, stdout, stderr = _run_verify_command(
+                result["argv"], worktree, cwd, timeout_s, isolate_home=isolate_home,
+            )
             result.update(exit_code=exit_code, timed_out=timed_out, stdout_tail=stdout, stderr_tail=stderr)
         result["ok"] = result["exit_code"] == 0
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
@@ -416,9 +539,11 @@ def run_non_git_verification(
     policy_source: str,
     protected_violations: Sequence[str],
     allowed_violations: Sequence[str],
+    isolate_home: bool = False,
 ) -> dict:
     started = time.monotonic()
     result = {
+        **verification_trust_metadata(isolate_home),
         "ok": False, "non_git": True, "base_oid": None,
         "candidate_tree_oid": snapshot_digest, "reconstructed_tree_oid": snapshot_digest,
         "argv": list(verify_argv), "cwd_rel": ".", "policy_source": policy_source,
@@ -431,7 +556,9 @@ def run_non_git_verification(
             raise ValueError("verification blocked by the workspace path policy")
         if not _is_argv(result["argv"]) or timeout_s <= 0:
             raise ValueError("verification requires a non-empty argv list and a positive timeout")
-        code, timed_out, stdout, stderr = _run_verify_command(result["argv"], target_root, target_root, timeout_s)
+        code, timed_out, stdout, stderr = _run_verify_command(
+            result["argv"], target_root, target_root, timeout_s, isolate_home=isolate_home,
+        )
         result.update(ok=code == 0, exit_code=code, timed_out=timed_out, stdout_tail=stdout, stderr_tail=stderr)
     except (OSError, ValueError, RuntimeError) as exc:
         result["stderr_tail"] = redact_secrets(_error_text(exc))[-_TAIL_CHARS:]
@@ -446,19 +573,21 @@ def analyze_test_outcome(exit_code: int, stdout: str, stderr: str, *, allow_skip
     collected = None
     skipped = 0
     failed = 0
+    errors = 0
+    summary_failed = False
     ran = _UNITTEST_COLLECTED.findall(output)
     collected_items = _PYTEST_COLLECTED.findall(output)
     if ran:
         collected = int(ran[-1])
     elif collected_items:
         collected = int(collected_items[-1])
-    for summary in _UNITTEST_SUMMARY.findall(output):
-        counts = {key: int(count) for key, count in re.findall(r"\b(\w+)=(\d+)\b", summary)}
-        skipped = counts.get("skipped", 0)
-        failed = counts.get("failures", 0)
-        if collected is not None and collected > 0 and not collection_error:
-            failed += counts.get("errors", 0)
-        else:
+    for status, summary in _UNITTEST_SUMMARY.findall(output):
+        counts = {key: int(count) for key, count in re.findall(r"\b([a-z_]+(?: [a-z_]+)*)=(\d+)\b", summary)}
+        summary_failed |= status == "FAILED"
+        skipped += counts.get("skipped", 0)
+        failed += counts.get("failures", 0) + counts.get("unexpected successes", 0)
+        errors += counts.get("errors", 0)
+        if not collected:
             collection_error |= bool(counts.get("errors", 0))
 
     for line in output.splitlines():
@@ -470,15 +599,22 @@ def analyze_test_outcome(exit_code: int, stdout: str, stderr: str, *, allow_skip
             collected = sum(counts.values())
         skipped = max(skipped, counts.get("skipped", 0))
         failed = max(failed, counts.get("failed", 0))
-        collection_error |= bool(counts.get("error", 0) or counts.get("errors", 0))
+        pytest_errors = counts.get("error", 0) + counts.get("errors", 0)
+        errors = max(errors, pytest_errors)
+        collection_error |= bool(pytest_errors)
     collection_error |= "0" in ran or "0" in collected_items or collected == 0
 
-    red_valid = exit_code != 0 and not collection_error and bool(collected) and failed > 0
+    reported_failure = failed > 0 or errors > 0 or summary_failed
+    red_valid = exit_code != 0 and not collection_error and bool(collected) and reported_failure
     green_valid = (
-        exit_code == 0 and not collection_error and bool(collected)
+        exit_code == 0 and not collection_error and bool(collected) and not reported_failure
         and (allow_skips or skipped == 0)
     )
-    if collection_error:
+    if exit_code == 0 and reported_failure:
+        reason = "test command exited 0 despite reporting failures or errors"
+    elif exit_code != 0 and not collection_error and not reported_failure:
+        reason = "test command exited non-zero without reporting a test failure"
+    elif collection_error:
         reason = "test collection failed or no tests ran"
     elif red_valid:
         reason = "test command reported a test failure"
@@ -492,6 +628,7 @@ def analyze_test_outcome(exit_code: int, stdout: str, stderr: str, *, allow_skip
         reason = "test command did not report a test failure"
     return {
         "collected": collected, "skipped": skipped, "collection_error": collection_error,
+        "failed": failed, "errors": errors,
         "red_valid": red_valid, "green_valid": green_valid, "reason": reason,
     }
 

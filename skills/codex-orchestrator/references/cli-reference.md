@@ -5,20 +5,20 @@
 * Run `bin/codex-orch` from the plugin root. Its `run`, `parallel`, `dispatch`, and `handoff` subcommands forward arguments to `scripts/run_codex.sh`, `scripts/run_codex_parallel.sh`, `scripts/remote_dispatch.sh`, and `scripts/handoff.sh` in the orchestrator skill, respectively.
 * To use the optional `co` alias, run `mkdir -p ~/.local/bin` and `ln -sf "$PWD/bin/codex-orch" ~/.local/bin/co` from the plugin root with `~/.local/bin` on `PATH`.
 * `codex-orch run --mode <M>` is an alias for `codex-orch run <M>`. In a Git run with `--worktree`, pass `--keep-worktree` to retain the temporary worktree for post-run inspection.
-* For structured review of a non-Git directory, use `codex-orch run review --dir <DIR> --structured --prompt "<scope>"`. Supply Git selectors such as `--uncommitted` only for Git review. Non-Git Proof-of-Work uses a filesystem baseline instead of Git commit/tree identifiers.
+* For structured review of a non-Git directory, use `codex-orch run review --dir <DIR> --structured --prompt "<scope>"`. Use `review --tree` to review the whole repository in a Git or non-Git directory. It uses read-only exec and records `review_target: "tree"` in the summary. Non-Git Proof-of-Work uses a filesystem baseline instead of Git commit/tree identifiers.
 * Use `--allow-shared-non-git` on `parallel` only when explicitly opting into shared-directory execution for non-Git jobs. Shared execution requires coordination between writers.
 
 ## Declarative Profiles, Proof-of-Work & Opt-In Independent TDD
 
-The v4.3.0 defaults come from [`config/profiles.json`](../config/profiles.json). Override them with `--profiles-file` or `CODEX_ORCH_PROFILES_FILE`. The `max_cmds_by_mode` map distinguishes native and exec review.
+The v4.4.0 defaults come from [`config/profiles.json`](../config/profiles.json). Override them with `--profiles-file` or `CODEX_ORCH_PROFILES_FILE`. The `max_cmds_by_mode` map distinguishes native and exec review.
 
 | Mode | Model | Effort | Speed | Verbosity | Wall timeout | Command budget |
 | --- | --- | --- | --- | --- | --- | --- |
-| `implement` | `gpt-6.2-sol` | `high` | `fast` | `low` | 1200 s | 24 |
+| `implement` | `gpt-6.2-sol` | `high` | `ultrafast` | `low` | 1200 s | 24 |
 | `consult` | `gpt-6.2-astra` | `high` | `fast` | `medium` | 300 s | 12 |
-| `review` | `gpt-6.2-astra` | `max` | `default` | `high` | 1200 s | 16 for exec, 0 for native |
-| `critique` | `gpt-6.2-astra` | `max` | `default` | `high` | 1200 s | 16 |
-| `research`, `analyze` | `gpt-6.2-astra` | `max` | `default` | `high` | 1200 s | 18 |
+| `review` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 16 for exec, 0 for native |
+| `critique` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 16 |
+| `research`, `analyze` | `gpt-6.2-astra` | `high` | `fast` | `high` | 1800 s | 18 |
 | `resume` | Prior model, or `gpt-6.2-astra` | `high` | Model capability | `medium` | 600 s | 16 |
 
 `effort_by_mode` falls back to `defaults.effort`. `speed_by_mode` applies when the caller lets the mode choose both model and effort. An explicit model or effort uses the resolved model's `low_medium_speed`, `high_speed`, or `max_speed` for the resolved effort. An omitted `max_speed` uses `default`. `--fast` selects `gpt-6.2-sol medium ultrafast`, and an explicit Codex `--profile` inherits routing when no other overrides apply.
@@ -29,12 +29,12 @@ Worker summaries report `tokens.uncached_input` as `max(0, input - cached)` when
 
 * **Dispatch and Receipts**: `OUTPUT_CLARITY_FOOTER` asks exec workers for self-contained prose, exact anchors, and explicit verification gaps. Use `--no-clarity-footer` to omit it. `review --structured` uses `review-output-schema.json` with P0–P3 findings and unverified areas.
 * **Trusted Repo Contract (`.codex-orchestrator.json`)**: Optional JSON file read strictly from pre-run `base_oid` (`git show <base_oid>:.codex-orchestrator.json`) or `--contract <FILE>` (never from the candidate tree modified by Codex; rejects arbitrary `before_run` shell hooks). Supports `allowed_paths`, `protected_paths`, `dirty_policy`, `max_timeout_s`, and `verify_commands` (argv lists run with `shell=False` under stripped `build_child_env()`).
-* **Host-Side Proof-of-Work (`--verify-cmd` / `--verify-preset` / `--allowed-path` / `--protected-path`)**. Enforces path policies (exit `5` on violation) and writes host evidence to `verification.json` (exit `6` on failure). For Git, verification runs on a reconstructed candidate worktree.
+* **Host-Side Proof-of-Work (`--verify-cmd` / `--verify-preset` / `--allowed-path` / `--protected-path`)**. Enforces path policies (exit `5` on violation) and writes host evidence to `verification.json` (exit `6` on failure). For Git, verification runs on a reconstructed candidate worktree. Pass `--verify-isolate-home` to run verification with a temporary private home. The report records `trust_mode` and `home_isolated`.
 * **Opt-In Cross-Model Independent TDD (`--tdd`)**. For Git-backed bug fixes and algorithmic contracts, supply a host test command with `--verify-cmd` or select a supported `--verify-preset`.
   1. Freeze an immutable `test_snapshot` (`base_oid -> test_snapshot_commit`). Use `--tdd-test-dir <DIR>` to overlay staged repo-relative tests or use repeatable `--tdd-test-path <GLOB>` to protect existing tests. Add `--tdd-from-working-tree` with `--tdd-test-path` to freeze matching tests from the caller's working tree. This option is mutually exclusive with `--tdd-test-dir`.
   2. Verifies **true RED** before launching Codex (exit `4` if tests pass, collect 0 tests, or hit `ImportError`/`SyntaxError`).
   3. Runs fresh Codex `implement` relative to `test_snapshot_commit` with frozen tests enforced in `protected_paths` (exit `5` on any add/edit/delete/rename of protected tests).
-  4. Reconstructs combined candidate tree (`base_oid -> final_tree_oid`) and verifies **true GREEN** with zero unexpected skips (exit `6` on failure unless `--tdd-allow-skips`).
+  4. Reconstructs combined candidate tree (`base_oid -> final_tree_oid`) and verifies **true GREEN** with collected tests, no reported failures or errors, consistent zero exit status, and zero unexpected skips (exit `6` on failure). Use `--tdd-allow-skips` to permit skips.
 
 ## Supervision, Immutable Attempts & Fail-Closed Exit Codes
 
@@ -48,7 +48,8 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 | `tdd_red_failed` | `4` | Opt-in `--tdd` Stage RED did not produce a genuine collected assertion failure (rejects `Ran 0 tests`, `collected 0 items`, `ImportError`, `ModuleNotFoundError`, `SyntaxError`, `ERROR collecting`, or exit `0`). |
 | `protected_path_violation` / `scope_violation` | `5` | Worker added, modified, deleted, or renamed a file matching `protected_paths` (including frozen TDD tests) or outside non-empty `allowed_paths`. Worktree is preserved. |
 | `verification_failed` | `6` | Host-side Proof-of-Work (`--verify-cmd`/`--verify-preset`) or TDD Stage GREEN failed (non-zero exit, tree mismatch, 0 collected tests, or unexpected skips without `--tdd-allow-skips`). |
-| `ls_api_unreachable` | `7` | `handoff.sh create` could not reach Antigravity `product.v1.ConversationService` (missing LS env, connection refused/timeout, or HTTP 403 sandbox block). Validated packet, manifest, and fallback prompt remain intact on disk. |
+| `ls_api_unreachable` | `7` | The Language Server was unavailable or refused the request without an ambiguous create outcome. The validated packet, manifest, and fallback prompt remain on disk. |
+| `create_outcome_unknown` | `7` | A successor creation request may have reached the Language Server and reconciliation could not confirm the result. The artifacts and pending attempt are retained for reconciliation. |
 | `paused_quota` | child code or `75` | Child exited **non-zero** with unambiguous quota/rate-limit signals in `stderr` or JSONL `error`/`turn.failed` events (never triggered when `codex_exit_code == 0` or by normal command/prose output). |
 | `timeout` | `124` | Hard monotonic wall timeout (`--timeout`) expired and triggered process-tree cleanup. |
 | `stall_timeout` | `125` | Opt-in monotonic event inactivity timeout (`--stall-timeout`) expired and triggered process-tree cleanup. |
@@ -59,7 +60,7 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 * **Bounded Stdout (`--stdout-mode auto|compact|facts|full`)**: `implement` defaults to `facts` for structural counts, severity and verification rollups, and artifact pointers. `auto` compacts responses larger than 4096 bytes. Mid-flight agent messages are available in the failure summary on disk.
 * **Self-Hosting Safety**: Both `.sh` shims invoke `exec python3 -I -B` and refuse in-place `implement` targeting `scripts/` without `--worktree`.
 
-## Context Telemetry & Native Session Handoff (`/handoff`, `v3.7`)
+## Context Telemetry & Native Session Handoff (`/handoff`, `v4.4`)
 
 * **Dual-Constraint Performance Thresholds (`config/profiles.json` `context_handoff`)**: Resolves Antigravity platform truncation limits (`cpLimit`: Gemini 4 / Orchestrator `512K`, Claude 5.5 / Gemini 3.8 `256K`, Claude 4.6 `160K`, Gemini 3.1 Pro `128K`, GPT-OSS `80K`; Orchestrator dual-model threads take the conservative minimum) and computes `Soft = min(240K, 45% × cpLimit)`, `Hard = min(340K, 65% × cpLimit)`, and `Emergency = 80% × cpLimit` (overridable via `CODEX_HANDOFF_*` env vars).
 * **Native Lifecycle Hook (`codex-context-handoff` in `hooks.json`)**: Fail-open `PreInvocation` + `Stop` guard (`hook_context_guard.py`, `timeout: 5s`) shares `$ANTIGRAVITY_APP_DATA_DIR/plugin_data/codex-orchestrator/handoff_state` with `handoff.sh`, skips child subagents, resets on `/compact` (`checkpoint_epoch`), fires each band at most once per epoch (omitting `systemMessage.metadata` by default to avoid Antigravity `v2.35.1`'s `ScrubInternalFields` map panic; opt in via `CODEX_HANDOFF_HOOK_METADATA=1`), guards against post-handoff split-brain edits, and supports `CODEX_HANDOFF_MODE=propose|auto|off` (`Stop` nudge active only in effective `auto` mode with `fullyIdle == true` and `continuationActive == false`).
@@ -82,6 +83,14 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 
 | Variable | Effect |
 | --- | --- |
+| `CODEX_ORCH_PROFILES_FILE` | Load a custom profiles JSON file. |
+| `CODEX_ORCH_PLUGIN_DATA` | Override the orchestrator plugin data directory. |
+| `CODEX_ORCH_VERIFY_ISOLATE_HOME` | Set to `1` to run host verification with a temporary private home. |
+| `CODEX_ORCH_ALLOW_INPLACE_SELF_EDIT` | Set to `1` to permit in-place implementation edits to the plugin checkout. |
+| `CODEX_HANDOFF_ALLOW_NONLOCAL_LS` | Set to `1` to allow a non-loopback `ANTIGRAVITY_LS_ADDRESS`. |
+| `CODEX_GUARD_PROFILE` | Select the default `strict` edit limit or opt into `pragmatic`. |
+| `CODEX_GUARD_ALLOW_TMP_SCRIPTS` | Set to `0` to apply the edit guard to scripts in temporary paths that it otherwise exempts. |
+| `CODEX_GUARD_STRICT_PAYLOAD` | Set to `1` to deny invalid hook payloads. Diagnostics go to stderr. |
 | `CODEX_HANDOFF_MODE` | Select `propose`, `auto`, or `off`. |
 | `CODEX_HANDOFF_SOFT_TOKENS`, `CODEX_HANDOFF_HARD_TOKENS` | Override the respective thresholds with positive token counts. |
 | `CODEX_HANDOFF_SOFT_RATIO`, `CODEX_HANDOFF_HARD_RATIO` | Set the respective ratios to values in `(0, 1)`. |
@@ -93,8 +102,9 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 | `CODEX_READ_GUARD` | Disable with `0`, `off`, `false`, or `no`. |
 | `CODEX_READ_GUARD_MAX_BYTES` | Set a positive size threshold in bytes (default 20480). |
 | `CODEX_READ_GUARD_MAX_SPAN_LINES` | Set a positive maximum bounded span (default 450 lines). |
+| `CODEX_READ_GUARD_MAX_SLICE_BYTES` | Set a positive maximum measured slice size in bytes (default 32768). |
 
-The read guard allows handoff packets, media and binary files, child subagent reads, and positive byte offsets. Users can explicitly request “全文读取” to allow a full read. Direct-read notices can fire after a count and model-relative token threshold or a single read-associated spike. A second notice can fire if direct reads continue beyond the rearm threshold, including after a research invocation.
+The read guard allows handoff packets, media and binary files, and child subagent reads. A positive `ByteOffset` permits continuation if the remaining bytes fit the slice limit or a bounded line range from that offset can be verified to fit it. Users can explicitly request “全文读取” to allow a full read. Direct-read notices can fire after a count and model-relative token threshold or a single read-associated spike. A second notice can fire if direct reads continue beyond the rearm threshold, including after a research invocation.
 
 For self-hosted changes, invoke the installed runner with `implement --dir "<plugin-repo>" --worktree`, keeping `--spec` and `--out-dir` outside the target checkout. Inspect the isolated candidate and its verification before applying the patch.
 

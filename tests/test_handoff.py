@@ -1,6 +1,7 @@
 """Exercise context handoff through local fixtures and a mock ConversationService."""
 
 import errno
+import fcntl
 import hashlib
 import http.client
 import io
@@ -487,6 +488,155 @@ class TelemetryTests(HandoffFixture):
         self.assertEqual(telemetry.evaluate_context_band(result, self.config).band, "hard")
         self.assertEqual(decode.call_count, 1)
 
+    def test_state_strict_reads_preserve_corruption(self):
+        self.assertEqual(telemetry.load_conversation_state(
+            self.cid, environ=self.environ, create=False, strict=True,
+        ), {})
+        path = telemetry.state_file_path(self.cid, environ=self.environ)
+        updater = mock.Mock()
+        for content in (b"{", b"[]", b"\xff", b"[" * 1500 + b"]" * 1500):
+            with self.subTest(content=content[:5]):
+                path.write_bytes(content)
+                self.assertEqual(self.state(), {})
+                with self.assertRaises(telemetry.ConversationStateError):
+                    telemetry.update_conversation_state(self.cid, updater, environ=self.environ)
+                self.assertEqual(path.read_bytes(), content)
+        updater.assert_not_called()
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("unreadable")):
+            with self.assertRaises(telemetry.ConversationStateError):
+                telemetry.load_conversation_state(self.cid, environ=self.environ, strict=True)
+
+    def test_quality_counts_parsed_malformed_prefix_and_read_failure(self):
+        self.assertEqual(telemetry.read_transcript_telemetry(self.transcript).telemetry_quality, "missing")
+        self.write_transcript(checkpoint(1))
+        self.assertEqual(telemetry.read_transcript_telemetry(self.transcript).telemetry_quality, "no_planner")
+        self.write_transcript(planner(200), '{"type":"GENERIC"', planner(300))
+        result = telemetry.read_transcript_telemetry(self.transcript, tail_bytes=20)
+        self.assertEqual((result.telemetry_quality, result.malformed_lines), ("degraded", 1))
+        self.assertTrue(result.degraded_reason)
+        with mock.patch.object(telemetry.os, "fstat", side_effect=OSError("read failed")):
+            result = telemetry.read_transcript_telemetry(self.transcript)
+        self.assertTrue(result.exists)
+        self.assertEqual(result.telemetry_quality, "degraded")
+        self.assertTrue(result.degraded_reason)
+
+    def test_errored_read_result_id_wins_over_step_index_and_arrival_order(self):
+        self.write_transcript(
+            planner(200, calls=[
+                dict(tool_call("read_file", Path="/project/first.py"), id="first"),
+                dict(tool_call("read_file", Path="/project/second.py"), toolCallId="second"),
+            ]),
+            tool_result("ERROR", index=2, tool_call_id="second"),
+            tool_result("OK"),
+        )
+        result = telemetry.read_transcript_telemetry(self.transcript)
+        self.assertEqual(result.read_file_count, 1)
+        self.assertEqual(result.telemetry_quality, "ok")
+        # Supply different activity for each call so an index-first result is distinguishable.
+        self.write_transcript(
+            planner(200, calls=[
+                dict(tool_call("run_command", CommandLine="ssh host"), call_id="remote"),
+                dict(tool_call("read_file", Path="/project/read.py"), tool_call_id="read"),
+            ]),
+            tool_result("ERROR", index=2, id="read"),
+        )
+        result = telemetry.read_transcript_telemetry(self.transcript)
+        self.assertEqual((result.remote_cmd_count, result.read_file_count), (1, 0))
+
+    def test_cursor_reuses_committed_history_and_rechecks_prefix_and_boundary(self):
+        self.write_transcript(
+            planner(100, model="old-model"),
+            tool_result("OK", output="x" * 20000),
+            planner(200, index=3, calls=[tool_call("read_file", Path="/project/a")]),
+            planner(300, index=4, calls=[tool_call("read_file", Path="/project/b")]),
+        )
+        cursor = {}
+        original = telemetry.read_transcript_telemetry(self.transcript, cursor=cursor)
+        self.assertEqual(original.read_file_count, 2)
+        self.assertEqual(original.last_turn_delta_tokens, 100)
+        self.assertGreater(cursor["offset"], 8192)
+        self.assertTrue(self.transcript.read_bytes()[cursor["offset"] - 1:cursor["offset"]].endswith(b"\n"))
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps(tool_result("ERROR", index=5)) + "\n")
+        with mock.patch.object(telemetry, "_parse_transcript_row",
+                               wraps=telemetry._parse_transcript_row) as decode:
+            continued = telemetry.read_transcript_telemetry(self.transcript, cursor=cursor)
+        self.assertEqual(decode.call_count, 2)
+        self.assertEqual(continued, telemetry.read_transcript_telemetry(self.transcript))
+        self.assertEqual(continued.read_file_count, 1)
+
+        inode = self.transcript.stat().st_ino
+        text = self.transcript.read_text()
+        self.transcript.write_text(text.replace("old-model", "new-model"))
+        self.assertEqual(self.transcript.stat().st_ino, inode)
+        result = telemetry.read_transcript_telemetry(self.transcript, cursor=cursor)
+        self.assertIn("new-model", result.recent_models)
+        self.assertNotIn("old-model", result.recent_models)
+        self.transcript.write_text(self.transcript.read_text().replace('"inputTokens": 200', '"inputTokens": 250'))
+        result = telemetry.read_transcript_telemetry(self.transcript, cursor=cursor)
+        self.assertEqual(result.last_turn_delta_tokens, 50)
+
+        saved_cursor = cursor.copy()
+        prefix = self.transcript.read_bytes()[:cursor["offset"]]
+        for replacement in (b"", b'{"type":"PLANNER_RESPONSE"'):
+            with self.subTest(replacement=replacement):
+                self.transcript.write_bytes(prefix + replacement)
+                restored = telemetry.read_transcript_telemetry(self.transcript, cursor=saved_cursor.copy())
+                self.assertEqual(restored, telemetry.read_transcript_telemetry(self.transcript))
+                self.assertEqual(restored.active_tokens, 250)
+        self.write_transcript(planner(600))
+        self.assertEqual(telemetry.read_transcript_telemetry(self.transcript, cursor=cursor).active_tokens, 600)
+
+    def test_cursor_rebuilds_after_same_length_interior_edit(self):
+        self.write_transcript(
+            planner(100),
+            tool_result("OK", output="x" * 40000),
+            planner(200, index=3, model="old-model"),
+            tool_result("OK", output="y" * 40000),
+            planner(300, index=5),
+        )
+        cursor = {}
+        original = telemetry.read_transcript_telemetry(self.transcript, cursor=cursor)
+        self.assertIn("old-model", original.recent_models)
+        stat = self.transcript.stat()
+        edit_offset = self.transcript.read_bytes().index(b"old-model")
+        self.assertGreater(cursor["offset"], 65536)
+        self.assertLess(4096, edit_offset)
+        self.assertLess(edit_offset, cursor["offset"] - 4096)
+        with self.transcript.open("r+b") as stream:
+            stream.seek(edit_offset)
+            stream.write(b"n")
+        edited = self.transcript.stat()
+        self.assertEqual((edited.st_ino, edited.st_size), (stat.st_ino, stat.st_size))
+        rebuilt = telemetry.read_transcript_telemetry(self.transcript, cursor=cursor)
+        self.assertEqual(rebuilt, telemetry.read_transcript_telemetry(self.transcript))
+        self.assertIn("nld-model", rebuilt.recent_models)
+
+    def test_partial_line_and_corrupt_cursor_do_not_change_conversation_state(self):
+        self.save_state(is_root=True)
+        self.write_transcript(planner(100), planner(200, index=2))
+        partial_start = self.transcript.stat().st_size
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps(planner(300, index=3))[:-1])
+        result = telemetry.read_conversation_telemetry(self.transcript, self.cid, environ=self.environ)
+        self.assertEqual(result.telemetry_quality, "degraded")
+        path = telemetry.state_file_path(self.cid, environ=self.environ).with_suffix(".json.cursor")
+        self.assertLess(json.loads(path.read_text())["offset"], partial_start)
+        with self.transcript.open("a") as stream:
+            stream.write("}\n")
+        result = telemetry.read_conversation_telemetry(self.transcript, self.cid, environ=self.environ)
+        self.assertEqual((result.telemetry_quality, result.active_tokens), ("ok", 300))
+        path.write_text("{")
+        self.assertEqual(telemetry.read_conversation_telemetry(
+            self.transcript, self.cid, environ=self.environ,
+        ), result)
+        self.assertEqual(self.state(), {"is_root": True})
+
+    def test_unknown_model_applies_default_in_mixed_model_context(self):
+        self.assertEqual(telemetry.resolve_model_context_limit(
+            ("", "gemini-4-hydrogen-high", "unknown-new-model"), self.config,
+        ), 160000)
+
     def test_context_limits_and_threshold_boundaries(self):
         for model, limit, soft, hard, emergency in (
             ("gemini-4-hydrogen-high", 512000, 230400, 332800, 409600),
@@ -836,6 +986,90 @@ class EngineTests(HandoffFixture):
             )
             self.assertEqual([run["run_id"] for run in explicit], ["fallback", "active", "terminal"])
 
+    def test_unlocked_dispatch_controller_uses_pid_only_during_boot(self):
+        (self.root / "controller.lock").touch()
+        for metadata, alive in (({"lock_backed": False}, True), ({"lock_backed": True}, False), ({}, False)):
+            with self.subTest(metadata=metadata):
+                (self.root / "controller.meta.json").write_text(json.dumps(metadata), encoding="utf-8")
+                with mock.patch.object(handoff.os, "kill") as kill:
+                    self.assertIs(handoff._controller_alive(self.root, os.getpid()), alive)
+                    if alive:
+                        kill.assert_called_once_with(os.getpid(), 0)
+                        kill.side_effect = ProcessLookupError
+                        self.assertFalse(handoff._controller_alive(self.root, os.getpid()))
+                    else:
+                        kill.assert_not_called()
+
+    def test_lock_backed_dispatch_controller_requires_lock_file(self):
+        pid = os.getpid()
+        (self.root / "controller.meta.json").write_text(json.dumps({"pid": pid, "lock_backed": True}))
+        self.assertFalse(handoff._controller_alive(self.root, pid))
+
+    def test_dispatch_controller_checks_recorded_process_start(self):
+        pid = os.getpid()
+        metadata = self.root / "controller.meta.json"
+        proc_stat = Path(f"/proc/{pid}/stat")
+        read_text = Path.read_text
+
+        def read_stat(path, *args, **kwargs):
+            if path == proc_stat:
+                return f"{pid} (controller ) name) S {'0 ' * 18}123 456"
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read_stat), mock.patch.object(
+            handoff.subprocess, "run", side_effect=AssertionError("Unexpected subprocess"),
+        ):
+            for mode in ({"lock_backed": False}, {}):
+                with self.subTest(mode=mode):
+                    metadata.write_text(json.dumps({"pid": pid, "process_start": "456", **mode}))
+                    self.assertFalse(handoff._controller_alive(self.root, pid))
+                    metadata.write_text(json.dumps({"pid": pid, "process_start": "123", **mode}))
+                    self.assertTrue(handoff._controller_alive(self.root, pid))
+
+    def test_dispatch_snapshot_scopes_registry_and_probes_controller_lock(self):
+        owner = self._dispatch_summary("owner", updated_at=10)
+        overlapping = self._dispatch_summary("overlapping", updated_at=11)
+        foreign = self._dispatch_summary("foreign", updated_at=99)
+        legacy = self._dispatch_summary("legacy", updated_at=90)
+        root = Path(self.environ["PLUGIN_DATA"])
+        root.mkdir()
+        registry = root / "dispatch_runs.json"
+        registry.write_text(json.dumps({"runs": {
+            "owner": {"run_dir": str(owner), "conversation_id": self.cid},
+            "overlapping": {"run_dir": str(overlapping), "conversation_id": "another",
+                            "workspace_dir": str(self.workspace / "subdir")},
+            "foreign": {"run_dir": str(foreign), "conversation_id": "another",
+                        "workspace_dir": str(self.root / "foreign-workspace")},
+            "legacy": {"run_dir": str(legacy)},
+        }}))
+        options = dict(workspaces=[self.workspace], conversation_id=self.cid, environ=self.environ)
+        (owner / "controller.meta.json").write_text("{}")
+        with (owner / "controller.lock").open("wb") as lock, mock.patch.object(
+            handoff.subprocess, "run", side_effect=AssertionError("Unexpected subprocess"),
+        ):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            runs = handoff.collect_dispatch_runs_snapshot(**options)
+            self.assertEqual([run["run_id"] for run in runs], ["overlapping", "owner", "legacy"])
+            self.assertTrue(runs[1]["controller_alive"])
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            runs = handoff.collect_dispatch_runs_snapshot(**options)
+            self.assertFalse(runs[1]["controller_alive"])
+            self.assertTrue(runs[2]["controller_alive"])
+            pinned = handoff.collect_dispatch_runs_snapshot(
+                **options, dispatch_run_dirs=[foreign], max_entries=1,
+            )
+            self.assertEqual([run["run_id"] for run in pinned], ["foreign"])
+        snapshot = handoff.collect_runtime_snapshot(**options)
+        self.assertNotIn("dispatch_registry_error", snapshot)
+        self.assertEqual([run["run_id"] for run in snapshot["dispatch_runs"]],
+                         ["overlapping", "owner", "legacy"])
+        registry.write_text("{")
+        snapshot = handoff.collect_runtime_snapshot(
+            conversation_id=self.cid, dispatch_run_dirs=[foreign], environ=self.environ,
+        )
+        self.assertIn("JSONDecodeError", snapshot["dispatch_registry_error"])
+        self.assertEqual([run["run_id"] for run in snapshot["dispatch_runs"]], ["foreign"])
+
     def test_runtime_snapshot_bounds_status_diff_worktrees_and_artifacts(self):
         status = "\n".join(f" M {idx:02d}-" + "界" * 40 for idx in range(30))
         diff = "\n".join(f"file-{idx:02d} | 1 +" for idx in range(32))
@@ -1007,6 +1241,42 @@ class EngineTests(HandoffFixture):
                 valid, errors, _ = handoff.validate_handoff_packet(self.packet, workspaces=roots, environ=self.environ)
                 self.assertFalse(valid)
                 self.assertTrue(any("Referenced path does not exist" in error for error in errors), errors)
+
+    def test_packet_masks_fences_and_checks_workspace_relative_paths(self):
+        src = self.workspace / "src"
+        src.mkdir()
+        target = src / "valid.py"
+        target.touch()
+        options = dict(workspaces=[self.workspace], environ=self.environ)
+        draft = self.packet_text(
+            section6="Use `src/valid.py:12` and [target](src/valid.py#L12).\n"
+                     "```md\n## 6. Example heading\n## 9. Fenced snapshot\n`src/ignored.py`\n```",
+            section7="~~~text\n[missing](src/ignored.py)\n~~~\n"
+                     "See [docs](https://example.invalid/src/file.py), run `python src/tool.py`, "
+                     "and keep `src/*.py` or `/compact` for later.",
+        )
+        self.packet.write_text(draft)
+        valid, errors, info = handoff.validate_handoff_packet(self.packet, **options)
+        self.assertTrue(valid, errors)
+        self.assertEqual(info["referenced_paths"], [str(target)])
+        self.packet.write_text(draft.replace("src/valid.py#L12", "src/missing.py") + "\n ## 9.\n")
+        valid, errors, _ = handoff.validate_handoff_packet(self.packet, **options)
+        self.assertFalse(valid)
+        self.assertTrue(any("section 9 is reserved" in error for error in errors), errors)
+        self.assertTrue(any(str(src / "missing.py") in error for error in errors), errors)
+
+    def test_short_csrf_literals_preserve_json_keys_and_explicit_headers_redact(self):
+        for token in ("a", "ok"):
+            env = {"ANTIGRAVITY_CSRF_TOKEN": token}
+            with self.subTest(token=token):
+                data = handoff._safe_data({
+                    "fallback_prompt_path": "ok",
+                    "header": f"x-antigravity-csrf-token: {token}",
+                    "assignment": f"ANTIGRAVITY_CSRF_TOKEN={token}",
+                }, env)
+                self.assertEqual(data["fallback_prompt_path"], "ok")
+                self.assertNotEqual(data["header"], f"x-antigravity-csrf-token: {token}")
+                self.assertNotEqual(data["assignment"], f"ANTIGRAVITY_CSRF_TOKEN={token}")
 
     def test_secret_diagnostics_report_only_line_numbers_and_categories(self):
         clean = self.packet_text()
@@ -1475,6 +1745,211 @@ class EngineTests(HandoffFixture):
                 lookups = [body for path, _, body in calls if path == SERVICE + "ListConversations"]
                 query = {"tags": [tag], "pageSize": 5, "includeArchived": True}
                 self.assertEqual(lookups, [query] * (1 if immediately_visible else 3))
+
+    def test_corrupt_state_blocks_create_and_is_visible_to_inspect(self):
+        state_dir = Path(self.environ["PLUGIN_DATA"]) / "handoff_state"
+        self.assertFalse(state_dir.exists())
+        self.assertNotIn("state_corrupt", self.invoke("inspect"))
+        self.assertFalse(state_dir.exists())
+        path = telemetry.state_file_path(self.cid, environ=self.environ)
+        path.write_text("{")
+        self.assertIs(self.invoke("inspect")["state_corrupt"], True)
+        with mock.patch.object(handoff, "_rpc") as rpc:
+            result = self.create(exit_code=2)
+        self.assertIn("Cannot read conversation state", result["error"])
+        rpc.assert_not_called()
+        self.write_transcript(planner(170000))
+        self.assertEqual(self.hook(), {})
+        self.assertEqual(path.read_text(), "{")
+
+    def test_create_holds_no_source_lock_during_external_work_and_preserves_fresh_state(self):
+        def update_source(phase):
+            path = telemetry.state_file_path(self.cid, environ=self.environ)
+            with path.with_name(path.name + ".lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            telemetry.update_conversation_state(
+                self.cid, lambda state: state.update(last_hook_phase=phase), environ=self.environ,
+            )
+
+        def rpc(method, _payload, _env):
+            update_source(method)
+            if method == "GetConversation":
+                self.assertEqual(self.state()["pending_handoff"]["phase"], "preparing")
+                return self.source()
+            if method == "CreateConversation":
+                self.assertEqual(self.state()["pending_handoff"]["phase"], "sending")
+                return {"id": "test-successor"}
+            self.assertEqual(self.state()["handed_off_to"], "test-successor")
+            return {}
+
+        original_snapshot = handoff.collect_runtime_snapshot
+
+        def snapshot(**options):
+            update_source("snapshot")
+            return original_snapshot(**options)
+
+        original_seed = handoff._seed_successor
+
+        def seed(*args):
+            self.assertEqual(self.state()["last_hook_phase"], "CreateConversation")
+            update_source("seed")
+            return original_seed(*args)
+
+        with mock.patch.object(handoff, "_rpc", side_effect=rpc), mock.patch.object(
+            handoff, "collect_runtime_snapshot", side_effect=snapshot,
+        ), mock.patch.object(handoff, "_seed_successor", side_effect=seed):
+            result = self.create()
+        self.assertIs(result["successor_state_seeded"], True)
+        self.assertEqual(self.state()["last_hook_phase"], "UpdateConversation")
+
+    def test_preparing_reservation_blocks_duplicate_and_snapshot_failure_rolls_back(self):
+        def rpc(method, _payload, _env):
+            self.assertEqual(method, "GetConversation")
+            return self.source()
+
+        def snapshot(**_options):
+            nested = self.create(exit_code=2)
+            self.assertIn("unknown outcome", nested["error"])
+            self.assertEqual(nested["attempt_tag"], self.state()["pending_handoff"]["attempt_tag"])
+            raise OSError("snapshot failed")
+
+        with mock.patch.object(handoff, "_rpc", side_effect=rpc) as rpc_mock, mock.patch.object(
+            handoff, "collect_runtime_snapshot", side_effect=snapshot,
+        ), mock.patch.object(handoff, "_reconcile_create", return_value=None):
+            self.assertIn("snapshot failed", self.create(exit_code=1)["error"])
+        self.assertEqual([call.args[0] for call in rpc_mock.call_args_list], ["GetConversation"])
+        self.assertNotIn("pending_handoff", self.state())
+        self.assertEqual(self.create("--dry-run")["status"], "dry_run")
+        self.assertNotIn("pending_handoff", self.state())
+
+    def test_transcript_child_preflight_rejects_even_if_rpc_reports_root(self):
+        self.write_transcript(subagent_bootstrap(), planner(170000, index=2))
+        with mock.patch.object(handoff, "_rpc", return_value=self.source()) as rpc:
+            self.assertIn("--allow-child", self.create(exit_code=2)["error"])
+        self.assertEqual([call.args[0] for call in rpc.call_args_list], ["GetConversation"])
+        self.assertNotIn("pending_handoff", self.state())
+
+    def test_rollback_keeps_pending_attempt_if_reservation_changes(self):
+        replacement = {"attempt_tag": "attempt:123456789abc", "phase": "preparing"}
+
+        def snapshot(**_options):
+            self.save_state(pending_handoff=replacement, fired_bands=["hard"])
+            raise OSError("snapshot failed")
+
+        with mock.patch.object(handoff, "_rpc", return_value=self.source()), mock.patch.object(
+            handoff, "collect_runtime_snapshot", side_effect=snapshot,
+        ):
+            self.assertIn("snapshot failed", self.create(exit_code=1)["error"])
+        self.assertEqual(self.state(), {"pending_handoff": replacement, "fired_bands": ["hard"]})
+
+    def test_post_send_ambiguous_failures_reconcile_and_preserve_pending(self):
+        failures = [
+            TimeoutError(), URLError(OSError(errno.ETIMEDOUT, "timed out")),
+            http.client.IncompleteRead(b"{}"), http.client.BadStatusLine("bad"),
+            http.client.RemoteDisconnected(), ConnectionResetError(), BrokenPipeError(),
+            ConnectionAbortedError(), json.JSONDecodeError("bad", "", 0),
+            UnicodeDecodeError("utf8", b"\xff", 0, 1, "bad"), RecursionError(),
+            [], {}, {"conversation": []}, {"id": "../invalid"}, {"id": self.cid},
+            *(HTTPError("http://localhost", code, "failed", {}, None)
+              for code in (408, 500, 502, 503, 504)),
+        ]
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__, code=getattr(failure, "code", None)):
+                self.save_state()
+
+                def rpc(method, payload, _env):
+                    if method == "GetConversation":
+                        return self.source()
+                    if method == "ListConversations":
+                        self.assertEqual(payload["tags"], [self.state()["pending_handoff"]["attempt_tag"]])
+                        return {"conversations": []}
+                    self.assertEqual(method, "CreateConversation")
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
+
+                with mock.patch.object(handoff, "_rpc", side_effect=rpc) as client:
+                    result = self.create(exit_code=7)
+                self.assertEqual(result["status"], "create_outcome_unknown")
+                self.assertTrue(result["reconciliation_required"])
+                self.assertNotIn("fallback_prompt_path", result)
+                self.assertEqual(result["attempt_tag"], self.state()["pending_handoff"]["attempt_tag"])
+                self.assertEqual([call.args[0] for call in client.call_args_list],
+                                 ["GetConversation", "CreateConversation", "ListConversations"])
+
+    def test_definitive_create_errors_clear_reservation_without_reconciliation(self):
+        for code in (302, 400, 401, 404, 405, 409, 413, 422, 429):
+            with self.subTest(code=code), mock.patch.object(handoff, "_rpc", side_effect=[
+                self.source(), HTTPError("http://localhost", code, "rejected", {}, None),
+            ]) as rpc:
+                self.assertEqual(self.create("--model", "pro", exit_code=1)["status"], "error")
+                self.assertEqual(rpc.call_count, 2)
+                self.assertNotIn("pending_handoff", self.state())
+
+    def test_prior_reconciliation_survives_compaction_and_seeds_outside_source_lock(self):
+        attempt = "attempt:123456789abc"
+        self.write_transcript(checkpoint(2), planner(170000, index=3))
+        self.save_state(pending_handoff={
+            "attempt_tag": attempt, "epoch": 0, "chain_id": self.chain, "hop_index": 2,
+            "resume_mode": "auto", "phase": "sending", "created_at": "2026-01-01T00:00:00+00:00",
+        })
+
+        def rpc(method, payload, _env):
+            self.assertEqual(method, "ListConversations")
+            self.assertEqual(payload["tags"], [attempt])
+            telemetry.update_conversation_state(
+                self.cid, lambda state: state.update(fired_bands=["soft"]), environ=self.environ,
+            )
+            return {"conversations": [{"id": "existing", "tags": [attempt]}]}
+
+        successor = telemetry.state_file_path("existing", environ=self.environ)
+        successor.write_text("[]")
+        with mock.patch.object(handoff, "_rpc", side_effect=rpc):
+            result = self.create(exit_code=2)
+        self.assertIn("already created successor existing", result["error"])
+        self.assertIs(result["successor_state_seeded"], False)
+        self.assertIn("could not be seeded", result["warning"])
+        self.assertEqual(successor.read_text(), "[]")
+        self.assertEqual(self.state()["handed_off_epoch"], 0)
+        self.assertEqual(self.state()["fired_bands"], ["soft"])
+        self.assertNotIn("pending_handoff", self.state())
+
+    def test_reconciliation_verifies_full_tags_and_requires_unique_ids(self):
+        attempt = "attempt:123456789abc"
+        rows = [
+            {"id": "verified", "metadata": {"tags": None}, "tags": [attempt]},
+            {"id": "verified", "tags": [attempt]},
+            {"id": "unverified"},
+        ]
+        for tags, expected in ((None, "verified"), (["other"], "verified"), ([attempt], None)):
+            with self.subTest(tags=tags), mock.patch.object(handoff, "_rpc", side_effect=[
+                {"conversations": rows}, {"id": "unverified", "metadata": {"tags": tags}},
+            ]) as rpc:
+                self.assertEqual(handoff._reconcile_create(attempt, self.cid, self.environ), expected)
+                self.assertEqual(rpc.call_args.args[:2], ("GetConversation", {"conversationId": "unverified"}))
+        with mock.patch.object(handoff, "_rpc", side_effect=[
+            {"conversations": [{"id": "unverified"}]}, http.client.RemoteDisconnected(),
+        ]):
+            self.assertIsNone(handoff._reconcile_create(attempt, self.cid, self.environ))
+
+    def test_ls_url_input_is_rejected_before_an_opener_is_built(self):
+        for addr in (
+            "http://nonlocal.example:1234", "ftp://localhost:1234", "http://localhost:65536",
+            "http://localhost:", "http://localhost:no-port", "http://localhost:1234?",
+            "http://localhost:1234#", "http://user:pass@localhost:1234", "http://[::1]suffix",
+        ):
+            self.environ["ANTIGRAVITY_LS_ADDRESS"] = addr
+            with self.subTest(addr=addr), mock.patch.object(handoff, "build_opener") as opener:
+                self.assertEqual(self.create(exit_code=2)["status"], "preflight_failed")
+                opener.assert_not_called()
+                self.assertNotIn("pending_handoff", self.state())
+        for addr in ("127.8.0.1:1234", "http://[::1]:1234", "https://localhost:1234"):
+            self.assertTrue(telemetry.language_server_url({"ANTIGRAVITY_LS_ADDRESS": addr}).startswith("http"))
+        self.assertEqual(telemetry.language_server_url({
+            "ANTIGRAVITY_LS_ADDRESS": "https://nonlocal.example:1234",
+            "CODEX_HANDOFF_ALLOW_NONLOCAL_LS": " YeS ",
+        }), "https://nonlocal.example:1234")
 
     def test_max_hops_guard(self):
         calls = self.service(self.source(metadata={"tags": [f"chain:{self.chain}", "hop:5"]}))
@@ -2046,11 +2521,37 @@ class HookTests(HandoffFixture):
         self.assertIn("上下文", stdout)
         self.assert_band(json.loads(stdout), "soft")
 
+    def test_compaction_preserves_same_turn_warning_and_rearms_verified_stop(self):
+        self.environ["CODEX_HANDOFF_MODE"] = "auto"
+        self.write_transcript(checkpoint(2), planner(170000, index=3))
+        user = "same original turn"
+        self.save_state(is_root=True, handed_off=True, handed_off_epoch=0, post_handoff_turn_active=True,
+                        handed_off_turn_hash=telemetry.hash_user_input(user))
+        self.assertIn("Handoff to successor already succeeded",
+                      self.message(self.hook(lastUserInput=user))["systemMessage"])
+        self.assertEqual(self.hook(lastUserInput=user), {})
+        self.assertEqual(self.hook("Stop")["decision"], "continue")
+
+    def test_stop_suppresses_pending_and_unverified_root_while_preinvocation_fails_open(self):
+        self.environ.update(CODEX_HANDOFF_MODE="auto", ANTIGRAVITY_LS_ADDRESS="http://nonlocal.example")
+        self.write_transcript(planner(170000))
+        self.save_state(is_root=True, pending_handoff={"attempt_tag": "attempt:123456789abc"})
+        self.assertEqual(self.hook("Stop"), {})
+        self.assertNotIn("stop_nudged_epoch", self.state())
+        self.save_state()
+        with mock.patch("codex_orch.context_hook.build_opener") as opener:
+            self.assertEqual(self.hook("Stop"), {})
+            self.assert_band(self.hook(), "hard")
+            opener.assert_not_called()
+        self.assertNotIn("is_root", self.state())
+        self.assertNotIn("stop_nudged_epoch", self.state())
+
     def test_stop_nudges_once_per_epoch_with_no_last_user_input(self):
         self.write_transcript(planner(170000))
         self.assertEqual(self.hook("Stop"), {})
         self.assertNotIn("stop_nudged_epoch", self.state())
         self.environ["CODEX_HANDOFF_MODE"] = " AuTo "
+        self.save_state(is_root=True)
         result = self.hook("Stop")
         self.assertEqual(result["decision"], "continue")
         self.assertIn("handoff.sh create --packet", result["reason"])
@@ -2114,5 +2615,5 @@ class HookTests(HandoffFixture):
                 self.save_state(**state)
                 self.assertEqual(self.hook("Stop"), {})
                 self.assertNotIn("stop_nudged_epoch", self.state())
-        self.save_state(hop_index=4, handed_off=False)
+        self.save_state(hop_index=4, handed_off=False, is_root=True)
         self.assertEqual(self.hook("Stop")["decision"], "continue")

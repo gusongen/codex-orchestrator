@@ -520,6 +520,10 @@ class TaskAttempt(_JsonRecord):
     last_log_change_at: float | None = None
     external_job_id: str | None = None
     job_state: str | None = None
+    submission_key: str | None = None
+    cancel_requested_at: float | None = None
+    last_kill_at: float | None = None
+    kill_attempts: int = 0
 
 
 @dataclass
@@ -543,6 +547,14 @@ class TaskRuntime(_JsonRecord):
     @property
     def active_attempt(self) -> TaskAttempt | None:
         return self.attempts[-1] if self.state == "running" and self.attempts else None
+
+    @property
+    def submitting_attempt(self) -> TaskAttempt | None:
+        return self.attempts[-1] if self.state == "submitting" and self.attempts else None
+
+    @property
+    def leased_attempt(self) -> TaskAttempt | None:
+        return self.attempts[-1] if self.state in ("running", "submitting") and self.attempts else None
 
 
 @dataclass

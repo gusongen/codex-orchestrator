@@ -168,6 +168,8 @@ def usage():
                               help="run a host command from the trusted contract")
     parser.add_argument("--verify-timeout", type=lambda value: integer(value, positive=True),
                         default=120, metavar="SECONDS", help="host verification timeout (default: 120)")
+    parser.add_argument("--verify-isolate-home", action="store_true",
+                        help="use a temporary home for host verification")
     parser.add_argument("--no-ownership-table", action="store_true",
                         help="skip ownership table injection into worker specs")
     tasks = parser.add_mutually_exclusive_group(required=True)
@@ -253,6 +255,7 @@ def prepare_tasks(options, out_dir, verify_requested):
     locks = {}
     contracts = {}
     verification_commands = {}
+    isolate_home = options.verify_isolate_home or verify.verify_isolate_home_from_env()
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("each manifest task must be an object")
@@ -322,8 +325,8 @@ def prepare_tasks(options, out_dir, verify_requested):
             if add_dirs and mode != "implement":
                 raise ValueError("--add-dir is supported only in implement mode")
             configs = options.config + value_list(entry, "extra_configs")
-            for key in ("allowed_paths", "protected_paths"):
-                verify.validate_path_globs(value_list(entry, key), key)
+            extra_allowed = value_list(entry, "allowed_paths")
+            extra_protected = value_list(entry, "protected_paths")
 
             root = repo_for(target)
             if options.worktree and root is None:
@@ -336,39 +339,42 @@ def prepare_tasks(options, out_dir, verify_requested):
                 isolation = "managed-worktree"
             if root is not None and root not in repos:
                 base_oid = git(root, "rev-parse", "--verify", "HEAD").stdout.decode("ascii").strip()
-                dirty = bool(git(root, "status", "--porcelain", "--untracked-files=normal").stdout)
+                dirty = bool(git(
+                    root, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none",
+                ).stdout)
                 common_dir = (root / git_path(git(root, "rev-parse", "--git-common-dir").stdout)).resolve()
                 repos[root] = (base_oid, dirty, common_dir, locks.setdefault(common_dir, Lock()))
             base_oid, dirty, common_dir, lock = repos.get(root, (None, False, None, None))
-            if isolation == "managed-worktree" and dirty and options.dirty_policy == "fail":
+            group = (root, base_oid)
+            if group not in contracts:
+                contracts[group] = ({}, "none") if root is None and options.contract is None else (
+                    verify.load_trusted_contract(root or target, base_oid, contract_path=options.contract)
+                )
+            plan = verify.resolve_host_verification_plan(
+                root or target, base_oid, loaded_contract=contracts[group],
+                verify_cmd=options.verify_cmd if root is not None else None,
+                verify_preset=options.verify_preset if root is not None else None,
+                verify_timeout_s=options.verify_timeout, extra_allowed=extra_allowed,
+                extra_protected=extra_protected,
+                dirty_policy="head" if options.dirty_policy == "head" else None,
+                isolate_home=isolate_home,
+            )
+            if isolation == "managed-worktree" and dirty and plan.dirty_policy != "head":
                 raise ValueError(f"Git checkout has uncommitted changes at {root}. "
                                  "Commit, stash, or remove local changes, or explicitly pass "
                                  "--dirty-policy head to start from clean HEAD.")
-            group = (root, base_oid)
-            if group not in contracts:
-                contract = {}
-                if root is not None or options.contract is not None:
-                    contract, _ = verify.load_trusted_contract(
-                        root if root is not None else target, base_oid or "",
-                        contract_path=options.contract,
-                    )
-                contracts[group] = contract
-                if verify_requested and root is not None:
-                    argv, source = verify.resolve_verify_argv(
-                        contract, verify_cmd=options.verify_cmd, verify_preset=options.verify_preset,
-                    )
-                    timeout = min(options.verify_timeout, contract.get("max_timeout_s", options.verify_timeout))
-                    verification_commands[group] = argv, source, timeout
-            contract = contracts[group]
-            contract_allowed = contract.get("allowed_paths", [])
-            allowed = entry.get("allowed_paths", contract.get("allowed_paths", []))
-            protected = list(dict.fromkeys(
-                [*contract.get("protected_paths", []), *entry.get("protected_paths", [])]
-            ))
+            if plan.max_timeout_s is not None:
+                overrides["timeout"] = verify.clamp_worker_timeout(
+                    overrides["timeout"], mode_timeout=profiles.default_timeout(config, mode=mode),
+                    max_timeout_s=plan.max_timeout_s,
+                )
+            if verify_requested and root is not None:
+                verification_commands.setdefault(group, plan)
+            allowed = entry.get("allowed_paths", plan.contract_allowed)
             if isolation != "managed-worktree" and (
                 (mode == "implement" and (verify_requested or options.contract is not None
-                                          or allowed or contract_allowed or protected))
-                or entry.get("allowed_paths") or entry.get("protected_paths")
+                                          or plan.contract_allowed or plan.protected_paths))
+                or extra_allowed or extra_protected
             ):
                 raise ValueError("parallel path policies and verification require a managed Git worktree")
         except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
@@ -378,7 +384,7 @@ def prepare_tasks(options, out_dir, verify_requested):
             "name": name, "mode": mode, "spec": spec, "dir": target, "out_dir": out_dir / name,
             "overrides": overrides, "flags": flags, "add_dirs": add_dirs, "configs": configs,
             "images": images, "schema": task_schema,
-            "allowed_paths": allowed, "contract_allowed": contract_allowed, "protected_paths": protected,
+            "allowed_paths": allowed, "protected_paths": plan.protected_paths, "verification_plan": plan,
             "declares_paths": "allowed_paths" in entry or "protected_paths" in entry,
             "profiles_file": options.profiles_file,
             "contract": options.contract if mode == "implement" else None,
@@ -588,15 +594,11 @@ def run_one(task, run_codex, options, table):
                 errors.append(f"patch custody mismatch: reconstructed tree {reconstructed_tree_oid} "
                               f"differs from final tree {final_tree_oid}")
                 returncode = 1
-            policies = verify.check_path_policies(
-                changed_files, allowed_paths=task["allowed_paths"], protected_paths=task["protected_paths"],
+            plan = task["verification_plan"]
+            policies = verify.check_scoped_path_policies(
+                changed_files, contract_allowed=plan.contract_allowed, extra_allowed=plan.extra_allowed,
+                protected_paths=plan.protected_paths,
             )
-            if task["contract_allowed"] and task["contract_allowed"] != task["allowed_paths"]:
-                contract_policy = verify.check_path_policies(changed_files, allowed_paths=task["contract_allowed"])
-                policies["allowed_violations"] = sorted(set(
-                    policies["allowed_violations"] + contract_policy["allowed_violations"]
-                ))
-                policies["ok"] = policies["ok"] and contract_policy["ok"]
             if not policies["ok"]:
                 violation_status = ("protected_path_violation" if policies["protected_violations"]
                                     else "scope_violation")
@@ -737,12 +739,13 @@ def run_verifications(groups, checks, trees, failed_groups, commands, worktrees)
         key = (root, base_oid)
         if not check["base_reconstruct_ok"] or key in failed_groups:
             continue
-        argv, source, timeout = commands[key]
+        plan = commands[key]
         out_path = worktrees.parent / (f"verification-{idx}.json" if multiple else "verification.json")
         record = verify.run_host_verification(
             root, base_oid=base_oid, patches=check["patches"], expected_tree_oid=trees[key],
-            verify_argv=argv, out_path=out_path, worktrees_parent=worktrees,
-            lock=groups[key][0][0]["lock"], timeout_s=timeout, policy_source=source,
+            verify_argv=plan.verify_argv, out_path=out_path, worktrees_parent=worktrees,
+            lock=groups[key][0][0]["lock"], timeout_s=plan.verify_timeout_s,
+            policy_source=plan.verify_source, isolate_home=plan.isolate_home,
         )
         runs.append({**record, "git_root": str(root), "verification_file": str(out_path)})
     ok = None

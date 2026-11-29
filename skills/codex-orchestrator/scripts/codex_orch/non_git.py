@@ -24,6 +24,13 @@ class FileSnapshot:
     size: int
     text: str | None
     symlink: bool = False
+    executable: bool = False
+
+    @property
+    def mode(self) -> str:
+        if self.symlink:
+            return "120000"
+        return "100755" if self.executable else "100644"
 
 
 def _workspace_files(root: Path, out_dir: Path):
@@ -59,8 +66,10 @@ def snapshot(root: Path, out_dir: Path) -> dict[str, FileSnapshot]:
             content = bytearray()
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                mode = os.fstat(stream.fileno()).st_mode
+                if not stat.S_ISREG(mode):
                     raise OSError(f"File type changed while taking snapshot: {path}")
+                executable = bool(mode & stat.S_IXUSR)
                 while chunk := stream.read(128 * 1024):
                     digest.update(chunk)
                     size += len(chunk)
@@ -72,7 +81,7 @@ def snapshot(root: Path, out_dir: Path) -> dict[str, FileSnapshot]:
                     value = content.decode("utf-8")
                 except UnicodeDecodeError:
                     pass
-            entry = FileSnapshot(digest.hexdigest(), size, value)
+            entry = FileSnapshot(digest.hexdigest(), size, value, executable=executable)
         else:
             continue
         result[path.relative_to(root).as_posix()] = entry
@@ -93,14 +102,14 @@ def _lines(text: str) -> list[str]:
     return [line + "\n" for line in complete] + ([last] if last else [])
 
 
-def write_diff(before: dict[str, FileSnapshot], after: dict[str, FileSnapshot],
-               out_path: Path, patch_path: Path) -> dict:
+def diff_snapshots(before: dict[str, FileSnapshot], after: dict[str, FileSnapshot]) -> tuple[dict, bytes]:
     added = sorted(after.keys() - before.keys())
     deleted = sorted(before.keys() - after.keys())
     modified = sorted(path for path in before.keys() & after.keys() if before[path] != after[path])
+    mode_changed = [path for path in modified if before[path].mode != after[path].mode]
     changed = sorted(added + modified + deleted)
-    entries = "\n".join(f"{path}:{after[path].sha256}" for path in sorted(after))
-    digest = hashlib.sha256(os.fsencode(entries)).hexdigest()
+    entries = [(path, entry.mode, entry.sha256) for path, entry in sorted(after.items())]
+    digest = hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode("ascii")).hexdigest()
 
     patch = []
     text_diff_omitted = []
@@ -112,7 +121,9 @@ def write_diff(before: dict[str, FileSnapshot], after: dict[str, FileSnapshot],
         old_label, new_label = _file_label("a", path), _file_label("b", path)
         if old is None or new is None:
             patch.append(f"diff --git {old_label} {new_label}\n")
-            patch.append("new file mode 100644\n" if old is None else "deleted file mode 100644\n")
+            patch.append(f"new file mode {new.mode}\n" if old is None else f"deleted file mode {old.mode}\n")
+        elif old.mode != new.mode:
+            patch.append(f"diff --git {old_label} {new_label}\nold mode {old.mode}\nnew mode {new.mode}\n")
         diff = difflib.unified_diff(
             _lines(old.text) if old else [], _lines(new.text) if new else [],
             fromfile=old_label if old else "/dev/null",
@@ -127,11 +138,18 @@ def write_diff(before: dict[str, FileSnapshot], after: dict[str, FileSnapshot],
         "modified": modified,
         "deleted": deleted,
         "changed_files": changed,
+        "mode_changed": mode_changed,
         "snapshot_digest": digest,
         "text_diff_omitted": text_diff_omitted,
-        "patch_file": str(patch_path),
         "patch_bytes": len(content),
     }
+    return result, content
+
+
+def write_diff(before: dict[str, FileSnapshot], after: dict[str, FileSnapshot],
+               out_path: Path, patch_path: Path) -> dict:
+    result, content = diff_snapshots(before, after)
+    result["patch_file"] = str(patch_path)
     _atomic_write(patch_path, content)
     _atomic_write(out_path, (json.dumps(result, indent=2) + "\n").encode("utf-8"))
     return result

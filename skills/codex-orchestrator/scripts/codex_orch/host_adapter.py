@@ -7,11 +7,10 @@ import os
 import re
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from .context_telemetry import is_child_payload
+from .context_telemetry import _unquote_tool_arg, is_child_payload
 
 HOST_ANTIGRAVITY = "antigravity"
 HOST_GEMINI_CLI = "gemini-cli"
@@ -38,20 +37,44 @@ SKIP_CODEX_RE = re.compile(
     r"skip\s+codex|without\s+codex|no\s+codex|direct\s+edit|你直接改|你直接写)",
     re.IGNORECASE,
 )
+_WRITE_TOOLS = {"write_file", "write_to_file"}
+_EDIT_TOOLS = {"edit_file", "replace", "replace_file_content", "multi_replace_file_content"}
+_DELEGATE_TOOLS = _WRITE_TOOLS | _EDIT_TOOLS
+READ_TOOLS = {"read_file", "view_file"}
 
 
-@dataclass(frozen=True)
-class HostAdapter:
-    host: str = HOST_ANTIGRAVITY
+class MalformedToolPayload(ValueError):
+    pass
 
-    def tool_call(self, payload: dict) -> object:
-        if "toolCall" in payload:
-            return payload.get("toolCall")
+
+def normalize_tool_payload(payload, *, guarded_tools=_DELEGATE_TOOLS | READ_TOOLS):
+    if not isinstance(payload, dict):
+        raise MalformedToolPayload
+    if "toolCall" in payload:
+        call = payload["toolCall"]
+        if not isinstance(call, dict):
+            raise MalformedToolPayload
+        name = call.get("name")
+        args = call.get("args", call.get("arguments"))
+    else:
         name = payload.get("tool_name")
         args = payload.get("tool_input")
-        if not isinstance(args, dict):
-            return None
-        return {"name": name, "args": args}
+    if not isinstance(name, str) or not (name := name.strip().lower()):
+        raise MalformedToolPayload
+    if name in guarded_tools and not isinstance(args, dict):
+        raise MalformedToolPayload
+    return name, args
+
+
+def guard_payload_error(guard_name: str, *, environ=None, internal: bool = False) -> dict[str, str]:
+    source = os.environ if environ is None else environ
+    # Never include payload fields or exception text, which can contain credentials.
+    detail = "internal error while evaluating tool payload" if internal else "malformed tool payload"
+    reason = f"{guard_name}: {detail}"
+    print(f"Warning: {reason}", file=sys.stderr)
+    if source.get("CODEX_GUARD_STRICT_PAYLOAD", "").strip().lower() in {"1", "true", "on", "yes"}:
+        return {"decision": "deny", "reason": reason}
+    return {"decision": "allow"}
 
 
 def _deny(reason: str) -> dict[str, str]:
@@ -101,29 +124,23 @@ def evaluate_guard_payload(
     environ: Mapping[str, str] | None = None,
     host: str = HOST_ANTIGRAVITY,
 ) -> dict[str, str]:
+    env = os.environ if environ is None else environ
     try:
-        if not isinstance(payload, dict):
+        tool_name, args = normalize_tool_payload(payload, guarded_tools=_DELEGATE_TOOLS)
+        if tool_name not in _DELEGATE_TOOLS:
             return {"decision": "allow"}
-
+        raw_path = next((
+            args[key].strip() for key in ("Path", "TargetFile", "path", "file_path", "AbsolutePath")
+            if isinstance(args.get(key), str) and args[key].strip()
+        ), "")
+        target_path = _unquote_tool_arg(raw_path).strip()
+        if not target_path or "\0" in target_path:
+            raise MalformedToolPayload
         last_user = str(payload.get("lastUserInput") or payload.get("last_user_input") or "")
         if SKIP_CODEX_RE.search(last_user) or is_child_payload(payload):
             return {"decision": "allow"}
 
-        tool_call = HostAdapter(host).tool_call(payload)
-        if not isinstance(tool_call, dict):
-            return {"decision": "allow"}
-
-        tool_name = str(tool_call.get("name") or "")
-        args = tool_call.get("args")
-        if not isinstance(args, dict):
-            return {"decision": "allow"}
-
-        target_path = str(
-            args.get("Path") or args.get("TargetFile") or args.get("path")
-            or args.get("file_path") or args.get("AbsolutePath") or ""
-        ).strip()
-        env = os.environ if environ is None else environ
-        if not target_path or is_safe_temp_or_config_path(target_path, environ=env) or not is_code_file(target_path):
+        if is_safe_temp_or_config_path(target_path, environ=env) or not is_code_file(target_path):
             return {"decision": "allow"}
 
         profile = env.get("CODEX_GUARD_PROFILE", "strict").strip().lower()
@@ -131,7 +148,7 @@ def evaluate_guard_payload(
         if profile == "pragmatic" and not DELEGATION_COMMAND_RE.search(last_user):
             limit = PRAGMATIC_EDIT_LIMIT
 
-        if tool_name in ("write_file", "write_to_file"):
+        if tool_name in _WRITE_TOOLS:
             content = str(args.get("Content") or args.get("CodeContent") or args.get("content") or "")
             if args.get("Append") is True:
                 line_count = len(content.splitlines())
@@ -147,7 +164,7 @@ def evaluate_guard_payload(
                 "delegated to Codex. "
             )
 
-        if tool_name in ("edit_file", "replace", "replace_file_content", "multi_replace_file_content"):
+        if tool_name in _EDIT_TOOLS:
             changed = 0
             if tool_name == "multi_replace_file_content":
                 chunks = args.get("ReplacementChunks")
@@ -169,15 +186,20 @@ def evaluate_guard_payload(
                 )
 
         return {"decision": "allow"}
+    except MalformedToolPayload:
+        return guard_payload_error("codex-delegate-guard", environ=env)
     except Exception:
-        # This PreToolUse hook must fail open on unexpected host input.
-        return {"decision": "allow"}
+        return guard_payload_error("codex-delegate-guard", environ=env, internal=True)
 
 
 def run_guard_cli(host: str = HOST_ANTIGRAVITY) -> int:
     try:
-        decision = evaluate_guard_payload(json.load(sys.stdin), host=host)
+        payload = json.load(sys.stdin)
+    except (ValueError, RecursionError):
+        decision = guard_payload_error("codex-delegate-guard")
     except Exception:
-        decision = {"decision": "allow"}
+        decision = guard_payload_error("codex-delegate-guard", internal=True)
+    else:
+        decision = evaluate_guard_payload(payload, host=host)
     print(json.dumps(decision, ensure_ascii=False))
     return 0
