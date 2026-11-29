@@ -18,7 +18,7 @@ Execute strictly in order:
 2. **Author Analysis Spec & Dispatch `analyze`**:
    * Write `/tmp/codex-orchestrator/<task-id>/spec-analyze.md` using the `analyze` section of `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/references/research-spec-template.md`.
    * Invoke directly via `run_command` (attach training curves or plots with repeatable `--image <FILE>` whenever visual evidence helps):
-     `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh analyze --dir "<workspace_or_corpus>" --structured --timeout 240 --spec /tmp/codex-orchestrator/<task-id>/spec-analyze.md --out-dir /tmp/codex-orchestrator/<task-id>/analyze`
+     `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh analyze --dir "<workspace_or_corpus>" --structured --timeout 1200 --spec /tmp/codex-orchestrator/<task-id>/spec-analyze.md --out-dir /tmp/codex-orchestrator/<task-id>/analyze` `analyze` defaults to `gpt-6.2-astra max default`.
    * When comparing `>= 3` runs, ablations, or modules, fan out via `run_codex_parallel.sh --mode analyze --structured --manifest ...`.
 3. **Spot-Check Calculations & Provenance**:
    * Confirm `structured_valid: true` and inspect `key_metrics`, `consistency_checks`, `anomalies_and_root_causes`, and `verification` exit codes in `last_message.md`.

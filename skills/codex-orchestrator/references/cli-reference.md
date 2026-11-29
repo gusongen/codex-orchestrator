@@ -10,7 +10,23 @@
 
 ## Declarative Profiles, Proof-of-Work & Opt-In Independent TDD
 
-* **Declarative Profiles ([`config/profiles.json`](../config/profiles.json))**: `consult` and `implement` default to `gpt-6.2-sol`. `review`, `resume`, `research`, `critique`, and `analyze` default to `gpt-6.2-astra` (resume can inherit its prior model). `verbosity_by_mode` sets `low` for `implement` and `medium` elsewhere, with explicit `--verbosity` and profile inheritance supported. Override routing with `--profiles-file` or `CODEX_ORCH_PROFILES_FILE`.
+The v4.3.0 defaults come from [`config/profiles.json`](../config/profiles.json). Override them with `--profiles-file` or `CODEX_ORCH_PROFILES_FILE`. The `max_cmds_by_mode` map distinguishes native and exec review.
+
+| Mode | Model | Effort | Speed | Verbosity | Wall timeout | Command budget |
+| --- | --- | --- | --- | --- | --- | --- |
+| `implement` | `gpt-6.2-sol` | `high` | `fast` | `low` | 1200 s | 24 |
+| `consult` | `gpt-6.2-astra` | `high` | `fast` | `medium` | 300 s | 12 |
+| `review` | `gpt-6.2-astra` | `max` | `default` | `high` | 1200 s | 16 for exec, 0 for native |
+| `critique` | `gpt-6.2-astra` | `max` | `default` | `high` | 1200 s | 16 |
+| `research`, `analyze` | `gpt-6.2-astra` | `max` | `default` | `high` | 1200 s | 18 |
+| `resume` | Prior model, or `gpt-6.2-astra` | `high` | Model capability | `medium` | 600 s | 16 |
+
+`effort_by_mode` falls back to `defaults.effort`. `speed_by_mode` applies when the caller lets the mode choose both model and effort. An explicit model or effort uses the resolved model's `low_medium_speed`, `high_speed`, or `max_speed` for the resolved effort. An omitted `max_speed` uses `default`. `--fast` selects `gpt-6.2-sol medium ultrafast`, and an explicit Codex `--profile` inherits routing when no other overrides apply.
+
+`timeout_by_mode` falls back to its `default` entry, then to 0 when the map or entry is absent. In the single runner, `--timeout 0` disables the wall timeout unless a trusted repository contract sets `max_timeout_s`, which still applies. In the parallel runner, an omitted timeout or a value of 0 delegates to each worker's single-runner timeout policy.
+
+Worker summaries report `tokens.uncached_input` as `max(0, input - cached)` when both counts are integers. Facts output includes `uncached=<N>` when measurable. Resume warns at 500,000 uncached input tokens or after a wall or stall timeout. Older summaries use input minus cached when available, with raw input as the fallback.
+
 * **Dispatch and Receipts**: `OUTPUT_CLARITY_FOOTER` asks exec workers for self-contained prose, exact anchors, and explicit verification gaps. Use `--no-clarity-footer` to omit it. `review --structured` uses `review-output-schema.json` with P0–P3 findings and unverified areas.
 * **Trusted Repo Contract (`.codex-orchestrator.json`)**: Optional JSON file read strictly from pre-run `base_oid` (`git show <base_oid>:.codex-orchestrator.json`) or `--contract <FILE>` (never from the candidate tree modified by Codex; rejects arbitrary `before_run` shell hooks). Supports `allowed_paths`, `protected_paths`, `dirty_policy`, `max_timeout_s`, and `verify_commands` (argv lists run with `shell=False` under stripped `build_child_env()`).
 * **Host-Side Proof-of-Work (`--verify-cmd` / `--verify-preset` / `--allowed-path` / `--protected-path`)**. Enforces path policies (exit `5` on violation) and writes host evidence to `verification.json` (exit `6` on failure). For Git, verification runs on a reconstructed candidate worktree.
@@ -45,10 +61,10 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 
 ## Context Telemetry & Native Session Handoff (`/handoff`, `v3.7`)
 
-* **Dual-Constraint Performance Thresholds (`config/profiles.json` `context_handoff`)**: Resolves Antigravity platform truncation limits (`cpLimit`: Gemini 4 / Orchestrator `512K`, Claude 5.5 / Gemini 3.8 `256K`, Claude 4.6 `160K`, Gemini 3.1 Pro `128K`, GPT-OSS `80K`; Orchestrator dual-model threads take the conservative minimum) and computes `Soft = min(200K, 45% × cpLimit)`, `Hard = min(300K, 65% × cpLimit)`, and `Emergency = 80% × cpLimit` (overridable via `CODEX_HANDOFF_*` env vars).
+* **Dual-Constraint Performance Thresholds (`config/profiles.json` `context_handoff`)**: Resolves Antigravity platform truncation limits (`cpLimit`: Gemini 4 / Orchestrator `512K`, Claude 5.5 / Gemini 3.8 `256K`, Claude 4.6 `160K`, Gemini 3.1 Pro `128K`, GPT-OSS `80K`; Orchestrator dual-model threads take the conservative minimum) and computes `Soft = min(240K, 45% × cpLimit)`, `Hard = min(340K, 65% × cpLimit)`, and `Emergency = 80% × cpLimit` (overridable via `CODEX_HANDOFF_*` env vars).
 * **Native Lifecycle Hook (`codex-context-handoff` in `hooks.json`)**: Fail-open `PreInvocation` + `Stop` guard (`hook_context_guard.py`, `timeout: 5s`) shares `$ANTIGRAVITY_APP_DATA_DIR/plugin_data/codex-orchestrator/handoff_state` with `handoff.sh`, skips child subagents, resets on `/compact` (`checkpoint_epoch`), fires each band at most once per epoch (omitting `systemMessage.metadata` by default to avoid Antigravity `v2.35.1`'s `ScrubInternalFields` map panic; opt in via `CODEX_HANDOFF_HOOK_METADATA=1`), guards against post-handoff split-brain edits, and supports `CODEX_HANDOFF_MODE=propose|auto|off` (`Stop` nudge active only in effective `auto` mode with `fullyIdle == true` and `continuationActive == false`).
 * **Lossless Handoff CLI (`scripts/handoff.sh`)**: `inspect` reads live transcript telemetry; `validate` & `create` enforce the 8-section Handoff Packet contract (`references/handoff-packet-template.md`), verify referenced paths & Git conflict-free status, redact/block secrets, append deterministic `## 9. Deterministic Runtime Snapshot`, preserve `projectId` / `environmentId` / `conversationGroupId` / active model (with tier fallback), enforce `max_hops` and per-epoch idempotency, and fall back cleanly with exit `7` (`ls_api_unreachable`) if local LS RPC is sandbox-blocked.
-* **Noise nudges** use the same transcript scan and fire at most once per checkpoint epoch for each type. Configure thresholds in `context_handoff.noise_nudge` and toggle them with `CODEX_NOISE_NUDGE`. They remain available with `CODEX_HANDOFF_MODE=off`.
+* **Noise nudges** use the same transcript scan and fire at most once per checkpoint epoch for each type. The default read threshold and rearm delta are both 8. Configure thresholds in `context_handoff.noise_nudge` and toggle them with `CODEX_NOISE_NUDGE`. They remain available with `CODEX_HANDOFF_MODE=off`.
 * **Chain inheritance** follows explicit `CODEX_HANDOFF_MODE`, then the successor's `handoff-mode:auto|propose` tag, then the profile default. `--resume-mode auto` tags and pre-seeds the successor, which can start the packet's optional parallel subagent track on its first turn. `inspect` reports `effective_mode` and `tool_activity`.
 
 ### Antigravity context limits
@@ -122,7 +138,7 @@ SCRIPTS=~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/sc
 
 # 1. Default 1-hop structured implementation with host-side Proof-of-Work
 "$SCRIPTS/run_codex.sh" implement \
-  --dir "/path/to/repo" --structured --timeout 240 --stall-timeout 120 \
+  --dir "/path/to/repo" --structured --timeout 1200 --stall-timeout 360 \
   --verify-cmd '["python3", "-m", "unittest", "discover", "-s", "tests"]' \
   --spec /tmp/codex-orchestrator/task-1/spec.md \
   --out-dir /tmp/codex-orchestrator/task-1/implement
@@ -139,7 +155,7 @@ SCRIPTS=~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/sc
 # 3. Parallel DAG implementation with auto ownership table, custody check & combined Proof-of-Work
 "$SCRIPTS/run_codex_parallel.sh" \
   --out-dir /tmp/codex-orchestrator/topic-1/stage1 \
-  --mode implement --structured --max-parallel 3 --timeout 240 \
+  --mode implement --structured --max-parallel 3 --timeout 1200 \
   --verify-preset unit --dir "/path/to/repo" \
   --manifest /tmp/codex-orchestrator/topic-1/manifest.json
 

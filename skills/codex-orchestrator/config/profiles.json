@@ -1,16 +1,16 @@
 {
-  "version": "4.2.0",
+  "version": "4.3.0",
   "valid_modes": ["consult", "implement", "review", "resume", "research", "critique", "analyze"],
   "valid_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "inherit"],
   "valid_speeds": ["default", "fast", "ultrafast", "inherit"],
   "valid_verbosities": ["low", "medium", "high", "inherit"],
   "valid_stdout_modes": ["auto", "compact", "facts", "full"],
-  "fast_preset": {"model": "gpt-6.2-sol", "effort": "low"},
+  "fast_preset": {"model": "gpt-6.2-sol", "effort": "medium"},
   "defaults": {
-    "effort": "medium",
+    "effort": "high",
     "model_by_mode": {
       "implement": "gpt-6.2-sol",
-      "consult": "gpt-6.2-sol",
+      "consult": "gpt-6.2-astra",
       "review": "gpt-6.2-astra",
       "resume": "gpt-6.2-astra",
       "research": "gpt-6.2-astra",
@@ -20,21 +20,21 @@
     "verbosity_by_mode": {
       "implement": "low",
       "consult": "medium",
-      "review": "medium",
+      "review": "high",
       "resume": "medium",
-      "research": "medium",
-      "critique": "medium",
-      "analyze": "medium"
+      "research": "high",
+      "critique": "high",
+      "analyze": "high"
     },
     "stdout_mode_by_mode": {"implement": "facts", "default": "auto"},
     "max_cmds_by_mode": {
-      "implement": 12,
-      "research": 10,
-      "analyze": 10,
-      "consult": 8,
-      "critique": 8,
-      "resume": 8,
-      "review_exec": 8,
+      "implement": 24,
+      "research": 18,
+      "analyze": 18,
+      "consult": 12,
+      "critique": 16,
+      "resume": 16,
+      "review_exec": 16,
       "review_native": 0
     },
     "schema_by_mode": {
@@ -43,6 +43,33 @@
       "critique": "critique-output-schema.json",
       "analyze": "analysis-output-schema.json",
       "default": "codex-output-schema.json"
+    },
+    "effort_by_mode": {
+      "consult": "high",
+      "implement": "high",
+      "review": "max",
+      "resume": "high",
+      "research": "max",
+      "critique": "max",
+      "analyze": "max"
+    },
+    "speed_by_mode": {
+      "implement": "fast",
+      "consult": "fast",
+      "review": "default",
+      "critique": "default",
+      "research": "default",
+      "analyze": "default"
+    },
+    "timeout_by_mode": {
+      "consult": 300,
+      "implement": 1200,
+      "review": 1200,
+      "resume": 600,
+      "research": 1200,
+      "critique": 1200,
+      "analyze": 1200,
+      "default": 1200
     }
   },
   "models": {
@@ -50,21 +77,24 @@
       "supports_ultrafast": true,
       "supports_verbosity": true,
       "low_medium_speed": "ultrafast",
-      "high_speed": "default"
+      "high_speed": "fast",
+      "max_speed": "default"
     },
     "gpt-6.2-astra": {
       "supports_ultrafast": false,
       "downgrade_ultrafast_to": "fast",
       "supports_verbosity": true,
       "low_medium_speed": "fast",
-      "high_speed": "default"
+      "high_speed": "fast",
+      "max_speed": "default"
     }
   },
   "fallback_model_capabilities": {
     "supports_ultrafast": true,
     "supports_verbosity": true,
     "low_medium_speed": "fast",
-    "high_speed": "default"
+    "high_speed": "fast",
+    "max_speed": "default"
   },
   "context_handoff": {
     "default_mode": "propose",
@@ -72,17 +102,17 @@
       "enabled": true,
       "remote_cmd_threshold": 4,
       "remote_streak_threshold": 3,
-      "read_file_threshold": 6,
-      "read_file_rearm_delta": 6,
+      "read_file_threshold": 8,
+      "read_file_rearm_delta": 8,
       "read_file_min_tokens": 45000,
       "read_file_min_ratio": 0.12,
       "read_spike_tokens": 25000
     },
     "soft_ratio": 0.45,
-    "soft_cap_tokens": 200000,
+    "soft_cap_tokens": 240000,
     "hard_ratio": 0.65,
-    "hard_cap_tokens": 300000,
-    "emergency_ratio": 0.80,
+    "hard_cap_tokens": 340000,
+    "emergency_ratio": 0.8,
     "checkpoint_fatigue_count": 2,
     "max_hops": 5,
     "default_context_limit": 160000,

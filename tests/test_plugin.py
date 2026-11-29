@@ -97,7 +97,7 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertIsInstance(plugin, dict)
         self.assertEqual(plugin["name"], "codex-orchestrator")
         self.assertEqual(plugin["displayName"], "Codex Orchestrator")
-        self.assertEqual(plugin["version"], "4.2.0")
+        self.assertEqual(plugin["version"], "4.3.0")
         self.assertEqual(json.loads(PROFILES.read_text(encoding="utf-8"))["version"], plugin["version"])
         self.assertEqual(plugin["logo"], "assets/logo.svg")
         self.assertTrue((ROOT / plugin["logo"]).is_file())
@@ -355,7 +355,7 @@ class AntigravityPluginTests(unittest.TestCase):
                 "深度调研 / 红队辩论 / 实验核查",
             ),
             RULES: ("Communication Charter v3.2", "Dynamic Structure Routing", charter.name),
-            ROOT / "README.md": ("v4.2.0", "Communication Charter v3.2", charter.name),
+            ROOT / "README.md": ("v4.3.0", "Communication Charter v3.2", charter.name),
             SKILLS / "codex-orchestrator" / "SKILL.md": ("Communication Charter v3.2", charter.name),
             SKILLS / "impl" / "SKILL.md": ("Communication Charter v3.2", "lightweight route", charter.name),
             SKILLS / "review" / "SKILL.md": ("Communication Charter v3.2", "review", charter.name),
@@ -390,7 +390,7 @@ class AntigravityPluginTests(unittest.TestCase):
             link = root / "co"
             link.symlink_to("target")
             self.assertIn("{run|parallel|dispatch|handoff}", self._run([str(link), "--help"]))
-            self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.2.0")
+            self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.3.0")
             for subcommand, script in (
                 ("run", "run_codex.sh"), ("parallel", "run_codex_parallel.sh"),
                 ("dispatch", "remote_dispatch.sh"), ("handoff", "handoff.sh"),
@@ -438,7 +438,7 @@ class AntigravityPluginTests(unittest.TestCase):
                 for prompt in prompts:
                     command = next(shlex.split(line) for line in prompt.splitlines() if " --timeout " in line)
                     self.assertEqual(Path(command[0]), SCRIPTS / "run_codex.sh")
-                    self.assertEqual(command[command.index("--timeout") + 1], str(config.get("timeout", 300)))
+                    self.assertEqual(command[command.index("--timeout") + 1], str(config.get("timeout", 1200)))
                 output, = results
                 if name == "research_parallel":
                     self.assertEqual(output["slices"][0]["result"]["verdict"], "blocked")
@@ -824,7 +824,8 @@ class CodexTestCase(unittest.TestCase):
                 print(event if isinstance(event, str) else json.dumps(event))
             print(json.dumps({"type": "turn.completed", "usage": {
                 "input_tokens": int(os.environ.get("TEST_CODEX_INPUT_TOKENS", "1")),
-                "cached_input_tokens": 0, "output_tokens": 1,
+                "cached_input_tokens": int(os.environ.get("TEST_CODEX_CACHED_INPUT_TOKENS", "0")),
+                "output_tokens": 1,
             }}))
             if stderr := os.environ.get("TEST_CODEX_STDERR"):
                 print(stderr, file=sys.stderr)
@@ -1001,9 +1002,9 @@ class CodexWrapperTests(CodexTestCase):
     def test_run_codex_read_only_structured_modes(self):
         image = self._image()
         for mode, schema_name, max_cmds in (
-            ("research", "research", 10),
-            ("critique", "critique", 8),
-            ("analyze", "analysis", 10),
+            ("research", "research", 18),
+            ("critique", "critique", 16),
+            ("analyze", "analysis", 18),
         ):
             with self.subTest(mode=mode):
                 self.out = self.temp / mode
@@ -1040,17 +1041,19 @@ class CodexWrapperTests(CodexTestCase):
             ['web_search="disabled"', 'web_search="live"'],
         )
 
-    def test_run_codex_sol_defaults_to_ultrafast_and_astra_stays_fast(self):
+    def test_run_codex_routes_defaults_and_cli_speed_overrides(self):
         for name, args, model, effort, speed in (
-            ("sol-medium", ("implement",), "gpt-6.2-sol", "medium", "ultrafast"),
-            ("sol-fast-preset", ("implement", "--fast"), "gpt-6.2-sol", "low", "ultrafast"),
-            ("sol-high", ("implement", "--effort", "high"), "gpt-6.2-sol", "high", "default"),
+            ("implement", ("implement",), "gpt-6.2-sol", "high", "fast"),
+            ("sol-fast-preset", ("implement", "--fast"), "gpt-6.2-sol", "medium", "ultrafast"),
+            ("sol-max", ("implement", "--model", "gpt-6.2-sol", "--effort", "max"),
+             "gpt-6.2-sol", "max", "default"),
             ("sol-high-override", ("implement", "--effort", "high", "--speed", "ultrafast"),
              "gpt-6.2-sol", "high", "ultrafast"),
-            ("sol-fast-override", ("implement", "--speed", "fast"), "gpt-6.2-sol", "medium", "fast"),
-            ("sol-consult", ("consult",), "gpt-6.2-sol", "medium", "ultrafast"),
-            ("astra-medium", ("research",), "gpt-6.2-astra", "medium", "fast"),
-            ("astra-downgrade", ("research", "--speed", "ultrafast"), "gpt-6.2-astra", "medium", "fast"),
+            ("sol-fast-override", ("implement", "--effort", "max", "--speed", "fast"),
+             "gpt-6.2-sol", "max", "fast"),
+            ("consult", ("consult",), "gpt-6.2-astra", "high", "fast"),
+            ("research", ("research",), "gpt-6.2-astra", "max", "default"),
+            ("astra-downgrade", ("research", "--speed", "ultrafast"), "gpt-6.2-astra", "max", "fast"),
         ):
             with self.subTest(name=name):
                 self.out = self.temp / name
@@ -1070,6 +1073,114 @@ class CodexWrapperTests(CodexTestCase):
                 if name == "astra-downgrade":
                     self.assertIn("gpt-6.2-astra does not support ultrafast", result.stderr)
 
+    def test_bundled_profile_defaults_for_every_mode(self):
+        from unittest.mock import patch
+
+        with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch import profiles
+        config = profiles.load_profiles(PROFILES)
+        sol, astra = "gpt-6.2-sol", "gpt-6.2-astra"
+        for mode, prior, model, effort, speed, verbosity, timeout, commands in (
+            ("implement", None, sol, "high", "fast", "low", 1200, 24),
+            ("consult", None, astra, "high", "fast", "medium", 300, 12),
+            ("review", None, astra, "max", "default", "high", 1200, 16),
+            ("critique", None, astra, "max", "default", "high", 1200, 16),
+            ("research", None, astra, "max", "default", "high", 1200, 18),
+            ("analyze", None, astra, "max", "default", "high", 1200, 18),
+            ("resume", None, astra, "high", "fast", "medium", 600, 16),
+            ("resume", sol, sol, "high", "fast", "medium", 600, 16),
+            ("resume", astra, astra, "high", "fast", "medium", 600, 16),
+        ):
+            with self.subTest(mode=mode, prior=prior):
+                self.assertEqual(profiles.resolve_execution_profile(config, mode=mode, prior_model=prior),
+                                 (model, effort, speed, []))
+                self.assertEqual(profiles.resolve_verbosity(config, mode=mode, model=model), (verbosity, []))
+                self.assertEqual(profiles.default_timeout(config, mode=mode), timeout)
+                self.assertEqual(profiles.default_max_cmds(config, mode=mode), commands)
+        self.assertEqual(profiles.resolve_execution_profile(config, mode="implement", fast_mode=True),
+                         (sol, "medium", "ultrafast", []))
+        self.assertEqual(profiles.default_max_cmds(config, mode="review", review_engine="native-review"), 0)
+        self.assertEqual(profiles.default_stdout_mode(config, mode="implement"), "facts")
+        self.assertEqual(profiles.DEFAULT_CONTEXT_HANDOFF, config["context_handoff"])
+        self.assertEqual(config["context_handoff"]["soft_cap_tokens"], 240000)
+        self.assertEqual(config["context_handoff"]["hard_cap_tokens"], 340000)
+
+    def test_profile_rejects_malformed_optional_routing(self):
+        from unittest.mock import patch
+
+        with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from codex_orch import profiles
+        path = self.temp / "profiles.json"
+        for key, value in (
+            ("effort_by_mode", []), ("effort_by_mode", {"typo": "high"}),
+            ("effort_by_mode", {"review": "invalid"}),
+            ("speed_by_mode", None), ("speed_by_mode", {"resume": "auto"}),
+            ("speed_by_mode", {"default": "fast"}),
+            ("timeout_by_mode", []), ("timeout_by_mode", {"typo": 0}),
+            ("timeout_by_mode", {"default": -1}), ("timeout_by_mode", {"review": True}),
+            ("timeout_by_mode", {"review": "600"}),
+            ("max_speed", "auto"), ("max_speed", None),
+        ):
+            with self.subTest(key=key, value=value):
+                config = self._read_json(PROFILES)
+                section = "fallback_model_capabilities" if key == "max_speed" else "defaults"
+                config[section][key] = value
+                path.write_text(json.dumps(config), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, key):
+                    profiles.load_profiles(path)
+
+    def test_wall_timeout_defaults_and_legacy_profile(self):
+        config = self._read_json(PROFILES)
+        for key in ("effort_by_mode", "speed_by_mode", "timeout_by_mode"):
+            del config["defaults"][key]
+        for capability in (*config["models"].values(), config["fallback_model_capabilities"]):
+            del capability["max_speed"]
+        config["version"] = "4.2.0"
+        config["defaults"]["effort"] = "medium"
+        legacy = self.temp / "legacy-profiles.json"
+        legacy.write_text(json.dumps(config), encoding="utf-8")
+        for name, flags, timeout, effort, speed in (
+            ("default", (), 300, "high", "fast"),
+            ("disabled", ("--timeout", "0"), 0, "high", "fast"),
+            ("override", ("--timeout", "30"), 30, "high", "fast"),
+            ("legacy", ("--profiles-file", legacy), 0, "medium", "fast"),
+            ("legacy-max", ("--profiles-file", legacy, "--effort", "max"), 0, "max", "default"),
+        ):
+            with self.subTest(name=name):
+                self.out = self.temp / name
+                self._consult(*flags)
+                summary = self._read_json(self.out / "summary.json")
+                self.assertEqual(summary["effort"], effort)
+                self.assertEqual(summary["speed"], speed)
+                self.assertEqual(summary["timeout_s"], timeout)
+
+    def test_parallel_timeout_zero_uses_worker_mode_default(self):
+        manifest = self._manifest([{"name": "inherited"}, {"name": "zero", "timeout": 0},
+                                   {"name": "positive", "timeout": 30}])
+        self._run_wrapper("run_codex_parallel.sh", "--manifest", manifest, "--dir", self.corpus,
+                          "--timeout", "0")
+        for name, seconds in (("inherited", 300), ("zero", 300), ("positive", 30)):
+            with self.subTest(name=name):
+                summary = self._read_json(self.out / name / "summary.json")
+                self.assertEqual(summary["timeout_s"], seconds)
+
+    def test_uncached_input_in_worker_facts_and_resume(self):
+        for cached, uncached in ((1_000_000, 250_000), (2_000_000, 0)):
+            with self.subTest(cached=cached):
+                self.out = self.temp / str(cached)
+                self.env["TEST_CODEX_INPUT_TOKENS"] = "1250000"
+                self.env["TEST_CODEX_CACHED_INPUT_TOKENS"] = str(cached)
+                result = self._consult("--stdout-mode", "facts")
+                summary = self._read_json(self.out / "summary.json")
+                self.assertEqual(summary["tokens"]["uncached_input"], uncached)
+                self.assertIn(f"tokens: in=1250000 cached={cached} uncached={uncached} out=1 reason=0",
+                              result.stdout)
+                self._run_wrapper("run_codex.sh", "resume", "--id", "test-thread", "--dir", self.corpus,
+                                  "--prompt", "Continue the inspection.")
+                resumed = self._read_json(self.out / "summary.json")
+                self.assertFalse(resumed["resume_bloat_warning"])
+                self.assertEqual(resumed["prior_session"]["input_tokens"], 1_250_000)
+
     def test_run_codex_verbosity_routing_and_override(self):
         profile_path = SKILLS / "codex-orchestrator" / "config" / "profiles.json"
         profiles = self._read_json(profile_path)
@@ -1086,7 +1197,7 @@ class CodexWrapperTests(CodexTestCase):
         for name, mode, flags, expected, config_values in (
             ("implement", "implement", (), "low", ["low"]),
             ("consult", "consult", (), "medium", ["medium"]),
-            ("research", "research", (), "medium", ["medium"]),
+            ("research", "research", (), "high", ["high"]),
             ("override", "consult", ("--verbosity", "high"), "high", ["high"]),
             ("config", "consult", ("-c", 'model_verbosity="high"'), "medium", ["medium", "high"]),
             ("inherit", "implement", ("--verbosity", "inherit"), "inherit", []),
@@ -1598,7 +1709,7 @@ class CodexWrapperTests(CodexTestCase):
         config = self._read_json(PROFILES)
         config["defaults"]["model_by_mode"]["consult"] = "fixture-model"
         config["defaults"]["max_cmds_by_mode"]["consult"] = 3
-        config["fallback_model_capabilities"]["low_medium_speed"] = "ultrafast"
+        config["defaults"]["speed_by_mode"]["consult"] = "ultrafast"
         config["defaults"]["schema_by_mode"]["consult"] = "research-output-schema.json"
         custom = self.temp / "profiles.json"
         custom.write_text(json.dumps(config), encoding="utf-8")
@@ -1770,13 +1881,14 @@ class CodexWrapperTests(CodexTestCase):
 
     def test_resume_bloat_warning_is_advisory(self):
         for status, tokens, reasons in (
-            ("ok", 1_000_000, ["prior input tokens (1,000,000) >= 1,000,000"]),
-            ("ok", 1_250_000, ["prior input tokens (1,250,000) >= 1,000,000"]),
+            ("ok", 1_000_000, ["prior uncached input tokens (1,000,000) >= 500,000"]),
+            ("ok", 1_250_000, ["prior uncached input tokens (1,250,000) >= 500,000"]),
             ("stall_timeout", 0, ["prior session ended with status 'stall_timeout'"]),
             ("timeout", 0, ["prior session ended with status 'timeout'"]),
-            ("timeout", 1_000_000, ["prior input tokens (1,000,000) >= 1,000,000",
+            ("timeout", 1_000_000, ["prior uncached input tokens (1,000,000) >= 500,000",
                                     "prior session ended with status 'timeout'"]),
-            ("ok", 120_000, []),
+            ("ok", 499_999, []),
+            ("ok", 500_000, ["prior uncached input tokens (500,000) >= 500,000"]),
         ):
             with self.subTest(status=status, tokens=tokens):
                 parent = self.temp / f"{status}-{tokens}"
@@ -2022,7 +2134,7 @@ class CodexWrapperTests(CodexTestCase):
         summary = self._read_json(self.out / "summary.json")
         argv = self._read_json(self.out / "codex-argv.json")
         prompt = (self.out / "review_prompt.md").read_text()
-        self.assertEqual((summary["review_engine"], summary["max_cmds"]), ("read-only-exec", 8))
+        self.assertEqual((summary["review_engine"], summary["max_cmds"]), ("read-only-exec", 16))
         self.assertIn("--skip-git-repo-check", argv)
         self.assertIn("notes.md", prompt)
         self.assertNotIn("git diff", prompt)
@@ -2070,7 +2182,7 @@ class CodexWrapperTests(CodexTestCase):
         self.assertEqual(summary["model"], session["model"])
         self.assertEqual(summary["add_dirs"], [str(extra)])
         self.assertEqual(summary["resume_bloat_reasons"], [
-            "prior input tokens (1,000,000) >= 1,000,000", "prior session ended with status 'timeout'",
+            "prior uncached input tokens (1,000,000) >= 500,000", "prior session ended with status 'timeout'",
         ])
         self.assertIn("resuming thread last-stub-thread", result.stderr)
         argv = self._read_json(self.out / "codex-argv.json")

@@ -6,7 +6,7 @@
 
 **Dual-Brain Engineering, Research, Session Continuity & Multi-Server GPU Orchestration for Google Antigravity**
 
-[![Version](https://img.shields.io/badge/version-v4.2.0-3B82F6?style=flat-square)](./plugin.json)
+[![Version](https://img.shields.io/badge/version-v4.3.0-3B82F6?style=flat-square)](./plugin.json)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-10B981?style=flat-square)](#-requirements--installation)
 [![Components](https://img.shields.io/badge/skills-9%20%7C%20agents%202%20%7C%20hooks%203-0F172A?style=flat-square)](#-skills--agents)
 [![Conformance](https://img.shields.io/badge/tests-229%20passing-10B981?style=flat-square)](#-verification--conformance)
@@ -20,7 +20,7 @@
 
 ## Overview
 
-**Codex Orchestrator** (`v4.2.0`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
+**Codex Orchestrator** (`v4.3.0`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
 
 - **Gemini** as **Principal Manager, Corpus Collector & Verifier** — owns specifications, objective artifact inspection, host-side Proof-of-Work, and synthesis.
 - **Local OpenAI Codex CLI** as **Staff Implementer, Independent Reviewer & Red-Team Analyst** — executes scoped patches in isolated worktrees, structured reviews, parallel DAG tasks, and blind critiques.
@@ -32,6 +32,11 @@ The [`bin/codex-orch`](./bin/codex-orch) command provides `run`, `parallel`, `di
 > Zero third-party Python dependencies (`python3 -I -B` stdlib + POSIX `bash`/`ssh`/`tar` only). Strict fail-closed exit codes, immutable per-attempt artifacts, and automatic secret redaction throughout.
 
 ---
+
+
+In v4.3.0, `implement` defaults to `gpt-6.2-sol high fast`, low verbosity, facts stdout, a 1200-second wall timeout, and a 24-command budget. `review`, `critique`, `research`, and `analyze` use `gpt-6.2-astra max default`, high verbosity, and a 1200-second wall timeout. `consult` uses `gpt-6.2-astra high fast` with a 300-second timeout, and `resume` inherits the prior model when available.
+
+Custom profiles can set `effort_by_mode`, `speed_by_mode`, `timeout_by_mode`, `max_cmds_by_mode`, and model-specific `max_speed`. Worker receipts and facts output report uncached input for resume decisions. The `context_handoff` defaults use 240K and 340K absolute caps with 45% and 65% ratios, and the read-noise threshold and rearm delta are both 8. [CLI reference](./skills/codex-orchestrator/references/cli-reference.md)
 
 ## Key Capabilities
 
@@ -131,7 +136,7 @@ SCRIPTS=~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/sc
 
 ```bash
 "$SCRIPTS/run_codex.sh" implement \
-  --dir "/path/to/repo" --worktree --structured --timeout 240 --stall-timeout 120 \
+  --dir "/path/to/repo" --worktree --structured --timeout 1200 --stall-timeout 360 \
   --verify-cmd '["python3", "-m", "unittest", "discover", "-s", "tests"]' \
   --spec /tmp/codex-orchestrator/task-1/spec.md \
   --out-dir /tmp/codex-orchestrator/task-1/implement
@@ -188,7 +193,7 @@ Designed for real heterogeneous research clusters (e.g., 8×A100 + 8×L20Z acros
 - **Guard Hooks (`hooks.json`)**:
   - `codex-delegate-guard` (`PreToolUse`) — routes new code files and substantial code edits through Codex unless the user explicitly opts out.
   - `codex-read-guard` (`PreToolUse`) — blocks unbounded main-loop reads above `20 KiB` and guides callers to bounded ranges (`<= 450` lines), targeted extraction, or `research`.
-  - `codex-context-handoff` (`PreInvocation` + `Stop`) — tracks dual-constraint model-aware watermarks (`Soft = min(200K, 45% × cpLimit)`, `Hard = min(300K, 65% × cpLimit)`), checkpoint-scoped `read_noise` / `remote_noise` nudges, and optional chain-inherited `auto` handoff.
+  - `codex-context-handoff` (`PreInvocation` + `Stop`) — tracks dual-constraint model-aware watermarks (`Soft = min(240K, 45% × cpLimit)`, `Hard = min(340K, 65% × cpLimit)`), checkpoint-scoped `read_noise` / `remote_noise` nudges, and optional chain-inherited `auto` handoff.
 - **Active Dispatch Continuity**: Detached `remote_dispatch.sh` controllers never block the `/handoff` Quiescence Gate and auto-register in `$PLUGIN_DATA/dispatch_runs.json` so `handoff.sh create` embeds a zero-SSH live `dispatch_runs` summary into Section 9 (or pin specific runs with `--dispatch-run-dir`).
 - **Verification Discipline**: Every delegated run follows **Communication Charter v3.2** ([`user-brief-template.md`](./skills/codex-orchestrator/references/user-brief-template.md)) — inspect `git diff --stat`, key hunks, and host `verification.json` before reading model prose, preserve exact evidence anchors, and strip internal shorthand.
 
@@ -215,7 +220,7 @@ agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 
 | Path | Role |
 | :--- | :--- |
-| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.2.0`) and brand icon |
+| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.3.0`) and brand icon |
 | [`SPEC.md`](./SPEC.md) | Formal behavioral specification (exit codes, patch custody, Proof-of-Work, TDD, handoff, and remote GPU scheduler) |
 | [`TODO.md`](./TODO.md) | Roadmap and milestone tracking |
 | [`hooks.json`](./hooks.json) | Root `PreToolUse` (`codex-delegate-guard`, `codex-read-guard`) and `PreInvocation` + `Stop` (`codex-context-handoff`) registrations |

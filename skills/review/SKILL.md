@@ -13,7 +13,7 @@ Execute strictly in order:
    * Run `git -C "<repo>" status --short` and `git -C "<repo>" diff --stat HEAD` via `run_command` to confirm the exact scope under review.
 2. **Run Single-Pass Structured Review**:
    * Invoke directly via `run_command` (no wrapper subagent needed for single-turn review):
-     `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh review --dir "<repo>" --uncommitted --structured --timeout 240 --out-dir /tmp/codex-orchestrator/review-$(date +%Y%m%d-%H%M%S) --prompt "Review all uncommitted changes thoroughly for correctness bugs, edge cases, backward-compatibility breaks, numerical/concurrency issues, and missing test coverage. Focus on any user-specified concerns."`
+     `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh review --dir "<repo>" --uncommitted --structured --timeout 1200 --out-dir /tmp/codex-orchestrator/review-$(date +%Y%m%d-%H%M%S) --prompt "Review all uncommitted changes thoroughly for correctness bugs, edge cases, backward-compatibility breaks, numerical/concurrency issues, and missing test coverage. Focus on any user-specified concerns."` `review` defaults to `gpt-6.2-astra max default`.
    * Note: passing `--structured` and `--prompt` automatically routes `review` through read-only exec with a bounded Git status/diff snapshot so structured JSON output works in one pass.
    * For non-Git review, use `review --dir "<directory>" --structured --prompt "<scope>"` and omit the Git snapshot and `--uncommitted`.
 3. **Spot-Check & Fact-Check**:

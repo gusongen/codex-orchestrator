@@ -17,7 +17,7 @@ Execute strictly in order:
    * Include pointers to concrete local files, metrics, or charts (use `--image <file>` when visual evidence matters).
 2. **Independent Codex Red-Team Pass (`critique`)**:
    * **Single critic (1-hop default)**: Write `/tmp/codex-orchestrator/<task-id>/spec-critique.md` using `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/references/research-spec-template.md` and invoke:
-     `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh critique --dir "<target_dir>" --structured --effort high --speed fast --ephemeral --timeout 240 --spec /tmp/codex-orchestrator/<task-id>/spec-critique.md --out-dir /tmp/codex-orchestrator/<task-id>/critique`
+     `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh critique --dir "<target_dir>" --structured --ephemeral --timeout 1200 --spec /tmp/codex-orchestrator/<task-id>/spec-critique.md --out-dir /tmp/codex-orchestrator/<task-id>/critique` `critique` defaults to `gpt-6.2-astra max default`. `consult` defaults to `gpt-6.2-astra high fast`.
    * **Multi-perspective critics (high-stakes decisions)**: Fan out `2–3` critic personas via `run_codex_parallel.sh --mode critique --structured --manifest ...` OR run the bundled Antigravity `/run-workflow` template `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/workflows/debate_multi_critic.py` via `run_workflow(ScriptPath=..., Args={"proposal_path": ..., "target_dir": ..., "out_dir": ...})`.
 3. **Adjudicate & Fact-Check Challenges**:
    * Read `summary.json` (`structured_valid: true`) and `last_message.md`.

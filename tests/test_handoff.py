@@ -474,13 +474,13 @@ class TelemetryTests(HandoffFixture):
         self.assertEqual((result.read_file_distinct_count, result.read_file_over_200_count), (0, 0))
 
     def test_telemetry_preserves_planner_tokens_behind_large_tool_output(self):
-        response = planner(320000, model="gemini-4-hydrogen-high")
+        response = planner(350000, model="gemini-4-hydrogen-high")
         tool_output = {"type": "GENERIC", "stepIndex": 2, "output": "x" * (512 * 1024)}
         self.write_transcript(response, tool_output)
         with mock.patch.object(telemetry, "_parse_transcript_row",
                                wraps=telemetry._parse_transcript_row) as decode:
             result = telemetry.read_transcript_telemetry(self.transcript)
-        self.assertEqual(result.active_tokens, 320000)
+        self.assertEqual(result.active_tokens, 350000)
         self.assertEqual(result.active_model, response["model"])
         self.assertEqual(result.recent_models, (response["model"],))
         self.assertEqual(result.last_planner_step_index, 1)
@@ -489,7 +489,7 @@ class TelemetryTests(HandoffFixture):
 
     def test_context_limits_and_threshold_boundaries(self):
         for model, limit, soft, hard, emergency in (
-            ("gemini-4-hydrogen-high", 512000, 200000, 300000, 409600),
+            ("gemini-4-hydrogen-high", 512000, 230400, 332800, 409600),
             (MODEL, 256000, 115200, 166400, 204800),
             ("claude-sonnet-4-6", 160000, 72000, 104000, 128000),
             ("gemini-3-1-pro-high", 128000, 57600, 83200, 102400),
@@ -695,7 +695,7 @@ class TelemetryTests(HandoffFixture):
         self.assertEqual(noise, DEFAULT_CONTEXT_HANDOFF["noise_nudge"])
         self.assertEqual(noise, {
             "enabled": True, "remote_cmd_threshold": 4, "remote_streak_threshold": 3,
-            "read_file_threshold": 6, "read_file_rearm_delta": 6,
+            "read_file_threshold": 8, "read_file_rearm_delta": 8,
             "read_file_min_tokens": 45000, "read_file_min_ratio": 0.12, "read_spike_tokens": 25000,
         })
         config_file.write_text(json.dumps(profiles), encoding="utf-8")
@@ -1567,10 +1567,10 @@ class HookTests(HandoffFixture):
 
         self.write_transcript(planner(80000, calls=slices(6, 6)))
         self.assertEqual(self.hook(), {})
-        self.write_transcript(planner(80000, calls=slices(12, 6)))
-        self.save_state(checkpoint_epoch=0, fired_nudges=["read_noise"], read_noise_l1_reads=6)
+        self.write_transcript(planner(80000, calls=slices(16, 6)))
+        self.save_state(checkpoint_epoch=0, fired_nudges=["read_noise"], read_noise_l1_reads=8)
         self.assertEqual(self.hook(), {})
-        for calls in (slices(8, 8), slices(6, 1, 200)):
+        for calls in (slices(8, 8), slices(8, 1, 200)):
             self.save_state()
             self.write_transcript(planner(80000, calls=calls))
             message = self.message(self.hook())["systemMessage"]
@@ -1644,14 +1644,14 @@ class HookTests(HandoffFixture):
         self.assert_nudge(self.hook(), "remote_noise", "remote-runner")
 
     def test_read_noise_requires_both_thresholds_and_skips_existing_research(self):
-        for plan in (self.noise_plan(30719, reads=6), self.noise_plan(reads=5),
-                     self.noise_plan(reads=6, subagent="Research")):
+        for plan in (self.noise_plan(30719, reads=8), self.noise_plan(reads=7),
+                     self.noise_plan(reads=8, subagent="Research")):
             self.write_transcript(plan)
             self.assertEqual(self.hook(), {})
-        self.write_transcript(self.noise_plan(reads=6, subagent="Research"),
-                              checkpoint(2), self.noise_plan(reads=6))
-        self.assert_nudge(self.hook(), "read_noise", "6 次", "80,000 tokens", "research",
-                          "6 次未限定范围", "请停止继续整文件 read_file", "StartLine/EndLine")
+        self.write_transcript(self.noise_plan(reads=8, subagent="Research"),
+                              checkpoint(2), self.noise_plan(reads=8))
+        self.assert_nudge(self.hook(), "read_noise", "8 次", "80,000 tokens", "research",
+                          "8 次未限定范围", "请停止继续整文件 read_file", "StartLine/EndLine")
         self.assertEqual(self.hook(), {})
         self.assertEqual(self.state()["fired_nudges"], ["read_noise"])
 
@@ -1662,7 +1662,7 @@ class HookTests(HandoffFixture):
             with self.subTest(model=model):
                 prefix = [checkpoint(index) for index in range(epoch)]
                 for tokens in (floor - 1, floor):
-                    row = self.noise_plan(tokens, reads=6)
+                    row = self.noise_plan(tokens, reads=8)
                     row["model"] = model
                     self.write_transcript(*prefix, row)
                     result = self.hook(modelName=model)
@@ -1694,30 +1694,30 @@ class HookTests(HandoffFixture):
         self.assertFalse(result.last_turn_had_read_file)
         self.assertEqual(self.hook(), {})
 
-    def test_read_noise_rearms_six_reads_after_ignored_l1_and_resets(self):
+    def test_read_noise_rearms_eight_reads_after_ignored_l1_and_resets(self):
         self.write_transcript(self.noise_plan(40000, reads=8))
         self.assert_nudge(self.hook(), "read_noise", "8 次")
         self.assertEqual(self.state()["read_noise_l1_reads"], 8)
-        self.write_transcript(self.noise_plan(40000, reads=13))
+        self.write_transcript(self.noise_plan(40000, reads=15))
         self.assertEqual(self.hook(), {})
-        self.write_transcript(self.noise_plan(40000, reads=14))
-        self.assert_nudge(self.hook(), "read_noise_l2", "14 次", "40,000 tokens", "200K", "rg/python3")
+        self.write_transcript(self.noise_plan(40000, reads=16))
+        self.assert_nudge(self.hook(), "read_noise_l2", "16 次", "40,000 tokens", "200K", "rg/python3")
         self.assertEqual(self.hook(), {})
         self.write_transcript(checkpoint(2), planner(40000))
         self.assertEqual(self.hook(), {})
         self.assertNotIn("read_noise_l1_reads", self.state())
         self.assertEqual(self.state()["fired_nudges"], [])
-        self.write_transcript(checkpoint(2), self.noise_plan(40000, reads=6))
-        self.assert_nudge(self.hook(), "read_noise", "6 次")
+        self.write_transcript(checkpoint(2), self.noise_plan(40000, reads=8))
+        self.assert_nudge(self.hook(), "read_noise", "8 次")
 
     def test_read_noise_rearms_after_drift_since_most_recent_research(self):
         prefix = [self.noise_plan(40000, reads=20, subagent="Research"),
                   self.noise_plan(40000, reads=11, subagent="RESEARCH")]
-        for tokens, reads in ((40000, 11), (30719, 12)):
+        for tokens, reads in ((40000, 15), (30719, 16)):
             self.write_transcript(*prefix, self.noise_plan(tokens, reads=reads))
             self.assertEqual(self.hook(), {})
-        self.write_transcript(*prefix, self.noise_plan(40000, reads=12))
-        self.assert_nudge(self.hook(), "read_noise_l2", "43 次", "12 次", "40,000 tokens")
+        self.write_transcript(*prefix, self.noise_plan(40000, reads=16))
+        self.assert_nudge(self.hook(), "read_noise_l2", "47 次", "16 次", "40,000 tokens")
         self.assertEqual(self.state()["fired_nudges"], ["read_noise_l2"])
         self.assertEqual(self.hook(), {})
 

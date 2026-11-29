@@ -24,7 +24,7 @@ from . import __version__
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 RUNS_DIR = Path("/tmp/codex-orchestrator")
-RESUME_BLOAT_TOKEN_THRESHOLD = 1_000_000
+RESUME_BLOAT_TOKEN_THRESHOLD = 500_000
 _SESSION_SEARCH_EXCLUDED_DIRS = {"attempts", "_worktrees", ".git", "__pycache__", "node_modules"}
 MODES = ("consult", "implement", "review", "resume", "research", "critique", "analyze")
 
@@ -60,7 +60,7 @@ Common options:
   --ephemeral              Run without persisting session files
   --worktree               Run in a managed Git worktree (unavailable for resume)
   -c, --config <k=v>       Additional Codex TOML configuration (repeatable)
-  --timeout <SECONDS>      Wall timeout (exit 124)
+  --timeout <SECONDS>      Wall timeout (mode default if omitted, 0 disables, exit 124)
   --stall-timeout <SECONDS> Event stream idle timeout (exit 125)
   --stdout-mode <MODE>     auto|compact|facts|full (implement defaults to facts, others to auto)
   --invocation-id <ID>     Non-empty run ID (defaults to a random UUID4 hex ID)
@@ -145,7 +145,7 @@ class Options:
     worktree: bool = False
     keep_worktree: bool = False
     config: list[str] = field(default_factory=list)
-    timeout: int = 0
+    timeout: int | None = None
     stall_timeout: int = 0
     stdout_mode: str = ""
     no_clarity_footer: bool = False
@@ -211,7 +211,8 @@ ENUM_FLAGS = {
     "speed": ("default", "fast", "ultrafast", "inherit"),
     "stdout-mode": ("auto", "compact", "facts", "full"),
 }
-POSITIVE_FLAGS = {"timeout", "stall-timeout", "verify-timeout"}
+POSITIVE_FLAGS = {"stall-timeout", "verify-timeout"}
+NONNEGATIVE_FLAGS = {"timeout", "max-cmds"}
 
 
 def parse_args(argv):
@@ -269,7 +270,7 @@ def parse_args(argv):
             expectation = "a value"
             if name in POSITIVE_FLAGS:
                 expectation = "a positive integer (seconds)"
-            elif name == "max-cmds":
+            elif name in NONNEGATIVE_FLAGS:
                 expectation = "a non-negative integer"
             elif name == "config":
                 expectation = "a <key=value> argument"
@@ -279,7 +280,7 @@ def parse_args(argv):
         if name in ENUM_FLAGS and value not in ENUM_FLAGS[name]:
             prefix = ", ".join(ENUM_FLAGS[name][:-1])
             raise UsageError(f"invalid {flag} '{value}'; expected {prefix}, or {ENUM_FLAGS[name][-1]}")
-        if name in POSITIVE_FLAGS or name == "max-cmds":
+        if name in POSITIVE_FLAGS or name in NONNEGATIVE_FLAGS:
             positive = name in POSITIVE_FLAGS
             if not re.fullmatch(r"[1-9][0-9]*" if positive else r"[0-9]+", value):
                 expectation = "a positive integer (seconds)" if positive else "a non-negative integer"
@@ -331,6 +332,7 @@ class PriorSession:
     model: str
     add_dirs: list[str]
     input_tokens: int
+    uncached_input_tokens: int
     status: str
     summary_path: str
 
@@ -351,9 +353,13 @@ def _session_summaries(root: Path, *, max_depth: int):
             yield path / "summary.json"
 
 
-def _prior_input_tokens(data: dict) -> int:
-    tokens = data.get("tokens")
-    raw = tokens.get("input") if isinstance(tokens, dict) else None
+def _uncached_input(input_tokens, cached_tokens) -> int | None:
+    if type(input_tokens) is int and type(cached_tokens) is int:
+        return max(0, input_tokens - cached_tokens)
+    return None
+
+
+def _prior_input_tokens(raw) -> int:
     if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
         return 0
     try:
@@ -467,7 +473,14 @@ def prior_session(thread_id, *, inherit_dirs, out_dir: Path | None = None,
                 dirs = []
             add_dirs = list(dict.fromkeys(d for d in dirs if isinstance(d, str) and os.path.isdir(d)))
             status = data.get("status")
-            return PriorSession(found_id, model, add_dirs, _prior_input_tokens(data),
+            tokens = data.get("tokens")
+            tokens = tokens if isinstance(tokens, dict) else {}
+            input_tokens = _prior_input_tokens(tokens.get("input"))
+            uncached = tokens.get("uncached_input")
+            if type(uncached) is not int or uncached < 0:
+                uncached = _uncached_input(tokens.get("input"), tokens.get("cached"))
+            return PriorSession(found_id, model, add_dirs, input_tokens,
+                                input_tokens if uncached is None else uncached,
                                 status if isinstance(status, str) else "", _immutable_summary_path(path, data))
     return None
 
@@ -487,7 +500,7 @@ class HostPolicy:
     isolated: bool
 
 
-def preflight_host(options, target, is_git, out):
+def preflight_host(options, target, is_git, out, *, mode_timeout):
     tdd_options = (options.tdd_test_dir is not None or options.tdd_test_path
                    or options.tdd_from_working_tree or options.tdd_allow_skips)
     explicit = (options.contract is not None or options.allowed_path or options.protected_path
@@ -548,10 +561,12 @@ def preflight_host(options, target, is_git, out):
     limit = contract.get("max_timeout_s")
     timeout = options.verify_timeout or 120
     if limit is not None:
-        if options.timeout > limit:
+        if options.timeout is not None and options.timeout > limit:
             raise UsageError(f"--timeout {options.timeout} exceeds contract max_timeout_s {limit}")
         timeout = min(timeout, limit)
-        if not options.timeout:
+        if options.timeout is None:
+            options.timeout = min(mode_timeout or limit, limit)
+        elif options.timeout == 0:
             options.timeout = limit
 
     argv, verify_source = [], source
@@ -695,7 +710,10 @@ def preflight(options):
                                  "Pass --worktree or run from a frozen /tmp copy of the scripts.")
 
     out = Path(options.out_dir or RUNS_DIR / f"{options.mode}-{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}").absolute()
-    host = preflight_host(options, target, inside_worktree, out)
+    mode_timeout = profiles.default_timeout(config, mode=options.mode)
+    host = preflight_host(options, target, inside_worktree, out, mode_timeout=mode_timeout)
+    if options.timeout is None:
+        options.timeout = mode_timeout
     prior = None
     bloat_reasons = []
     if options.mode == "resume":
@@ -705,9 +723,10 @@ def preflight(options):
         )
         if prior is not None:
             options.add_dir.extend(prior.add_dirs)
-            if prior.input_tokens >= RESUME_BLOAT_TOKEN_THRESHOLD:
+            if prior.uncached_input_tokens >= RESUME_BLOAT_TOKEN_THRESHOLD:
                 bloat_reasons.append(
-                    f"prior input tokens ({prior.input_tokens:,}) >= {RESUME_BLOAT_TOKEN_THRESHOLD:,}"
+                    f"prior uncached input tokens ({prior.uncached_input_tokens:,}) >= "
+                    f"{RESUME_BLOAT_TOKEN_THRESHOLD:,}"
                 )
             if prior.status in ("timeout", "stall_timeout"):
                 bloat_reasons.append(f"prior session ended with status '{prior.status}'")
@@ -1205,7 +1224,7 @@ def reject_json_constant(value):
 def event_telemetry(events_path):
     thread_id = ""
     commands = cmd_output_bytes = malformed = 0
-    tokens = {"input": 0, "cached": 0, "output": 0, "reasoning": 0}
+    tokens = {"input": 0, "cached": 0, "uncached_input": 0, "output": 0, "reasoning": 0}
     event_errors, seen_errors = [], set()
     modified_files, in_flight = {}, {}
     failed_commands = deque(maxlen=5)
@@ -1271,6 +1290,9 @@ def event_telemetry(events_path):
                         ("input", "input_tokens"), ("cached", "cached_input_tokens"),
                         ("output", "output_tokens"), ("reasoning", "reasoning_output_tokens"),
                     )}
+                    tokens["uncached_input"] = _uncached_input(
+                        usage.get("input_tokens"), usage.get("cached_input_tokens"),
+                    )
                 except (ValueError, TypeError, OverflowError):
                     malformed += 1
             elif etype in ("error", "turn.failed"):
@@ -1339,7 +1361,8 @@ def announce(summary, preview, schema_error, event_errors, stderr_tail):
     for key in ("duration_s", "commands", "cmd_output_kb", "budget_exceeded", "stdout_truncated"):
         print_field(key)
     tokens = summary["tokens"]
-    print(f"tokens: in={tokens['input']} cached={tokens['cached']} out={tokens['output']} reason={tokens['reasoning']}")
+    print(f"tokens: in={tokens['input']} cached={tokens['cached']} uncached={tokens['uncached_input']} "
+          f"out={tokens['output']} reason={tokens['reasoning']}")
     for key in ("stderr_errors", "dir", "sandbox", "thread_id", "out_dir", "summary_json", "last_message", "events", "stderr"):
         print_field(key)
 

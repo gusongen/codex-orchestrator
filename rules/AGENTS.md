@@ -15,9 +15,10 @@ Pair **Gemini** (Manager, Corpus Collector, Verifier) with **local Codex CLI** (
 
 * **Code Delegation (`PreToolUse` `codex-delegate-guard`)**: New code files and edits over the active guard limit MUST go through Codex (`run_codex.sh` / `/impl` / `/dag`) unless the user explicitly opts out (`不用codex`, `skip codex`, `你直接改`). In `/plan`, plan around Spec -> Codex -> layered verification.
 * **Read Guard (`codex-read-guard`)**. Use bounded reads, extraction, or `research` when the > 20 KB unbounded `read_file` guard fires.
-* **Local-Only & Anti-Bloat**: Keep Codex local-only and offline by default (`corpus/` frozen by Gemini outside Codex). Reserve `resume` for healthy short loops (`< 1,000,000` prior `tokens.input`, non-timeout); otherwise start a fresh `implement` run.
+* `implement` defaults to `gpt-6.2-sol high fast`. `review`, `critique`, `research`, and `analyze` default to `gpt-6.2-astra max default`.
+* **Local-Only & Anti-Bloat**: Keep Codex local-only and offline by default (`corpus/` frozen by Gemini outside Codex). Reserve `resume` for healthy short loops (`< 500,000` prior `tokens.uncached_input`, non-timeout); otherwise start a fresh `implement` run.
 * **Self-Hosting Safety**: Never run `implement` in-place against this plugin's own script directory; use `--worktree` or a frozen `/tmp` script copy.
-* **Context Handoff (`codex-context-handoff` / `/handoff`)**: Respect Soft/Hard watermarks (`min(200K, 45%)` / `min(300K, 65%)` of model `cpLimit`). Collect active subagent receipts and wait for in-session background tasks before `handoff.sh create`. After success, stop mutating the workspace and emit only the final Chinese receipt.
+* **Context Handoff (`codex-context-handoff` / `/handoff`)**: Respect Soft/Hard watermarks (`min(240K, 45%)` / `min(340K, 65%)` of model `cpLimit`). Collect active subagent receipts and wait for in-session background tasks before `handoff.sh create`. After success, stop mutating the workspace and emit only the final Chinese receipt.
   * Scope subagent work to a single atomic wave. Long remote jobs use Launch-Verify-Return.
   * `--resume-mode auto` carries auto-handoff forward unless explicit `CODEX_HANDOFF_MODE` overrides it.
 * **Read Before Orchestrating**: Load `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/SKILL.md` only when invoking Codex, DAG, TDD, or handoff orchestration.

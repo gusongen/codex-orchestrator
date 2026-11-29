@@ -17,11 +17,11 @@ Execute strictly in order:
    * Gather primary sources using Gemini's `search_web`, `browser` subagent, `read_file`, or external SSH fetches into `/tmp/codex-orchestrator/<task-id>/corpus/` along with `sources_index.json`.
    * Keep Codex **offline on the frozen `corpus/` by default**; pass `--web-search` only when live search inside Codex is explicitly desired.
 2. **Stage 1 — Heterogeneous Parallel Deep-Dive**:
-   * **Headless CLI batch (default)**: Author slice Specs + `manifest.json` and run `run_codex_parallel.sh --out-dir /tmp/codex-orchestrator/<task-id>/stage1 --mode research --structured --max-parallel 3 --dir /tmp/codex-orchestrator/<task-id>/corpus --timeout 240 --manifest /tmp/codex-orchestrator/<task-id>/manifest.json`.
+   * **Headless CLI batch (default)**: Author slice Specs + `manifest.json` and run `run_codex_parallel.sh --out-dir /tmp/codex-orchestrator/<task-id>/stage1 --mode research --structured --max-parallel 3 --dir /tmp/codex-orchestrator/<task-id>/corpus --timeout 1200 --manifest /tmp/codex-orchestrator/<task-id>/manifest.json`. `research` and `critique` default to `gpt-6.2-astra max default`. `consult` defaults to `gpt-6.2-astra high fast`.
    * **Native Antigravity `/run-workflow` card UI (optional for interactive read-only slices)**: Run `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/workflows/research_parallel.py` via `run_workflow(ScriptPath=..., Args={"corpus_dir": ..., "slices": [...], "out_dir": ..., "run_critique": true})`.
-   * For single-slice research, invoke 1-hop `run_codex.sh research --dir "<corpus_or_repo>" --structured --timeout 240 --spec ...` directly (read `last_message.md` if stdout was compacted).
+   * For single-slice research, invoke 1-hop `run_codex.sh research --dir "<corpus_or_repo>" --structured --timeout 1200 --spec ...` directly (read `last_message.md` if stdout was compacted).
 3. **Stage 2 — Blind Red-Team Cross-Check (Recommended for High-Stakes Decisions)**:
-   * Write a neutral synthesis draft (`/tmp/codex-orchestrator/<task-id>/draft.md`) and run one independent Codex `critique` pass (`run_codex.sh critique --dir /tmp/codex-orchestrator/<task-id> --structured --timeout 180 --spec ...`).
+   * Write a neutral synthesis draft (`/tmp/codex-orchestrator/<task-id>/draft.md`) and run one independent Codex `critique` pass (`run_codex.sh critique --dir /tmp/codex-orchestrator/<task-id> --structured --timeout 1200 --spec ...`).
 4. **Stage 3 — Source Spot-Check & Chinese Decision Brief**:
    * Verify `status == "ok"` and `structured_valid: true` in `summary.json` / `parallel-summary.json`.
    * Spot-check at least `2–3` core `claims` against their cited `source_ids` / `quote_or_location` directly via `read_file` (or source URL).

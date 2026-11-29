@@ -119,8 +119,8 @@ def usage():
     parser.add_argument("--web-search", action="store_true", help="enable web search for workers")
     parser.add_argument("--image", type=argument_path(readable_file), action="append", default=[],
                         metavar="FILE", help="attach an image to each worker prompt (repeatable)")
-    parser.add_argument("--timeout", type=lambda value: integer(value, positive=True),
-                        metavar="SECONDS", help="worker timeout in seconds")
+    parser.add_argument("--timeout", type=integer, metavar="SECONDS",
+                        help="worker timeout in seconds (0 uses the worker mode default)")
     parser.add_argument("--stall-timeout", type=lambda value: integer(value, positive=True),
                         metavar="SECONDS", help="worker inactivity timeout in seconds")
     parser.add_argument("--stdout-mode", choices=STDOUT_MODES,
@@ -296,7 +296,7 @@ def prepare_tasks(options, out_dir, verify_requested):
                 overrides["stdout_mode"] not in config.get("valid_stdout_modes", STDOUT_MODES)
             ):
                 raise ValueError(f"invalid stdout_mode: {overrides['stdout_mode']!r}")
-            for key, minimum in (("timeout", 1), ("stall_timeout", 1), ("max_cmds", 0)):
+            for key, minimum in (("timeout", 0), ("stall_timeout", 1), ("max_cmds", 0)):
                 if key in entry and (type(entry[key]) is not int or entry[key] < minimum):
                     raise ValueError(f"{key} must be an integer >= {minimum}")
             flags = {key: getattr(options, key) for key in BOOLEAN_FLAGS}
@@ -476,7 +476,7 @@ def worker_command(run_codex, task, invocation_id):
         cmd.extend(["--contract", str(task["contract"])])
     for key, flag in OVERRIDES.items():
         value = task["overrides"][key]
-        if value is not None:
+        if value is not None and (key != "timeout" or value != 0):
             cmd.extend([flag, str(value)])
     cmd.extend("--" + key.replace("_", "-") for key, enabled in task["flags"].items() if enabled)
     if task["schema"] is not None:
@@ -634,7 +634,7 @@ def run_one(task, run_codex, options, table):
         "wrapper_wall_s": wall,
         "commands": data.get("commands", 0),
         "cmd_output_kb": data.get("cmd_output_kb", 0.0),
-        "tokens": data.get("tokens", {"input": 0, "cached": 0, "output": 0, "reasoning": 0}),
+        "tokens": data.get("tokens", {"input": 0, "cached": 0, "uncached_input": 0, "output": 0, "reasoning": 0}),
         "stderr_errors": data.get("stderr_errors", 0),
         "thread_id": data.get("thread_id", "unknown"),
         "last_message": data.get("last_message", str(task_out / "last_message.md")),

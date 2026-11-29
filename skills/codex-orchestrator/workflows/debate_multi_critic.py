@@ -47,7 +47,7 @@ def normalize_result(result, schema, *list_fields):
 
 
 async def main():
-    timeout = args.get("timeout", 300)
+    timeout = args.get("timeout", 1200)
     runner = (Path(globals()["__file__"]).resolve().parents[1] / "scripts" / "run_codex.sh"
               if "__file__" in globals() else None)
     if runner is None or not runner.is_file():

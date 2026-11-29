@@ -16,16 +16,16 @@ DEFAULT_CONTEXT_HANDOFF: dict = {
         "enabled": True,
         "remote_cmd_threshold": 4,
         "remote_streak_threshold": 3,
-        "read_file_threshold": 6,
-        "read_file_rearm_delta": 6,
+        "read_file_threshold": 8,
+        "read_file_rearm_delta": 8,
         "read_file_min_tokens": 45000,
         "read_file_min_ratio": 0.12,
         "read_spike_tokens": 25000,
     },
     "soft_ratio": 0.45,
-    "soft_cap_tokens": 200000,
+    "soft_cap_tokens": 240000,
     "hard_ratio": 0.65,
-    "hard_cap_tokens": 300000,
+    "hard_cap_tokens": 340000,
     "emergency_ratio": 0.80,
     "checkpoint_fatigue_count": 2,
     "max_hops": 5,
@@ -149,6 +149,8 @@ def _validate_profiles(profiles: dict) -> None:
                 raise ValueError(f"{key} must list distinct supported values")
 
     for key, allowed_keys, required_keys, values in (
+        ("effort_by_mode", modes, set(), efforts),
+        ("speed_by_mode", modes, set(), speeds),
         ("verbosity_by_mode", modes, modes, profiles.get("valid_verbosities", VERBOSITIES)),
         ("stdout_mode_by_mode", modes | {"default"}, {"default"},
          profiles.get("valid_stdout_modes", STDOUT_MODES)),
@@ -159,6 +161,12 @@ def _validate_profiles(profiles: dict) -> None:
                     or not mapping.keys() <= allowed_keys
                     or any(value not in values for value in mapping.values())):
                 raise ValueError(f"invalid defaults.{key}")
+
+    if "timeout_by_mode" in defaults:
+        timeouts = defaults["timeout_by_mode"]
+        if (not isinstance(timeouts, dict) or not timeouts.keys() <= modes | {"default"}
+                or any(type(value) is not int or value < 0 for value in timeouts.values())):
+            raise ValueError("invalid defaults.timeout_by_mode")
 
     models_by_mode = defaults["model_by_mode"]
     budgets = defaults["max_cmds_by_mode"]
@@ -190,6 +198,8 @@ def _validate_profiles(profiles: dict) -> None:
             raise ValueError("model capabilities must declare boolean supports_verbosity")
         if any(capability.get(key) not in speeds for key in ("low_medium_speed", "high_speed")):
             raise ValueError("invalid model routing speed")
+        if "max_speed" in capability and capability["max_speed"] not in speeds:
+            raise ValueError("invalid model max_speed")
         if not capability["supports_ultrafast"] or "downgrade_ultrafast_to" in capability:
             downgrade = capability.get("downgrade_ultrafast_to")
             if downgrade not in speeds or downgrade == "ultrafast":
@@ -288,24 +298,31 @@ def resolve_execution_profile(
         default_model = defaults["model_by_mode"][mode]
         if mode == "resume" and prior_model:
             default_model = prior_model
-        default_effort = defaults["effort"]
+        default_effort = defaults.get("effort_by_mode", {}).get(mode, defaults["effort"])
 
-    model = model or default_model
-    effort = effort or default_effort
-    capabilities = profiles["models"].get(model, profiles["fallback_model_capabilities"])
+    resolved_model = model or default_model
+    resolved_effort = effort or default_effort
+    capabilities = profiles["models"].get(resolved_model, profiles["fallback_model_capabilities"])
     if not speed_explicit:
+        speeds_by_mode = defaults.get("speed_by_mode", {})
         if profile_name:
             speed = "inherit"
-        elif fast_mode or effort in ("low", "medium"):
+        elif fast_mode:
             speed = capabilities["low_medium_speed"]
-        else:
+        elif effort is None and model is None and mode in speeds_by_mode:
+            speed = speeds_by_mode[mode]
+        elif resolved_effort in ("low", "medium"):
+            speed = capabilities["low_medium_speed"]
+        elif resolved_effort == "high":
             speed = capabilities["high_speed"]
+        else:
+            speed = capabilities.get("max_speed", "default")
 
     warnings = []
     if speed == "ultrafast" and not capabilities["supports_ultrafast"]:
         speed = capabilities["downgrade_ultrafast_to"]
-        warnings.append(f"warning: {model} does not support ultrafast; downgrading speed to {speed}")
-    return model, effort, speed, warnings
+        warnings.append(f"warning: {resolved_model} does not support ultrafast; downgrading speed to {speed}")
+    return resolved_model, resolved_effort, speed, warnings
 
 
 def resolve_verbosity(
@@ -327,6 +344,11 @@ def resolve_verbosity(
 def default_stdout_mode(profiles: dict, *, mode: str) -> str:
     mapping = profiles.get("defaults", {}).get("stdout_mode_by_mode", {})
     return mapping.get(mode, mapping.get("default", "auto"))
+
+
+def default_timeout(profiles: dict, *, mode: str) -> int:
+    mapping = profiles["defaults"].get("timeout_by_mode", {})
+    return mapping.get(mode, mapping.get("default", 0))
 
 
 def default_max_cmds(profiles: dict, *, mode: str, review_engine: str = "") -> int:
