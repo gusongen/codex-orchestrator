@@ -20,17 +20,24 @@ _PRESERVED_KEYS = frozenset("""
 _PRESERVED_PREFIXES = ("LC_", "XDG_", "PYTHON", "CODEX_", "TEST_CODEX_")
 
 _URL_CREDENTIALS = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
-_SECRET = re.compile(
-    r"""(?i:(?<![\w-])(?:["']?x-antigravity-csrf-token["']?[ \t]*:|"""
-    r"""["']?ANTIGRAVITY_CSRF_TOKEN["']?[ \t]*[:=])[ \t]*"""
-    r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|[^\s,;}]+))"""
-    r"|(?i:Authorization|X-API-Key|x-codeium-csrf-token)\s*:\s*"
-    r"(?:(?i:Bearer|Basic)\s+[^\s,;]+|\S+)"
-    r"|(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{8,}"
-    r"|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+"
-    r"|sk-[A-Za-z0-9_-]{12,}|lin_api_[A-Za-z0-9_-]+"
-    r"|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]+|AKIA[0-9A-Z]{16}"
+_SECRET_RULES = (
+    ("CSRF token assignment",
+     r"""(?i:(?<![\w-])(?:["']?x-antigravity-csrf-token["']?[ \t]*:|"""
+     r"""["']?ANTIGRAVITY_CSRF_TOKEN["']?[ \t]*[:=])[ \t]*"""
+     r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|[^\s,;}]+))"""),
+    ("Authorization/API-Key header", r"(?i:Authorization|X-API-Key|x-codeium-csrf-token)\s*:\s*"
+     r"(?:(?i:Bearer|Basic)\s+[^\s,;]+|\S+)"),
+    ("Bearer token", r"(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    ("GitHub token", r"gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+"),
+    ("OpenAI-style key", r"sk-[A-Za-z0-9_-]{12,}"),
+    ("Linear API key", r"lin_api_[A-Za-z0-9_-]+"),
+    ("Google API key", r"AIza[0-9A-Za-z_-]{20,}"),
+    ("Slack token", r"xox[baprs]-[0-9A-Za-z-]+"),
+    ("AWS access key", r"AKIA[0-9A-Z]{16}"),
 )
+_SECRET = re.compile("|".join(f"({pattern})" for _, pattern in _SECRET_RULES))
+_SK_PROSE = re.compile(r"sk-[a-z]+(?:-[a-z]+)+")
+_SK_PROVIDER_PREFIXES = ("sk-proj-", "sk-svcacct-", "sk-admin-", "sk-live-", "sk-test-", "sk-ant-")
 
 
 def plugin_data_dir(
@@ -98,3 +105,40 @@ def secret_pattern_offsets(text: str) -> Iterator[int]:
     for pattern in (_SECRET, _URL_CREDENTIALS):
         for match in pattern.finditer(text):
             yield match.start()
+
+
+def _packet_secret_matches(text: str) -> Iterator[tuple[re.Match[str], str]]:
+    position = 0
+    while match := _SECRET.search(text, position):
+        rule = _SECRET_RULES[match.lastindex - 1][0]
+        start = match.start()
+        candidate = match[0]
+        if (rule == "OpenAI-style key" and start > 0
+                and text[start - 1].isascii() and text[start - 1].isalnum()
+                and _SK_PROSE.fullmatch(candidate) and not candidate.startswith(_SK_PROVIDER_PREFIXES)):
+            # A second credential can start inside the skipped candidate.
+            position = start + 1
+            continue
+        yield match, rule
+        position = match.end()
+
+
+def packet_secret_findings(text: str) -> list[tuple[int, str]]:
+    """Return sorted credential locations and rule names for a handoff packet."""
+    findings = [(match.start(), rule) for match, rule in _packet_secret_matches(text)]
+    findings.extend((match.start(), "URL credentials") for match in _URL_CREDENTIALS.finditer(text))
+    return sorted(findings)
+
+
+def redact_packet_secrets(text: str) -> str:
+    """Redact packet findings while preserving permitted identifiers and URL delimiters."""
+    spans = [match.span() for match, _ in _packet_secret_matches(text)]
+    spans.extend((match.start() + 3, match.end() - 1) for match in _URL_CREDENTIALS.finditer(text))
+    parts = []
+    end = 0
+    for start, stop in sorted(spans):
+        if start >= end:
+            parts.extend((text[end:start], "[REDACTED]"))
+        end = max(end, stop)
+    parts.append(text[end:])
+    return "".join(parts)

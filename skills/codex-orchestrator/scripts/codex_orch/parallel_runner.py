@@ -1,10 +1,15 @@
 """Run parallel workers and verify their patches against pinned Git bases."""
 
+from __future__ import annotations
+
 import argparse
 import json
+import math
 import os
 import re
+import select
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -12,12 +17,15 @@ import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from threading import Lock
+from typing import NamedTuple
 
-from . import profiles, verify
+from . import process_identity, profiles, supervisor, verify
 from .env import ensure_private_dir
 from .schema_check import preflight_schema
+from .supervisor import _read_darwin_process_info
 
 MODES = ("consult", "implement", "review", "research", "critique", "analyze")
 SPEEDS = ("default", "fast", "ultrafast", "inherit")
@@ -473,6 +481,9 @@ def worker_command(run_codex, task, invocation_id):
         add_dirs = [translate(path, root, worktree) for path in add_dirs]
     cmd = [run_codex, task["mode"], "--dir", str(target), "--out-dir", str(task["out_dir"]),
            "--invocation-id", invocation_id]
+    if task.get("live_group_id") is not None:
+        cmd.extend(["--live-group-id", task["live_group_id"], "--live-task-key", task["name"],
+                    "--live-workspace-dir", str(task["dir"])])
     spec = task.get("effective_spec", task["spec"])
     if spec is not None:
         cmd.extend(["--spec", str(spec)])
@@ -531,7 +542,376 @@ def read_worker_summary(path, previous, invocation_id):
     return data
 
 
-def run_one(task, run_codex, options, table):
+class _ProcessIdentity(NamedTuple):
+    table_start: str | None
+    process_start: str | None
+    darwin_start: str | None = None
+
+    def expected_table_start(self):
+        if self.table_start or self.darwin_start:
+            return self.table_start or self.darwin_start
+        if sys.platform.startswith("linux") and (self.process_start or "").isdecimal():
+            return self.process_start
+        return None
+
+
+def _read_linux_process_info(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = stat.rsplit(") ", 1)[1].split()
+        if fields[0] != "Z":
+            return int(fields[1]), int(fields[2]), fields[19]
+    except (OSError, IndexError, ValueError):
+        pass
+    return None
+
+
+def _read_linux_process_table(*, timeout_s):
+    deadline = time.monotonic() + timeout_s
+    table = {}
+    try:
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                if time.monotonic() >= deadline:
+                    return None
+                if entry.name.isdecimal():
+                    pid = int(entry.name)
+                    row = _read_linux_process_info(pid)
+                    if row is not None:
+                        table[pid] = row
+    except OSError:
+        return None
+    return table
+
+
+def _read_single_process(pid, *, timeout_s):
+    if sys.platform.startswith("linux"):
+        return _read_linux_process_info(pid)
+    if sys.platform == "darwin":
+        row = _read_darwin_process_info(pid)
+        if row is not None:
+            ppid, pgid, start = row
+            return ppid, pgid, supervisor._darwin_start_token(start)
+        return None
+    table = supervisor._read_process_table(pid=pid, timeout_s=timeout_s)
+    return table.get(pid) if table is not None else None
+
+
+def _cancel_duration(variable, default):
+    try:
+        value = float(os.environ.get(variable, default))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value >= 0 else default
+
+
+class ParallelCancellation:
+    def __init__(self, stack):
+        self._stack = stack
+        self._received = {}
+        self._lock = Lock()
+        self._active = set()
+        self._descendants = {}
+        self._registries = {}
+        self._registered_groups = set()
+        self._term_deadline = None
+        self._cleanup_deadline = None
+        self._cleanup_finished = False
+        self.uncleaned_descendants = []
+        self._read_process_table = supervisor._read_process_table
+        if sys.platform == "darwin":
+            self._read_process_table = supervisor._read_darwin_process_table
+        elif sys.platform.startswith("linux"):
+            self._read_process_table = _read_linux_process_table
+        self._grace = _cancel_duration("CODEX_ORCH_PARALLEL_CANCEL_GRACE_S", 3.0)
+        self._escalation = _cancel_duration("CODEX_ORCH_PARALLEL_CANCEL_ESCALATION_S", 2.0)
+        self._read_fd, self._write_fd = os.pipe()
+        stack.callback(os.close, self._read_fd)
+        stack.callback(os.close, self._write_fd)
+        os.set_blocking(self._write_fd, False)
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(signum, self._receive_signal)
+            stack.callback(signal.signal, signum, previous)
+
+    @property
+    def signum(self):
+        return self._received.get("first", (None,))[0]
+
+    def _receive_signal(self, signum, _frame):
+        # A single dict operation claims the first signal even if handlers nest.
+        received = (signum,)
+        if self._received.setdefault("first", received) is received:
+            with suppress(OSError):
+                os.write(self._write_fd, b"\0")
+
+    def start_wrapper(self, cmd, stdout, stderr, task_out):
+        with self._lock:
+            if self.signum is not None:
+                return None
+            fd, registry = tempfile.mkstemp(prefix=".child-processes-", suffix=".jsonl", dir=task_out)
+            os.close(fd)
+            self._stack.callback(Path(registry).unlink, missing_ok=True)
+            env = {**os.environ, supervisor.PROCESS_REGISTRY_ENV: registry}
+            if self.signum is not None:
+                return None
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                                    env=env, start_new_session=True)
+            self._active.add(proc)
+            self._registries[registry] = 0
+            if self.signum is not None:
+                self._forward_term()
+            return proc
+
+    def wait_wrapper(self, proc):
+        while True:
+            with self._lock:
+                if self.signum is not None:
+                    self._forward_term()
+                # A group leader's PID remains reserved until this critical section reaps it.
+                rc = proc.poll()
+                if rc is not None:
+                    self._active.remove(proc)
+                    return rc
+                if self._cleanup_finished:
+                    return -self.signum
+            time.sleep(0.02)
+
+    def _read_registries(self, deadline):
+        for path, offset in self._registries.items():
+            if time.monotonic() >= deadline:
+                break
+            with suppress(OSError):
+                with open(path, "rb") as registry:
+                    registry.seek(offset)
+                    while time.monotonic() < deadline:
+                        line = registry.readline()
+                        if not line.endswith(b"\n"):
+                            break
+                        self._registries[path] = registry.tell()
+                        try:
+                            entry = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(entry, dict):
+                            continue
+                        pid, pgid = entry.get("pid"), entry.get("pgid")
+                        start, darwin_start = entry.get("start"), entry.get("darwin_start")
+                        if type(pid) is int and pid > 1 and pid != os.getpid() and pgid == pid:
+                            start = start if isinstance(start, str) and start else None
+                            darwin_start = darwin_start if isinstance(darwin_start, str) and darwin_start else None
+                            if start or darwin_start:
+                                self._registered_groups.add(pgid)
+                                self._descendants[pid] = _ProcessIdentity(None, start, darwin_start)
+
+    def _verify_without_table(self, pid, identity, deadline):
+        expected = identity.expected_table_start()
+        if expected:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            row = _read_single_process(pid, timeout_s=min(0.1, remaining))
+            if row is not None:
+                if row[2] == expected:
+                    return row[1], expected
+                # A native mismatch establishes PID reuse even if ps reports the same second.
+                del self._descendants[pid]
+                self._registered_groups.discard(pid)
+                return None
+        try:
+            pgid = os.getpgid(pid)
+        except ProcessLookupError:
+            if pid not in self._registered_groups:
+                del self._descendants[pid]
+            return None
+        except (OSError, OverflowError):
+            return None
+        remaining = deadline - time.monotonic()
+        if identity.process_start is not None and remaining > 0:
+            live_start = process_identity.read_process_start(pid, timeout_s=min(0.1, remaining))
+            if live_start == identity.process_start:
+                return pgid, live_start
+        return None
+
+    def _refresh_descendants(self, deadline, *, for_signaling=False):
+        # Read registrations before sampling so a new entry cannot postdate the table.
+        self._read_registries(deadline)
+        remaining = deadline - time.monotonic()
+        # Leave time for single-PID verification if the full table times out.
+        timeout = min(0.2, remaining / 2 if for_signaling else remaining)
+        table = self._read_process_table(timeout_s=timeout) if timeout > 0 else None
+        verified = {}
+        seen = set(self._descendants)
+        for pid, identity in list(self._descendants.items()):
+            if time.monotonic() >= deadline:
+                break
+            if table is None:
+                if for_signaling:
+                    target = self._verify_without_table(pid, identity, deadline)
+                    if target is not None:
+                        verified[pid] = target
+                continue
+
+            row = table.get(pid)
+            if row is None:
+                if pid not in self._registered_groups:
+                    del self._descendants[pid]
+                continue
+            _, pgid, table_start = row
+            expected = identity.expected_table_start()
+            if expected is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                live_start = process_identity.read_process_start(pid, timeout_s=min(0.1, remaining))
+                if live_start is None or not self._matches_snapshot(pid, row, deadline):
+                    continue
+                matches = live_start == identity.process_start
+            else:
+                matches = expected == table_start
+            if not matches:
+                del self._descendants[pid]
+                self._registered_groups.discard(pid)
+                continue
+            if for_signaling and expected is not None and not self._matches_snapshot(pid, row, deadline):
+                continue
+            native_start = table_start if sys.platform == "darwin" else identity.darwin_start
+            self._descendants[pid] = _ProcessIdentity(table_start, identity.process_start, native_start)
+            verified[pid] = (pgid, table_start or identity.process_start)
+
+        def discover(pid):
+            if pid in seen:
+                return
+            seen.add(pid)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            row = table[pid]
+            process_start = process_identity.read_process_start(pid, timeout_s=min(0.1, remaining))
+            if self._matches_snapshot(pid, row, deadline):
+                _, pgid, table_start = row
+                darwin_start = table_start if sys.platform == "darwin" else None
+                self._descendants[pid] = _ProcessIdentity(table_start, process_start, darwin_start)
+                verified[pid] = (pgid, table_start)
+
+        parent = os.getpid()
+        for pgid in tuple(self._registered_groups):
+            if time.monotonic() >= deadline:
+                break
+            members = [] if table is None else [
+                pid for pid, row in table.items() if row[1] == pgid and pid > 1 and pid != parent
+            ]
+            if not members:
+                if not supervisor._target_exists(os.killpg, pgid):
+                    self._registered_groups.discard(pgid)
+                    self._descendants.pop(pgid, None)
+            elif pgid not in table or pgid in verified:
+                for pid in members:
+                    discover(pid)
+
+        if table is not None:
+            roots = [proc.pid for proc in self._active if proc.returncode is None
+                     and table.get(proc.pid, (None,))[0] == parent]
+            for root in (*roots, *verified):
+                if time.monotonic() >= deadline:
+                    break
+                for pid in supervisor._snapshot_descendants(root, table):
+                    if time.monotonic() >= deadline:
+                        break
+                    discover(pid)
+        return verified
+
+    @staticmethod
+    def _matches_snapshot(pid, row, deadline):
+        remaining = deadline - time.monotonic()
+        return remaining > 0 and _read_single_process(pid, timeout_s=min(0.1, remaining)) == row
+
+    def _signal(self, targets, sig):
+        groups = {proc.pid for proc in self._active if proc.returncode is None}
+        for pgid in groups:
+            with suppress(OSError):
+                os.killpg(pgid, sig)
+        supervisor._signal_targets(None, {pid: target for pid, target in targets.items()
+                                          if target[0] not in groups}, sig)
+
+    def _forward_term(self):
+        # The caller holds the lock so neither spawning nor reaping can race with signaling.
+        if self._term_deadline is not None:
+            return
+        self._term_deadline = time.monotonic() + self._grace
+        self._cleanup_deadline = self._term_deadline + self._escalation
+        targets = {}
+        if self._active or self._descendants or self._registries or self._registered_groups:
+            targets = self._refresh_descendants(self._cleanup_deadline, for_signaling=True)
+        self._signal(targets, signal.SIGTERM)
+
+    def watch(self):
+        with self._lock:
+            if self._active and self.signum is None:
+                self._refresh_descendants(time.monotonic() + 0.2)
+        # There is only one write, and the coordinator stops watching on cancellation.
+        select.select([self._read_fd], [], [], 0.05)
+
+    def terminate(self):
+        with self._lock:
+            if self._cleanup_finished:
+                return
+            self._forward_term()
+        escalated = False
+        while True:
+            with self._lock:
+                deadline = self._cleanup_deadline
+                if not escalated:
+                    deadline = max(deadline, time.monotonic() + 0.2)
+                # Read any final registrations from a wrapper that exited after the TERM snapshot.
+                if not (any(proc.returncode is None for proc in self._active)
+                        or self._descendants or self._registered_groups):
+                    self._read_registries(deadline)
+                    if not self._descendants:
+                        break
+                targets = self._refresh_descendants(deadline, for_signaling=True)
+                now = time.monotonic()
+                if now >= self._term_deadline:
+                    self._signal(targets, signal.SIGKILL)
+                    if not escalated:
+                        escalated = True
+                        self._cleanup_deadline = max(self._cleanup_deadline, time.monotonic() + 0.2)
+                    for proc in self._active:
+                        if proc.returncode is None:
+                            proc.poll()
+                if now >= self._cleanup_deadline:
+                    active = {proc.pid for proc in self._active if proc.returncode is None}
+                    self.uncleaned_descendants = sorted(active | self._descendants.keys() | self._registered_groups)
+                    if self.uncleaned_descendants:
+                        print(f"Warning: parallel cancellation could not confirm cleanup of PIDs or process groups "
+                              f"{self.uncleaned_descendants}.", file=sys.stderr)
+                    break
+            time.sleep(min(0.02, max(0, self._cleanup_deadline - time.monotonic())))
+        with self._lock:
+            self._cleanup_finished = True
+
+
+def cancelled_task(task, signum, *, started=False, wall=0):
+    return {
+        "task": task["name"],
+        "isolation": task["isolation"],
+        "mode": task["mode"],
+        "status": "cancelled",
+        "signal": signum,
+        "started": started,
+        "exit_code": 128 + signum,
+        "duration_s": wall,
+        "speed": task["overrides"]["speed"],
+        "commands": 0,
+        "changed_files": [],
+        "patch_file": None,
+        "last_message": str(task["out_dir"] / "last_message.md") if started else None,
+        "worktree_dir": str(task["worktree"]) if task["worktree"] is not None else None,
+    }
+
+
+def run_one(task, run_codex, options, table, cancellation):
+    if cancellation.signum is not None:
+        return cancelled_task(task, cancellation.signum)
     task_out = task["out_dir"]
     start = time.monotonic()
     returncode = 1
@@ -540,6 +920,7 @@ def run_one(task, run_codex, options, table):
     worktree = task["worktree"]
     invocation_id = uuid.uuid4().hex
     task_out_ready = False
+    proc = None
     try:
         ensure_private_dir(task_out)
         task_out_ready = True
@@ -553,8 +934,13 @@ def run_one(task, run_codex, options, table):
             if task["setup_error"]:
                 raise ValueError(task["setup_error"])
             cmd = worker_command(run_codex, task, invocation_id)
-            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
-            returncode = result.returncode
+            proc = cancellation.start_wrapper(cmd, stdout, stderr, task_out)
+            if proc is None:
+                return cancelled_task(task, cancellation.signum)
+            returncode = cancellation.wait_wrapper(proc)
+        if cancellation.signum is not None:
+            return cancelled_task(task, cancellation.signum, started=True,
+                                  wall=round(time.monotonic() - start, 3))
         data = read_worker_summary(summary_file, previous_summary, invocation_id)
         if data.get("status") != "ok" or data.get("exit_code") != 0:
             raise ValueError(f"worker summary.json reported status={data.get('status')!r}, "
@@ -569,6 +955,8 @@ def run_one(task, run_codex, options, table):
 
     worker_error_count = len(errors)
     wall = round(time.monotonic() - start, 3)
+    if cancellation.signum is not None:
+        return cancelled_task(task, cancellation.signum, started=proc is not None, wall=wall)
     changed_files = (data.get("modified_files") or []) if worktree is None else []
     patch_file = None
     patch_bytes = 0
@@ -607,7 +995,8 @@ def run_one(task, run_codex, options, table):
                               f"outside allowed paths={policies['allowed_violations']!r}")
                 returncode = 5
 
-            if returncode == 0 and not errors and custody_verified and not options.keep_worktrees:
+            if (returncode == 0 and not errors and custody_verified and not options.keep_worktrees
+                    and cancellation.signum is None):
                 remove_worktree(task["git_root"], worktree, task["lock"], registered=True)
                 worktree = None
         except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
@@ -658,6 +1047,8 @@ def run_one(task, run_codex, options, table):
                     allowed_violations=policies["allowed_violations"])
     if errors:
         data["error"] = "\n".join(errors)
+    if cancellation.signum is not None:
+        return cancelled_task(task, cancellation.signum, started=proc is not None, wall=wall)
     return data
 
 
@@ -732,10 +1123,12 @@ def check_merges(groups, worktrees, *, snapshot=False):
     return checks, trees
 
 
-def run_verifications(groups, checks, trees, failed_groups, commands, worktrees):
+def run_verifications(groups, checks, trees, failed_groups, commands, worktrees, cancellation):
     runs = []
     multiple = len(groups) > 1
     for idx, ((root, base_oid), check) in enumerate(zip(groups, checks), start=1):
+        if cancellation.signum is not None:
+            break
         key = (root, base_oid)
         if not check["base_reconstruct_ok"] or key in failed_groups:
             continue
@@ -746,6 +1139,7 @@ def run_verifications(groups, checks, trees, failed_groups, commands, worktrees)
             verify_argv=plan.verify_argv, out_path=out_path, worktrees_parent=worktrees,
             lock=groups[key][0][0]["lock"], timeout_s=plan.verify_timeout_s,
             policy_source=plan.verify_source, isolate_home=plan.isolate_home,
+            should_cancel=lambda: cancellation.signum is not None,
         )
         runs.append({**record, "git_root": str(root), "verification_file": str(out_path)})
     ok = None
@@ -787,6 +1181,30 @@ def main():
     run_codex = sys.argv[1]
     parser = usage()
     options = parser.parse_args(sys.argv[2:])
+    with ExitStack() as stack:
+        return run_parallel(run_codex, options, parser, ParallelCancellation(stack))
+
+
+def run_workers(tasks, run_codex, options, table, cancellation):
+    futures = []
+    with ThreadPoolExecutor(max_workers=min(options.max_parallel, len(tasks))) as pool:
+        for task in tasks:
+            if cancellation.signum is not None:
+                break
+            futures.append(pool.submit(run_one, task, run_codex, options, table, cancellation))
+        while cancellation.signum is None and any(not future.done() for future in futures):
+            cancellation.watch()
+        if cancellation.signum is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+            cancellation.terminate()
+    return [
+        futures[index].result() if index < len(futures) and not futures[index].cancelled()
+        else cancelled_task(task, cancellation.signum)
+        for index, task in enumerate(tasks)
+    ]
+
+
+def run_parallel(run_codex, options, parser, cancellation):
     verify_requested = options.verify_cmd is not None or options.verify_preset is not None
     try:
         if not options.out_dir:
@@ -801,6 +1219,9 @@ def main():
         return 127
 
     start = time.monotonic()
+    group_id = uuid.uuid4().hex
+    for task in tasks:
+        task["live_group_id"] = group_id
     ensure_private_dir(out_dir)
     worktrees = out_dir / "_worktrees"
     managed = [task for task in tasks if task["isolation"] == "managed-worktree"]
@@ -808,6 +1229,8 @@ def main():
         # Multiple invocations can point their merge checks at a shared worktrees parent.
         ensure_private_dir(worktrees.resolve())
     for task in managed:
+        if cancellation.signum is not None:
+            break
         path = worktrees / task["name"]
         try:
             add_worktree(task["git_root"], path, task["base_oid"], task["lock"])
@@ -816,11 +1239,12 @@ def main():
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:
             task["setup_error"] = error_text(exc)
 
-    with ThreadPoolExecutor(max_workers=min(options.max_parallel, len(tasks))) as pool:
-        futures = [pool.submit(run_one, task, run_codex, options, table) for task in tasks]
-        results = [future.result() for future in futures]
-    groups = patch_groups(tasks, results, include_empty=verify_requested)
-    checks, trees = check_merges(groups, worktrees, snapshot=verify_requested)
+    results = run_workers(tasks, run_codex, options, table, cancellation)
+    checks = []
+    if cancellation.signum is None:
+        groups = patch_groups(tasks, results, include_empty=verify_requested)
+        if cancellation.signum is None:
+            checks, trees = check_merges(groups, worktrees, snapshot=verify_requested)
     merge_ok = all(check["ok"] for check in checks) if checks else None
     failed_groups = {(task["git_root"], task["base_oid"]) for task, result in zip(tasks, results)
                      if result["exit_code"] != 0}
@@ -846,12 +1270,24 @@ def main():
                for result in results):
             summary["status"], exit_code = status, 5
             break
-    if verify_requested:
-        ok, records = run_verifications(groups, checks, trees, failed_groups, commands, worktrees)
+    if verify_requested and cancellation.signum is None:
+        ok, records = run_verifications(groups, checks, trees, failed_groups, commands, worktrees, cancellation)
         summary.update(verification_ok=ok, verification=records)
         if ok is False:
             summary["status"], exit_code = "verification_failed", 6
     summary_path = out_dir / "parallel-summary.json"
-    atomic_write(summary_path, (json.dumps(summary, indent=2) + "\n").encode("utf-8"))
-    print_summary(summary, summary_path)
-    return exit_code
+    while True:
+        signum = cancellation.signum
+        if signum is not None:
+            cancellation.terminate()
+            summary.update(status="cancelled", signal=signum, merge_ok=None, merge_check=[])
+            if cancellation.uncleaned_descendants:
+                summary.update(cleanup_incomplete=True, uncleaned_descendants=cancellation.uncleaned_descendants)
+            summary.pop("verification_ok", None)
+            summary.pop("verification", None)
+            exit_code = 128 + signum
+        atomic_write(summary_path, (json.dumps(summary, indent=2) + "\n").encode("utf-8"))
+        if cancellation.signum == signum:
+            print_summary(summary, summary_path)
+            if cancellation.signum == signum:
+                return exit_code

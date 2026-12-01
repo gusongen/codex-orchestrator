@@ -2,11 +2,31 @@
 
 ## Short Entrypoint and Workspace Modes
 
-* Run `bin/codex-orch` from the plugin root. Its `run`, `parallel`, `dispatch`, and `handoff` subcommands forward arguments to `scripts/run_codex.sh`, `scripts/run_codex_parallel.sh`, `scripts/remote_dispatch.sh`, and `scripts/handoff.sh` in the orchestrator skill, respectively.
+* Run `bin/codex-orch` from the plugin root. Its `run`, `parallel`, `dispatch`, `handoff`, `analytics`, and `doctor` subcommands forward arguments to `scripts/run_codex.sh`, `scripts/run_codex_parallel.sh`, `scripts/remote_dispatch.sh`, `scripts/handoff.sh`, `scripts/analytics.sh`, and `scripts/doctor.sh` in the orchestrator skill, respectively.
 * To use the optional `co` alias, run `mkdir -p ~/.local/bin` and `ln -sf "$PWD/bin/codex-orch" ~/.local/bin/co` from the plugin root with `~/.local/bin` on `PATH`.
 * `codex-orch run --mode <M>` is an alias for `codex-orch run <M>`. In a Git run with `--worktree`, pass `--keep-worktree` to retain the temporary worktree for post-run inspection.
 * For structured review of a non-Git directory, use `codex-orch run review --dir <DIR> --structured --prompt "<scope>"`. Use `review --tree` to review the whole repository in a Git or non-Git directory. It uses read-only exec and records `review_target: "tree"` in the summary. Non-Git Proof-of-Work uses a filesystem baseline instead of Git commit/tree identifiers.
 * Use `--allow-shared-non-git` on `parallel` only when explicitly opting into shared-directory execution for non-Git jobs. Shared execution requires coordination between writers.
+
+## Local Attempt Analytics
+
+`codex-orch analytics [--runs-dir DIR] [--format table|json]` groups terminal attempts by their recorded `mode`, `model`, and `effort`. Missing group values appear as `unknown`. The runs directory defaults to `/tmp/codex-orchestrator`, and output defaults to an ASCII table. JSON includes `routing_basis: recorded_request` because model and effort describe the recorded request.
+
+Analytics reads only local summaries. It never creates, modifies, or locks files. It scans to a maximum directory depth of 8 below the root and reads at most 2 MiB of JSON per summary, with a one-byte overflow check. It skips symlinks and the `_worktrees`, `.git`, `__pycache__`, and `node_modules` directories. It prefers immutable `attempts/attempt-NNN/summary.json` files and uses a run's top-level `summary.json` only when that run has no readable canonical summary. Aliases matching a known canonical attempt's `invocation_id` or `attempt_dir` are excluded. The report counts unreadable, oversized, and invalid summary files separately from encountered symlinks.
+
+Completion uses all terminal attempts. Verification and TDD pass rates use their respective attempt counts. Duration and uncached input averages include only records that supply a usable sample. Resumed attempts appear under `resumes`. Missing rates and averages appear as `-` in the table and `null` in JSON.
+
+Exit `0` means the scan succeeded, including when the root is empty or absent. Exit `2` means an argument was invalid or the root could not be scanned, including a symlinked runs root.
+
+## Local Installation Diagnostics
+
+`codex-orch doctor [--profiles-file PATH] [--codex-bin PATH] [--models-cache PATH] [--json]` checks Python 3.9 or newer, the Git and Codex executables, the profiles JSON, the root `hooks.json` interpreters and relative targets, and the directory selected by the plugin data configuration. `--profiles-file` defaults to the bundled configuration. `--codex-bin` defaults to the Codex executable found on `PATH`. `--json` emits a report with `ok` and a `checks` object.
+
+Doctor performs local inspection without creating files or directories, setting permissions, launching executables, or accessing the network. An absent plugin data directory is healthy and stays absent. A symlink, a non-directory, an owner mismatch, or any group or other permission bits produce an error.
+
+`--models-cache PATH` explicitly enables a read of that local Codex `models_cache.json`, bounded to 2 MiB with a one-byte overflow check. The comparison checks configured model names and the model and effort pairs used by mode defaults and the fast preset. It lists `matched_models`, `missing_models`, and `missing_efforts` in JSON. Cache problems and mismatches are advisory. The comparison has no effect on execution routing or subprocess arguments.
+
+Exit `0` means all checks were `ok` or `advisory`. Exit `1` means a required check reported `error`. Exit `2` means an argument was invalid.
 
 ## Declarative Profiles, Proof-of-Work & Opt-In Independent TDD
 
@@ -18,10 +38,12 @@ The v4.4.0 defaults come from [`config/profiles.json`](../config/profiles.json).
 | `consult` | `gpt-6.2-astra` | `high` | `fast` | `medium` | 300 s | 12 |
 | `review` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 16 for exec, 0 for native |
 | `critique` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 16 |
-| `research`, `analyze` | `gpt-6.2-astra` | `high` | `fast` | `high` | 1800 s | 18 |
-| `resume` | Prior model, or `gpt-6.2-astra` | `high` | Model capability | `medium` | 600 s | 16 |
+| `research`, `analyze` | `gpt-6.2-astra` | `xhigh` | `fast` | `high` | 1800 s | 18 |
+| `resume` | Prior model, or `gpt-6.2-astra` | Prior effort, or high | Model capability | `medium` | 600 s | 16 |
 
-`effort_by_mode` falls back to `defaults.effort`. `speed_by_mode` applies when the caller lets the mode choose both model and effort. An explicit model or effort uses the resolved model's `low_medium_speed`, `high_speed`, or `max_speed` for the resolved effort. An omitted `max_speed` uses `default`. `--fast` selects `gpt-6.2-sol medium ultrafast`, and an explicit Codex `--profile` inherits routing when no other overrides apply.
+`effort_by_mode` falls back to `defaults.effort`. For `resume`, `prior_effort` comes from the prior summary. Missing, empty, `inherit`, or invalid values use the bundled `resume` default of `high`. Explicit `--effort` overrides the recovered effort. `--fast` and an explicit Codex `--profile` take precedence over prior model and effort. With no other overrides, `--fast` selects `gpt-6.2-sol medium ultrafast` and `--profile` inherits routing.
+
+`speed_by_mode` applies in normal routing when the caller leaves both model and effort implicit and the mode has an entry. The bundled profile has no `resume` speed entry. With implicit speed, an explicit `--model` or `--effort`, or a mode without a speed entry, routes through the resolved model's `low_medium_speed`, `high_speed`, or `max_speed` for the resolved effort. An implicit `max_speed` of `default`, including when `max_speed` is omitted, leaves out `service_tier`. Explicit `--speed default` emits `-c service_tier="default"`.
 
 `timeout_by_mode` falls back to its `default` entry, then to 0 when the map or entry is absent. In the single runner, `--timeout 0` disables the wall timeout unless a trusted repository contract sets `max_timeout_s`, which still applies. In the parallel runner, an omitted timeout or a value of 0 delegates to each worker's single-runner timeout policy.
 
@@ -50,14 +72,14 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 | `verification_failed` | `6` | Host-side Proof-of-Work (`--verify-cmd`/`--verify-preset`) or TDD Stage GREEN failed (non-zero exit, tree mismatch, 0 collected tests, or unexpected skips without `--tdd-allow-skips`). |
 | `ls_api_unreachable` | `7` | The Language Server was unavailable or refused the request without an ambiguous create outcome. The validated packet, manifest, and fallback prompt remain on disk. |
 | `create_outcome_unknown` | `7` | A successor creation request may have reached the Language Server and reconciliation could not confirm the result. The artifacts and pending attempt are retained for reconciliation. |
-| `paused_quota` | child code or `75` | Child exited **non-zero** with unambiguous quota/rate-limit signals in `stderr` or JSONL `error`/`turn.failed` events (never triggered when `codex_exit_code == 0` or by normal command/prose output). |
+| `paused_quota` | Nonzero child exit code | The wrapper preserves the child exit code when `stderr` or a JSONL `error`/`turn.failed` event indicates a quota or rate-limit failure. Callers should check `status == "paused_quota"`. |
 | `timeout` | `124` | Hard monotonic wall timeout (`--timeout`) expired and triggered process-tree cleanup. |
 | `stall_timeout` | `125` | Opt-in monotonic event inactivity timeout (`--stall-timeout`) expired and triggered process-tree cleanup. |
 | `cancelled` | `128 + signal` | Wrapper/supervisor received `SIGTERM`/`SIGINT`, triggered process-tree cleanup, and failed closed even if the child exited `0`. |
 | `error` | child exit code / `1` | Child exited non-zero, custody check failed, or fresh matching `summary.json` / `invocation_id` missing. |
 
 * **Immutable Attempt History**: Every run records immutable files under `<out-dir>/attempts/attempt-NNN/` and atomically publishes top-level `summary.json` last (`resume` discovery ignores `attempts/*/`).
-* **Bounded Stdout (`--stdout-mode auto|compact|facts|full`)**: `implement` defaults to `facts` for structural counts, severity and verification rollups, and artifact pointers. `auto` compacts responses larger than 4096 bytes. Mid-flight agent messages are available in the failure summary on disk.
+* **Bounded Stdout (`--stdout-mode auto|compact|facts|full`)**. `stdout_mode_by_mode` selects `facts` for `implement`, `compact` for `review`, `critique`, `research`, `analyze`, and `resume`, and `auto` for `consult` and the default. `facts` reports structural counts, severity and verification rollups, and artifact pointers. `auto` compacts responses larger than 4096 bytes. Bounded previews preserve full receipts in `last_message.md` and `summary.json`. Mid-flight agent messages are available in the failure summary on disk.
 * **Self-Hosting Safety**: Both `.sh` shims invoke `exec python3 -I -B` and refuse in-place `implement` targeting `scripts/` without `--worktree`.
 
 ## Context Telemetry & Native Session Handoff (`/handoff`, `v4.4`)

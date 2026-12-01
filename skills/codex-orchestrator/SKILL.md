@@ -10,11 +10,13 @@ description: Orchestrate local OpenAI Codex CLI, isolated workers, native resear
 1. **Tier 0 — Main loop**. Handle single-fact lookups, docs/config edits, and small fixes within the active guard limit. Use bounded `read_file` with `StartLine`/`EndLine` and at most 200 lines for edits or spot-checks.
 2. **Tier 1 — Direct Codex**. Use `scripts/run_codex.sh` for a single-pass `implement`, `consult`, `review --structured`, `research`, `critique`, or `analyze`. Use `review --tree` for a whole-repository review. The unified `bin/codex-orch` entrypoint exposes `run`, `parallel`, `dispatch`, and `handoff`.
 3. **Tier 2 — Subagents and parallel work**.
-   - Dispatch built-in `research` with `invoke_subagent(TypeName="research")` for read-only local code or doc audits across >= 3 files or any > 20 KB file with zero Codex invocations. Ask for exact evidence anchors. `/research` pairs Gemini corpus collection with Codex research.
+   - Use targeted `rg` or `invoke_subagent(TypeName="research", Model="flash")` for deterministic fact, symbol, or test lookups. Name target files or symbols, read <= 6 slices of <= 200 lines, and return <= 8 `path:line` anchors plus unresolved questions. Use `Model="inherit"` for cross-module architecture or state-flow audits with explicit scope and a stopping condition. `/research` pairs Gemini corpus collection with Codex research.
    - Use `remote-runner` (prefer `Model="flash"`) for cross-host sync, Launch-Verify-Return, and remote probing or polling expected to take >= 2 turns.
    - Use `/dispatch` (`scripts/remote_dispatch.sh`) for dynamic GPU sweeps with work-stealing across heterogeneous clusters.
    - Use `codex-worker` to isolate noisy local test/build logs or multi-round Codex repair (<= 2 rounds).
    - Use `/dag` (`scripts/run_codex_parallel.sh`) for loosely coupled changes across >= 3 code files or > 200 lines. Use native `/swarm` when workers must coordinate mid-flight, then `/review` on the landed baseline. Read-only composition can use `/run-workflow` with the bundled workflows.
+
+- Open [Codex Monitor](sidecar://codex-orchestrator/codex_monitor/) for the built-in read-only panel showing live Codex runs, commands, narration, and replies.
 
 ## Guard Policy
 

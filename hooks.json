@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./skills/codex-orchestrator/scripts/hook_delegate_guard.py",
+            "command": "python3 -I -B ./skills/codex-orchestrator/scripts/hook_delegate_guard.py",
             "timeout": 10
           }
         ]
@@ -17,14 +17,14 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 ./skills/codex-orchestrator/scripts/hook_context_guard.py",
+        "command": "python3 -I -B ./skills/codex-orchestrator/scripts/hook_context_guard.py",
         "timeout": 5
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ./skills/codex-orchestrator/scripts/hook_context_guard.py",
+        "command": "python3 -I -B ./skills/codex-orchestrator/scripts/hook_context_guard.py",
         "timeout": 5
       }
     ]
@@ -36,7 +36,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./skills/codex-orchestrator/scripts/hook_read_guard.py",
+            "command": "python3 -I -B ./skills/codex-orchestrator/scripts/hook_read_guard.py",
             "timeout": 5
           }
         ]

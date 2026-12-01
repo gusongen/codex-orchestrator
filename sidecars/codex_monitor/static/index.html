@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex Monitor</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/render.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span id="brand-icon" class="brand-icon" aria-hidden="true"></span>
+        <h1>Codex Monitor</h1>
+        <span id="status" class="connection" data-state="waiting" role="status">连接中</span>
+      </div>
+      <div class="controls">
+        <div id="scopes" class="segmented" role="group" aria-label="任务范围">
+          <button type="button" data-scope="current" aria-pressed="true">当前范围</button>
+          <button type="button" data-scope="all" aria-pressed="false">本机全部</button>
+        </div>
+        <button id="refresh" class="icon-button" type="button" aria-label="刷新" title="刷新"></button>
+      </div>
+    </header>
+    <button id="live-banner" type="button" hidden></button>
+    <button id="switcher-bar" type="button" aria-controls="sidebar" aria-expanded="true" aria-describedby="switcher-count">
+      <span id="switcher-title" class="switcher-title">任务列表</span>
+      <span id="switcher-count" class="pill">0 项</span>
+      <span class="chevron" aria-hidden="true"></span>
+    </button>
+    <main class="workspace">
+      <aside id="sidebar" class="sidebar" data-open="true" aria-label="任务列表">
+        <div class="sidebar-tools">
+          <div class="sidebar-heading">
+            <div id="status-filters" class="segmented" role="group" aria-label="任务状态">
+              <button type="button" data-status="all" aria-pressed="true">全部</button>
+              <button type="button" data-status="running" aria-pressed="false">运行中</button>
+              <button type="button" data-status="failed" aria-pressed="false">失败</button>
+            </div>
+            <span id="run-count" class="pill">0 项</span>
+          </div>
+          <label class="search-box">
+            <span id="search-icon" aria-hidden="true"></span>
+            <input id="run-search" type="search" aria-label="搜索任务" placeholder="搜索标题、仓库、模型…" autocomplete="off">
+          </label>
+        </div>
+        <section id="runs" aria-label="匹配任务"></section>
+        <button id="load-more" class="load-more" type="button" hidden>加载更多</button>
+      </aside>
+      <div id="detail" class="detail-pane" hidden>
+        <header class="detail-header">
+          <div class="detail-heading">
+            <h2 id="detail-title"></h2>
+            <span id="detail-status"></span>
+            <span id="detail-clock" class="clock" aria-label="任务耗时"></span>
+          </div>
+          <div id="overview" class="metadata"></div>
+          <p id="silence" class="muted" hidden></p>
+        </header>
+        <div id="detail-tabs" role="tablist" aria-label="任务详情">
+          <button id="tab-stream" type="button" role="tab" data-tab="stream" aria-controls="stream" aria-selected="true">实时流<span id="stream-indicator" class="pill" hidden></span></button>
+          <button id="tab-reply" type="button" role="tab" data-tab="reply" aria-controls="reply" aria-selected="false" tabindex="-1">回复<span id="reply-indicator" class="status-dot" aria-label="有回复" hidden></span></button>
+          <button id="tab-artifacts" type="button" role="tab" data-tab="artifacts" aria-controls="artifacts" aria-selected="false" tabindex="-1">变更与验证<span id="artifacts-indicator" class="pill" hidden></span></button>
+        </div>
+        <section id="stream" class="tab-panel stream-panel" role="tabpanel" aria-labelledby="tab-stream">
+          <section id="active-section" aria-labelledby="active-heading" hidden>
+            <h3 id="active-heading">执行中的命令 <span id="active-count" class="pill"></span></h3>
+            <div id="active-commands"></div>
+          </section>
+          <div class="stream-toolbar">
+            <div id="event-filters" class="event-filters" role="group" aria-label="事件类型"></div>
+            <button id="order-toggle" class="quiet-button" type="button">正序</button>
+          </div>
+          <div id="stream-scroll" class="stream-scroll" tabindex="0">
+            <p id="stream-note" class="empty-state" role="status"></p>
+            <div id="timeline"></div>
+          </div>
+          <button id="jump-bottom" class="jump-bottom" type="button" hidden>回到底部</button>
+        </section>
+        <section id="reply" class="tab-panel scroll-panel" role="tabpanel" aria-labelledby="tab-reply" hidden>
+          <div class="reply-toolbar">
+            <div id="reply-mode-toggle" class="segmented" role="group" aria-label="回复显示方式">
+              <button type="button" data-mode="rendered" aria-pressed="true">渲染</button>
+              <button type="button" data-mode="raw" aria-pressed="false">原文</button>
+            </div>
+            <span id="reply-copy"></span>
+          </div>
+          <div id="reply-content"></div>
+          <details id="narrations" class="disclosure" hidden>
+            <summary id="narrations-title"></summary>
+            <div id="narrations-content"></div>
+          </details>
+        </section>
+        <section id="artifacts" class="tab-panel scroll-panel" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
+          <div id="artifacts-content"></div>
+        </section>
+      </div>
+      <p id="detail-empty" class="empty-state detail-empty">选择任务查看详情</p>
+    </main>
+  </div>
+</body>
+</html>

@@ -18,7 +18,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import compact_stdout, env, non_git, schema_check, supervisor, verify
+from . import compact_stdout, env, live_state, non_git, schema_check, supervisor, verify
+from .live_state import reject_json_constant
 from . import __version__
 
 
@@ -63,7 +64,10 @@ Common options:
   -c, --config <k=v>       Additional Codex TOML configuration (repeatable)
   --timeout <SECONDS>      Wall timeout (mode default if omitted, 0 disables, exit 124)
   --stall-timeout <SECONDS> Event stream idle timeout (exit 125)
-  --stdout-mode <MODE>     auto|compact|facts|full (implement defaults to facts, others to auto)
+  --stdout-mode <MODE>     auto|compact|facts|full
+                           implement defaults to facts.
+                           review/critique/research/analyze/resume default to compact.
+                           consult and the default use auto.
   --invocation-id <ID>     Non-empty run ID (defaults to a random UUID4 hex ID)
   --max-cmds <N>           Prompt command budget (0 disables the footer)
   --no-clarity-footer      Skip the Output Clarity Contract in exec prompts
@@ -152,6 +156,9 @@ class Options:
     stdout_mode: str = ""
     no_clarity_footer: bool = False
     invocation_id: str = ""
+    live_group_id: str | None = None
+    live_task_key: str | None = None
+    live_workspace_dir: str | None = None
     max_cmds: int | None = None
     add_dir: list[str] = field(default_factory=list)
     structured: bool = False
@@ -197,7 +204,8 @@ class Options:
 
 VALUE_FLAGS = frozenset("""
     dir spec prompt model effort speed verbosity profile profiles-file config timeout stall-timeout
-    stdout-mode invocation-id max-cmds add-dir schema image out-dir base commit id sandbox
+    stdout-mode invocation-id live-group-id live-task-key live-workspace-dir
+    max-cmds add-dir schema image out-dir base commit id sandbox
     contract allowed-path protected-path verify-cmd verify-preset verify-timeout tdd-test-dir
     tdd-test-path
 """.split())
@@ -340,6 +348,7 @@ class PriorSession:
     uncached_input_tokens: int
     status: str
     summary_path: str
+    effort: str = ""
 
 
 def _session_summaries(root: Path, *, max_depth: int):
@@ -473,6 +482,9 @@ def prior_session(thread_id, *, inherit_dirs, out_dir: Path | None = None,
             model = data.get("model")
             if not isinstance(model, str) or model == "inherit" or "\0" in model:
                 model = ""
+            effort = data.get("effort")
+            if not isinstance(effort, str) or effort == "inherit" or "\0" in effort:
+                effort = ""
             dirs = data.get("add_dirs")
             if not inherit_dirs or not isinstance(dirs, list):
                 dirs = []
@@ -486,7 +498,8 @@ def prior_session(thread_id, *, inherit_dirs, out_dir: Path | None = None,
                 uncached = _uncached_input(tokens.get("input"), tokens.get("cached"))
             return PriorSession(found_id, model, add_dirs, input_tokens,
                                 input_tokens if uncached is None else uncached,
-                                status if isinstance(status, str) else "", _immutable_summary_path(path, data))
+                                status if isinstance(status, str) else "", _immutable_summary_path(path, data),
+                                effort=effort)
     return None
 
 
@@ -598,6 +611,7 @@ class Run:
     host: HostPolicy | None
     prior: PriorSession | None
     bloat_reasons: list[str]
+    provenance: dict = field(default_factory=dict)
 
 
 def preflight(options):
@@ -722,6 +736,7 @@ def preflight(options):
         config, mode=options.mode, model=options.model or None, effort=options.effort or None,
         speed=options.speed or None, speed_explicit=speed_explicit, fast_mode=options.fast,
         profile_name=options.profile or None, prior_model=(prior.model or None) if prior else None,
+        prior_effort=(prior.effort or None) if prior else None,
     )
     verbosity, verbosity_warnings = profiles.resolve_verbosity(
         config, mode=options.mode, model=model, verbosity=options.verbosity or None,
@@ -735,8 +750,10 @@ def preflight(options):
     if bloat_reasons:
         print(f"warning: resuming thread {prior.thread_id} despite {', '.join(bloat_reasons)}; "
               "prefer a fresh implement/consult run to avoid context bloat.", file=sys.stderr)
-    return Run(options, target, out, is_git, executable, model, effort, speed, speed_explicit, verbosity, host,
-               prior, bloat_reasons)
+    run = Run(options, target, out, is_git, executable, model, effort, speed, speed_explicit, verbosity, host,
+              prior, bloat_reasons)
+    run.provenance = live_state.extract_wrapper_provenance(run, config)
+    return run
 
 
 @dataclass
@@ -903,13 +920,14 @@ def review_prompt(run):
     return os.fsencode(header) + b"".join(snapshot) + precedence.encode("utf-8")
 
 
-def make_prompt(run, attempt, protected=()):
+def make_prompt(run, attempt, protected=(), protected_tests=()):
     opts = run.options
     if opts.review_engine == "native-review":
         return None
+    needs_footer = opts.max_cmds or protected or protected_tests or not opts.no_clarity_footer
     if opts.spec:
         path = Path(opts.spec)
-        if not (opts.review_engine or opts.max_cmds or protected or not opts.no_clarity_footer):
+        if not (opts.review_engine or needs_footer):
             return str(path)
         body = path.read_bytes()
     else:
@@ -917,13 +935,16 @@ def make_prompt(run, attempt, protected=()):
         if not opts.review_engine:
             attempt.file("prompt.txt").write_bytes(body)
 
-    if protected:
-        if run.is_git:
-            footer = "\n## Protected Test Paths\n\nDo not modify, remove, or rename these test paths:\n"
-        else:
-            footer = "\n## Protected Paths\n\nDo not change paths matching these patterns:\n"
-        footer += "".join(f"- {json.dumps(path, ensure_ascii=False)}\n" for path in protected)
-        body += os.fsencode(footer)
+    test_paths = dict.fromkeys(protected_tests)
+    general_paths = dict.fromkeys(path for path in protected if path not in test_paths)
+    for paths, heading, warning in (
+        (test_paths, "Protected Test Paths", "Do not modify, remove, or rename these test paths:"),
+        (general_paths, "Protected Paths", "Do not change paths matching these patterns:"),
+    ):
+        if paths:
+            footer = f"\n## {heading}\n\n{warning}\n"
+            footer += "".join(f"- {json.dumps(path, ensure_ascii=False)}\n" for path in paths)
+            body += os.fsencode(footer)
     if opts.max_cmds:
         body += BUDGET_FOOTER.format(max_cmds=opts.max_cmds).encode("utf-8")
     if not opts.no_clarity_footer:
@@ -931,7 +952,7 @@ def make_prompt(run, attempt, protected=()):
     if opts.review_engine:
         path = attempt.file("review_prompt.md")
         body = review_prompt(run) + body
-    elif opts.max_cmds or protected or not opts.no_clarity_footer:
+    elif needs_footer:
         path = attempt.file("effective_prompt.md")
     else:
         return str(attempt.file("prompt.txt"))
@@ -1072,14 +1093,15 @@ class ProofOfWork:
             test_snapshot_tree=self.tdd.get("test_snapshot_tree") if self.tdd else None,
         )
 
-    def prepare(self):
+    def prepare(self, *, on_phase=None):
         opts, host = self.run.options, self.host
+        protected = host.plan.protected_paths
         if host.base_oid is None:
             self.before = non_git.snapshot(self.run.target, self.run.out.resolve())
-            return self.run.target, host.plan.protected_paths
+            return self.run.target, protected, ()
 
         self.parent = Path(tempfile.mkdtemp(prefix="codex_orch_worktrees_", dir="/tmp"))
-        anchor, protected = host.base_oid, []
+        anchor, protected_tests = host.base_oid, ()
         if self.tdd is not None:
             with test_overlay(self.run, self.parent) as overlay:
                 snapshot = verify.create_test_snapshot(
@@ -1089,7 +1111,9 @@ class ProofOfWork:
             self.tdd.update(snapshot)
             anchor = snapshot["test_snapshot_commit"]
             tree = snapshot["test_snapshot_tree"]
-            protected = snapshot["protected_test_paths"]
+            protected_tests = snapshot["protected_test_paths"]
+            if on_phase is not None:
+                on_phase("tdd_red")
             self.red = self.verify_tree(base_oid=anchor, patches=[], tree=tree, artifact="verification-red.json")
             code = self.red.get("exit_code")
             self.red["outcome"] = verify.analyze_test_outcome(
@@ -1099,14 +1123,14 @@ class ProofOfWork:
                                   and 0 < code < 126 and not self.red.get("timed_out")
                                   and self.red.get("reconstructed_tree_oid") == tree)
             if not self.tdd["red_ok"]:
-                return None, protected
+                return None, protected, protected_tests
         if host.isolated:
             worker = self.parent / "worker"
             git_checked(host.repo, "worktree", "add", "--detach", str(worker), anchor)
             self.worker = worker
             self.metadata["worktree_dir"] = str(worker)
-            return worker / host.cwd_rel, protected
-        return self.run.target, protected
+            return worker / host.cwd_rel, protected, protected_tests
+        return self.run.target, protected, protected_tests
 
     def finish(self, *, worker_succeeded=True):
         host, opts = self.host, self.run.options
@@ -1212,10 +1236,6 @@ class ProofOfWork:
         if self.tdd is not None:
             self.metadata["tdd"] = self.tdd
         return status
-
-
-def reject_json_constant(value):
-    raise ValueError(f"invalid JSON constant {value}")
 
 
 def event_telemetry(events_path):
@@ -1327,19 +1347,57 @@ def empty_metadata(options):
             "timeout_s": options.timeout, "stall_timeout_s": options.stall_timeout}
 
 
-def supervise(run, attempt, target, protected):
+def supervise(run, attempt, target, protected, protected_tests, *, on_child_started=None):
     try:
         return supervisor.run_supervised(
-            codex_command(run, attempt, target), prompt_path=make_prompt(run, attempt, protected),
+            codex_command(run, attempt, target),
+            prompt_path=make_prompt(run, attempt, protected, protected_tests),
             events_path=attempt.file("events.jsonl"), stderr_path=attempt.file("stderr.log"),
             timeout_s=run.options.timeout, stall_timeout_s=run.options.stall_timeout,
+            process_registry=os.environ.get(supervisor.PROCESS_REGISTRY_ENV),
+            on_child_started=on_child_started,
         )
     except (OSError, ValueError, RuntimeError) as error:
         print(f"Error: unable to read supervisor metadata: {error}", file=sys.stderr)
         return dict(empty_metadata(run.options), codex_exit_code=1)
 
 
-def announce(summary, preview, schema_error, event_errors, stderr_tail):
+def describe_failure(summary):
+    status, code = summary["status"], summary["exit_code"]
+    if status == "paused_quota":
+        return f"Codex exited with code {code} due to quota or rate limit. Inspect stderr.log and events.jsonl."
+    if status == "timeout":
+        return f"Codex exceeded wall timeout ({summary['timeout_s']}s) and was terminated. Inspect stderr.log and events.jsonl."
+    if status == "stall_timeout":
+        return (f"Codex exceeded event inactivity timeout ({summary['stall_timeout_s']}s) and was terminated. "
+                "Inspect stderr.log and events.jsonl.")
+    if status == "cancelled":
+        return f"Run cancelled by signal (exit code {code}). Inspect summary.json."
+    if status == "schema_error":
+        return f"Structured output failed schema validation (exit code {code}). Inspect last_message.md and summary.json."
+    if status == "tdd_red_failed":
+        return f"Host TDD RED check did not produce a valid failing test run (exit code {code}). Inspect verification-red.json."
+    if status in ("protected_path_violation", "scope_violation"):
+        policy = summary.get("path_policy", {})
+        protected_count = len(policy.get("protected_violations", ()))
+        if protected_count:
+            return f"Worker modified {protected_count} protected path(s) (exit code {code}). Inspect summary.json."
+        count = len(policy.get("allowed_violations", ()))
+        return f"Worker modified {count} path(s) outside allowed_paths (exit code {code}). Inspect summary.json."
+    if status == "verification_failed":
+        verification = summary.get("verification", {})
+        record = verification.get("green") or verification
+        verify_code = record.get("exit_code")
+        codes = f"verify exit code {verify_code}, wrapper exit code {code}" if type(verify_code) is int else f"wrapper exit code {code}"
+        return f"Host verification failed ({codes}). Inspect verification.json."
+    if status == "error" and summary.get("failure_category") == "launch_error":
+        return f"Codex could not be launched (wrapper exit code {code}). Inspect summary.json."
+    if status == "error" and summary.get("failure_category") == "nonzero_exit":
+        return f"Codex exited with code {summary['codex_exit_code']}. Inspect stderr.log and events.jsonl."
+    return f"Run failed with wrapper exit code {code}. Inspect summary.json."
+
+
+def announce(summary, failure_line, preview, schema_error, event_errors, stderr_tail):
     def print_field(key):
         value = summary[key]
         print(f"{key}: {json.dumps(value) if isinstance(value, bool) else value}")
@@ -1348,6 +1406,8 @@ def announce(summary, preview, schema_error, event_errors, stderr_tail):
                 "verbosity", "no_mcp",
                 "ignore_user_config", "ignore_rules", "structured", "web_search"):
         print_field(key)
+    if failure_line:
+        print(failure_line, end="")
     if summary["review_engine"]:
         print_field("review_engine")
     if summary["structured_valid"] is not None:
@@ -1414,17 +1474,16 @@ def announce(summary, preview, schema_error, event_errors, stderr_tail):
                 print(f"--- verification ({stream} tail) ---")
                 print(env.redact_secrets("\n".join(lines[-15:] if facts_only else lines)))
                 break
-    if failed and event_errors:
+    show_child_diagnostics = failed and summary["stdout_mode"] not in ("facts", "compact")
+    if show_child_diagnostics and event_errors:
         print("--- event_errors ---")
-        diagnostics = [line[:500] for line in event_errors[-5:]] if facts_only else event_errors
-        print("\n".join(diagnostics))
-    if failed and stderr_tail:
+        print("\n".join(event_errors))
+    if show_child_diagnostics and stderr_tail:
         print("--- stderr (tail) ---")
-        lines = list(stderr_tail)[-15:] if facts_only else stderr_tail
-        print(env.redact_secrets("".join(lines)), end="")
+        print(env.redact_secrets("".join(stderr_tail)), end="")
 
 
-def summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error):
+def summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error, *, tracker):
     opts = run.options
     status, exit_code = result
     thread_id, telemetry, progress, event_errors = event_telemetry(attempt.file("events.jsonl"))
@@ -1439,18 +1498,13 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
 
     out_dir = opts.out_dir or str(run.out)
     aliases = {key: os.path.join(out_dir, ARTIFACT_NAMES[key]) for key in ("last_message", "events", "stderr", "summary_json")}
-    preview, truncated = "", False
-    if last_message:
-        preview, truncated = compact_stdout.format_last_message_preview(
-            last_message, mode=opts.stdout_mode, threshold_bytes=4096, max_preview_bytes=2048,
-            last_message_path=aliases["last_message"], summary_path=aliases["summary_json"],
-        )
     commands = telemetry["commands"]
     modified = progress["modified_files"]
     summary = {
         "status": status, "exit_code": exit_code, **meta,
         "invocation_id": opts.invocation_id or uuid.uuid4().hex,
         "mode": opts.mode, "model": run.model, "effort": run.effort, "speed": run.speed,
+        "provenance": run.provenance,
         "verbosity": run.verbosity,
         "clarity_footer": opts.review_engine != "native-review" and not opts.no_clarity_footer,
         "fast": run.speed in ("fast", "ultrafast"), "fast_preset": opts.fast,
@@ -1466,7 +1520,7 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
         "cmd_per_modified_file": commands / len(modified) if modified else None,
         **telemetry, "stderr_errors": stderr_errors,
         "dir": str(run.target), "sandbox": opts.sandbox_desc, "out_dir": out_dir,
-        "last_message_bytes": len(last_message), "stdout_mode": opts.stdout_mode, "stdout_truncated": truncated,
+        "last_message_bytes": len(last_message), "stdout_mode": opts.stdout_mode,
         **aliases, "attempt_num": attempt.number, "attempt_dir": str(attempt.directory),
         "attempt_artifacts": {key: str(attempt.file(name)) for key, name in ARTIFACT_NAMES.items()
                               if key == "summary_json" or attempt.file(name).is_file()},
@@ -1484,8 +1538,19 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
         summary.update(proof.metadata)
     if status != "ok":
         summary["partial_progress"] = progress
+        summary["failure_summary"] = describe_failure(summary)
+    failure_line = compact_stdout.format_failure_line(summary)
+    preview, truncated = "", False
+    if last_message:
+        preview, truncated = compact_stdout.format_last_message_preview(
+            last_message, mode=opts.stdout_mode, threshold_bytes=4096,
+            max_preview_bytes=2048 - len(failure_line.encode("utf-8")),
+            last_message_path=aliases["last_message"], summary_path=aliases["summary_json"],
+        )
+    summary["stdout_truncated"] = truncated
     publish(run, attempt, summary)
-    announce(summary, preview, structured_error, event_errors, stderr_tail)
+    tracker.finish(status, exit_code)
+    announce(summary, failure_line, preview, structured_error, event_errors, stderr_tail)
     return exit_code
 
 
@@ -1511,15 +1576,23 @@ def execute_attempt(run, pending_signal):
     attempt = allocate_attempt(run.out)
     for name in ("events.jsonl", "stderr.log"):
         attempt.file(name).touch()
+    tracker = live_state.LiveAttemptTracker.start(run, attempt, run.provenance)
+    try:
+        return run_attempt(run, attempt, tracker, pending_signal)
+    finally:
+        tracker.finish("error", 1)
+
+
+def run_attempt(run, attempt, tracker, pending_signal):
     proof = ProofOfWork(run, attempt) if run.host else None
     opts = run.options
     meta = empty_metadata(opts)
-    target, protected = run.target, []
+    target, protected, protected_tests = run.target, (), ()
     error = None
     result = "ok", 0
     if proof is not None and not pending_signal():
         try:
-            target, protected = proof.prepare()
+            target, protected, protected_tests = proof.prepare(on_phase=tracker.transition)
             if target is None:
                 result = "tdd_red_failed", 4
         except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
@@ -1532,14 +1605,20 @@ def execute_attempt(run, pending_signal):
     last_message = b""
     structured_valid = structured_error = None
     if result[1] == 0 and not pending_signal():
-        meta = supervise(run, attempt, target, protected)
+        tracker.transition("running", execution_dir=target)
+        try:
+            meta = supervise(run, attempt, target, protected, protected_tests, on_child_started=tracker.set_codex_process)
+        finally:
+            tracker.clear_codex_process()
         last_path = attempt.file("last_message.md")
         last_message = last_path.read_bytes() if last_path.is_file() else b""
         if (opts.schema and meta["codex_exit_code"] == 0 and not pending_signal()
                 and not any(meta[key] for key in ("cancelled", "timed_out", "stall_timed_out", "paused_quota"))):
+            tracker.transition("validating")
             structured_valid, structured_error, _ = schema_check.validate_last_message(last_message, opts.schema)
         result = codex_result(meta, structured_valid is False)
         if proof is not None and not pending_signal() and (result[1] == 0 or proof.before is not None):
+            tracker.transition("verifying")
             try:
                 proof_result = proof.finish(worker_succeeded=result[1] == 0)
                 if result[1] == 0:
@@ -1551,14 +1630,14 @@ def execute_attempt(run, pending_signal):
 
     signum = meta["signal"] if meta["cancelled"] else pending_signal()
     if signum is not None:
-        meta.update(cancelled=True, signal=signum)
+        meta.update(cancelled=True, signal=signum, failure_category="cancelled")
         result = "cancelled", 128 + signum
     if proof is not None:
         status = proof.close(result[0], error)
         if status != result[0]:
             result = status, 6
     write_json(attempt.file("supervisor_meta.json"), meta)
-    return summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error)
+    return summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error, tracker=tracker)
 
 
 def main(argv=None):

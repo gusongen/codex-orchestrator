@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import queue
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,10 +15,25 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
+from . import process_identity
 from .env import build_child_env
+
+PROCESS_REGISTRY_ENV = "CODEX_ORCH_PROCESS_REGISTRY"
+
+_REGISTRATION_GATE = """\
+import os
+import sys
+
+fd = int(sys.argv[1])
+release = os.read(fd, 1)
+os.close(fd)
+if release != b"1":
+    os._exit(125)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
 
 
 _QUOTA_MARKERS = (
@@ -48,12 +65,87 @@ def classify_quota_error(events_text: str, stderr_text: str) -> bool:
     return _classify_quota_lines(events_text.split("\n"), (stderr_text,))
 
 
-def _read_process_table() -> dict[int, tuple[int, int, str]] | None:
+class _DarwinProcessInfo(ctypes.Structure):
+    # The proc_bsdinfo layout from Darwin's <sys/proc_info.h>.
+    _fields_ = [
+        ("flags", ctypes.c_uint32),
+        ("status", ctypes.c_uint32),
+        ("exit_status", ctypes.c_uint32),
+        ("pid", ctypes.c_uint32),
+        ("ppid", ctypes.c_uint32),
+        ("credentials_and_reserved", ctypes.c_uint32 * 7),
+        ("comm", ctypes.c_char * 16),
+        ("name", ctypes.c_char * 32),
+        ("open_files", ctypes.c_uint32),
+        ("pgid", ctypes.c_uint32),
+        ("job_control_and_terminal", ctypes.c_uint32 * 3),
+        ("nice", ctypes.c_int32),
+        ("start_seconds", ctypes.c_uint64),
+        ("start_microseconds", ctypes.c_uint64),
+    ]
+
+
+def _load_libproc():
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    except OSError:
+        return None
+    libproc.proc_pidinfo.argtypes = (
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+    )
+    return libproc
+
+
+def _read_darwin_process_info(pid: int, *, libproc=None) -> tuple[int, int, tuple[int, int]] | None:
+    if libproc is None:
+        libproc = _load_libproc()
+        if libproc is None:
+            return None
+    info = _DarwinProcessInfo()
+    size = ctypes.sizeof(info)
+    # PROC_PIDTBSDINFO = 3, SZOMB = 5.
+    read = libproc.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size)
+    if read == size and info.pid == pid and info.status != 5:
+        return info.ppid, info.pgid, (info.start_seconds, info.start_microseconds)
+    return None
+
+
+def _darwin_start_token(start):
+    return f"{start[0]}.{start[1]:06}"
+
+
+def _read_darwin_process_table(*, timeout_s=2.0):
+    deadline = time.monotonic() + timeout_s
+    libproc = _load_libproc()
+    if libproc is None:
+        return None
+    libproc.proc_listallpids.argtypes = (ctypes.c_void_p, ctypes.c_int)
+    count = libproc.proc_listallpids(None, 0)
+    if count <= 0:
+        return None
+    buffer = (ctypes.c_int * (count + 32))()
+    count = libproc.proc_listallpids(buffer, ctypes.sizeof(buffer))
+    if not 0 < count < len(buffer):
+        return None
+
+    table = {}
+    for pid in buffer[:count]:
+        if time.monotonic() >= deadline:
+            return None
+        row = _read_darwin_process_info(pid, libproc=libproc)
+        if row is not None:
+            ppid, pgid, start = row
+            table[pid] = (ppid, pgid, _darwin_start_token(start))
+    return table
+
+
+def _read_process_table(*, timeout_s=2.0, pid=None) -> dict[int, tuple[int, int, str]] | None:
+    selection = ["-Ao"] if pid is None else ["-p", str(pid), "-o"]
     try:
         result = subprocess.run(
-            ["ps", "-Ao", "pid=,ppid=,pgid=,stat=,lstart="], env={**os.environ, "LC_ALL": "C"},
+            ["ps", *selection, "pid=,ppid=,pgid=,stat=,lstart="], env={**os.environ, "LC_ALL": "C"},
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, timeout=2.0, check=False,
+            stderr=subprocess.DEVNULL, text=True, timeout=timeout_s, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -222,10 +314,62 @@ def _drain_pipe(pipe, output, on_chunk, stop_reading, errors):
         errors.put(exc)
 
 
+def _register_child(registry, pid, pgid):
+    darwin_start = None
+    if sys.platform == "darwin":
+        row = _read_darwin_process_info(pid)
+        if row is not None and row[1] == pgid:
+            darwin_start = _darwin_start_token(row[2])
+    start = process_identity.read_process_start(pid, timeout_s=0.1)
+    if start is None and darwin_start is None:
+        return False
+    record = (json.dumps({"pid": pid, "pgid": pgid, "start": start, "darwin_start": darwin_start}) + "\n")
+    data = record.encode("utf-8")
+    try:
+        # A single unbuffered O_APPEND write publishes the whole registration.
+        with open(registry, "ab", buffering=0, opener=lambda path, flags: os.open(
+            path, flags | os.O_NONBLOCK, 0o600,
+        )) as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return False
+            written = file.write(data)
+        return written == len(data)
+    except (OSError, ValueError):
+        return False
+
+
+def _launch_registered_child(cmd, registry, **kwargs):
+    with ExitStack() as gate:
+        gate_r, gate_w = os.pipe()
+        gate.callback(os.close, gate_w)
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", _REGISTRATION_GATE, str(gate_r), *cmd],
+                pass_fds=(gate_r,), **kwargs,
+            )
+        finally:
+            os.close(gate_r)
+        try:
+            if not _register_child(registry, proc.pid, proc.pid):
+                raise OSError(f"unable to register supervised process {proc.pid} in {registry}")
+            if os.write(gate_w, b"1") != 1:
+                raise OSError(f"unable to release supervised process {proc.pid}")
+        except BaseException:
+            gate.close()
+            with proc:
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+            raise
+    return proc
+
+
 def run_supervised(
     cmd: list[str], *, prompt_path: str | None, events_path: str | Path,
     stderr_path: str | Path, timeout_s: int = 0, stall_timeout_s: int = 0,
-    inherit_env: bool = False,
+    inherit_env: bool = False, process_registry: str | None = None, on_child_started=None,
 ) -> dict:
     received_signal = None
     timed_out = stall_timed_out = False
@@ -251,15 +395,33 @@ def run_supervised(
                 previous_handler = signal.signal(signum, receive_signal)
                 stack.callback(signal.signal, signum, previous_handler)
 
+        child_env = build_child_env(inherit_all=inherit_env)
+        child_env.pop(PROCESS_REGISTRY_ENV, None)
         start_mono = last_activity_mono = time.monotonic()
-        proc = stack.enter_context(subprocess.Popen(
-            cmd, stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=build_child_env(inherit_all=inherit_env), start_new_session=True,
-        ))
+        registry = process_registry if process_registry is not None else os.environ.get(PROCESS_REGISTRY_ENV)
+        launch_options = dict(stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=child_env, start_new_session=True)
+        try:
+            if registry is not None:
+                proc = _launch_registered_child(cmd, registry, **launch_options)
+            else:
+                proc = subprocess.Popen(cmd, **launch_options)
+            stack.enter_context(proc)
+        except (OSError, ValueError) as error:
+            print(f"Error: unable to launch supervised process: {error}", file=sys.stderr)
+            return {
+                "codex_exit_code": 1, "duration_s": round(time.monotonic() - start_mono, 3),
+                "timed_out": False, "stall_timed_out": False, "cancelled": False, "signal": None,
+                "paused_quota": False, "timeout_s": timeout_s, "stall_timeout_s": stall_timeout_s,
+                "failure_category": "launch_error",
+            }
         readers = []
         observed_descendants = {}
         last_snapshot = start_mono
         try:
+            if on_child_started is not None:
+                with suppress(Exception):
+                    on_child_started(proc.pid, process_identity.read_process_start(proc.pid, timeout_s=0.1))
             for pipe, output, on_chunk in (
                 (proc.stdout, events, mark_activity), (proc.stderr, stderr, None),
             ):
@@ -320,7 +482,7 @@ def run_supervised(
               open(stderr_path, encoding="utf-8", errors="replace") as stderr):
             paused_quota = _classify_quota_lines(events, stderr)
 
-    return {
+    metadata = {
         "codex_exit_code": codex_exit_code,
         "duration_s": round(time.monotonic() - start_mono, 3),
         "timed_out": timed_out,
@@ -331,6 +493,15 @@ def run_supervised(
         "timeout_s": timeout_s,
         "stall_timeout_s": stall_timeout_s,
     }
+    for failed, category in (
+        (received_signal is not None, "cancelled"), (stall_timed_out, "stall_timeout"),
+        (timed_out, "wall_timeout"), (paused_quota, "quota_exceeded"),
+        (codex_exit_code != 0, "nonzero_exit"),
+    ):
+        if failed:
+            metadata["failure_category"] = category
+            break
+    return metadata
 
 
 def _write_metadata(path: Path, metadata: dict) -> None:

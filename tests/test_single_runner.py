@@ -1,0 +1,583 @@
+"""Exercise the real single-run launcher and its artifact boundary."""
+
+import json
+import os
+import pwd
+import shlex
+import shutil
+import stat
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+if __package__:
+    from ._support import ROOT, PROFILES, REFERENCES, SCRIPTS, CodexTestCase, CodexGitTestCase
+else:
+    from _support import ROOT, PROFILES, REFERENCES, SCRIPTS, CodexTestCase, CodexGitTestCase
+
+from codex_orch import live_state
+
+
+class SingleRunnerTests(CodexTestCase):
+    def test_wrapper_provenance_uses_only_arguments_and_supplied_allowlists(self):
+        run = SimpleNamespace(model="routed", effort="medium",
+                              options=SimpleNamespace(config=["model=custom-model", "model_reasoning_effort=high"],
+                                                      profile="example"))
+        with mock.patch("pathlib.Path.home", side_effect=AssertionError("Unexpected home lookup")), \
+                mock.patch("builtins.open", side_effect=AssertionError("Unexpected file read")), \
+                mock.patch("io.open", side_effect=AssertionError("Unexpected file read")), \
+                mock.patch("os.open", side_effect=AssertionError("Unexpected file read")):
+            actual = live_state.extract_wrapper_provenance(
+                run, {"models": {"custom-model": {}}, "valid_efforts": ["medium"]},
+            )
+        self.assertEqual(actual, {
+            "scope": "wrapper_arguments", "model": {"source": "user_config_override", "value": "custom-model"},
+            "reasoning_effort": {"source": "user_config_override", "value": None},
+        })
+
+    def test_wrapper_provenance_applies_allowlists_after_toml_decoding(self):
+        run = SimpleNamespace(model="inherit", effort="inherit",
+                              options=SimpleNamespace(profile=None, config=[]))
+        profiles = {"models": {"gpt-6.2-sol": {}}, "valid_efforts": ["high"]}
+        for scalar, expected in (
+            (r'"h\u0069gh"', "high"), (r'"h\U00000069gh"', "high"),
+            ('"high" # per-run choice', "high"), ("'high' # literal", "high"),
+            (r"'h\u0069gh'", None), ("high # bare comment", "high"),
+            ('"""\nhi\\\n  gh""" # multiline', "high"), ('"high" extra', None),
+            (r'"bad\q"', None), (r'"\uD800"', None), (r'"high\t"', None),
+            ('"custom-effort"', None),
+        ):
+            with self.subTest(scalar=scalar):
+                run.options.config = ['model="gpt-6.2-sol" # comment', f"model_reasoning_effort={scalar}"]
+                actual = live_state.extract_wrapper_provenance(run, profiles)
+                self.assertEqual(actual["model"], {"source": "user_config_override", "value": "gpt-6.2-sol"})
+                self.assertEqual(actual["reasoning_effort"], {"source": "user_config_override", "value": expected})
+
+    def test_parse_config_scalar_decodes_toml_strings_and_rejects_extra_tokens(self):
+        for scalar, expected in (
+            (r'"\"\\\b\t\n\f\r\u0069\U0001F642#inside" # outside', '"\\\b\t\n\f\ri🙂#inside'),
+            (r"'line\n#inside' # outside", r"line\n#inside"),
+            ('"""\r\nfirst \\ \t\r\n \r\n second\t""" # outside', "first second\t"),
+            ('"""a"""""', 'a""'),
+            ("'''\nline\\n\nkeep # this\n''' # outside", "line\\n\nkeep # this\n"),
+            ("  gpt-6.2-sol \t# outside", "gpt-6.2-sol"), ("provider/model:alias", "provider/model:alias"),
+            ('"raw\tallowed"', "raw\tallowed"),
+            ('"raw\nnewline"', None), ("'raw\x7fcontrol'", None), ('"""raw\x00control"""', None),
+            (r'"\U00110000"', None), (r'"\uDFFF"', None), (r'"\u00x9"', None),
+            (r'"\u006"', None), (r'"bad\/"', None), ('"""unterminated', None),
+            ("'high' extra", None), ('"high" # comment\nextra', None), ("high extra", None),
+            ("[high]", None), ("{val=high}", None), ("high,low", None), (r"bad\bare", None),
+        ):
+            with self.subTest(scalar=scalar):
+                self.assertEqual(live_state._parse_config_scalar(scalar), expected)
+
+    def test_run_codex_read_only_structured_modes(self):
+        image = self._image()
+        for mode, schema_name, max_cmds in (
+            ("research", "research", 18),
+            ("critique", "critique", 16),
+            ("analyze", "analysis", 18),
+        ):
+            with self.subTest(mode=mode):
+                self.out = self.temp / mode
+                schema = (REFERENCES / f"{schema_name}-output-schema.json").resolve()
+                search = mode == "critique"
+                extra_args = ["--web-search", "--image", image] if search else []
+                self._run_single(
+                    mode, "--dir", self.corpus, "--prompt", "Inspect the corpus.",
+                    "--structured", *extra_args,
+                )
+                self._assert_exec_argv(
+                    self.out, schema=schema, search=search, image=image.resolve() if search else None
+                )
+                summary = self._read_json(self.out / "summary.json")
+                self.assert_fields(summary, status="ok", mode=mode, thread_id="test-thread")
+                self.assertEqual(summary["schema_file"], str(schema))
+                self.assertEqual(summary["max_cmds"], max_cmds)
+                self.assertIs(summary["structured_valid"], True)
+                self.assertIs(summary["web_search"], search)
+                self.assertEqual(summary["images"], [str(image.resolve())] if search else [])
+
+    def test_uncached_input_in_worker_facts_and_resume(self):
+        for cached, uncached in ((1_000_000, 250_000), (2_000_000, 0)):
+            with self.subTest(cached=cached):
+                self.out = self.temp / str(cached)
+                self.env["TEST_CODEX_INPUT_TOKENS"] = "1250000"
+                self.env["TEST_CODEX_CACHED_INPUT_TOKENS"] = str(cached)
+                result = self._consult_in_process("--stdout-mode", "facts")
+                summary = self._read_json(self.out / "summary.json")
+                self.assertEqual(summary["tokens"]["uncached_input"], uncached)
+                self.assertIn(f"tokens: in=1250000 cached={cached} uncached={uncached} out=1 reason=0",
+                              result.stdout)
+                self._run_single("resume", "--id", "test-thread", "--dir", self.corpus,
+                                  "--prompt", "Continue the inspection.")
+                resumed = self._read_json(self.out / "summary.json")
+                self.assertFalse(resumed["resume_bloat_warning"])
+                self.assertEqual(resumed["prior_session"]["input_tokens"], 1_250_000)
+
+    def test_run_codex_offline_default_precedes_extra_config(self):
+        self._run_single(
+            "consult", "--dir", self.corpus, "--prompt", "Inspect the corpus.",
+            "--use-user-config", "-c", 'web_search="live"', "-c", "features.apps=true",
+        )
+        self._assert_exec_argv(self.out)
+        argv = self._read_json(self.out / "codex-argv.json")
+        configs = [value for flag, value in zip(argv, argv[1:]) if flag == "-c"]
+        self.assertEqual(
+            [value for value in configs if value.startswith("web_search=")],
+            ['web_search="disabled"', 'web_search="live"'],
+        )
+        self.assertEqual(
+            [value for value in configs if value.startswith("features.apps=")],
+            ["features.apps=false", "features.apps=true"],
+        )
+        self.assertEqual(self._read_json(self.out / "summary.json")["review_target"], "")
+
+    def test_run_codex_rejects_unreadable_explicit_config_and_rules(self):
+        script = "run_codex.sh"
+        options = {}
+        if os.geteuid() == 0:
+            # The unprivileged child needs its own accessible launcher and dependencies.
+            script = self.temp / script
+            shutil.copy2(SCRIPTS / script.name, script)
+            shutil.copytree(SCRIPTS / "codex_orch", self.temp / "codex_orch")
+            profiles = self.temp / PROFILES.name
+            shutil.copy2(PROFILES, profiles)
+            self.env["CODEX_ORCH_PROFILES_FILE"] = str(profiles)
+            self.temp.chmod(0o755)
+            options["user"] = pwd.getpwnam("nobody").pw_uid
+        user_config = Path(self.env["HOME"]) / ".codex"
+        user_config.mkdir()
+        for flag, name in (("--use-user-config", "config.toml"), ("--use-rules", "rules")):
+            with self.subTest(flag=flag):
+                unreadable = user_config / name
+                if name == "rules":
+                    unreadable.mkdir()
+                else:
+                    unreadable.touch()
+                unreadable.chmod(0)
+                self.addCleanup(unreadable.chmod, 0o700)
+                self._run_wrapper(
+                    script, "consult", "--dir", self.corpus, "--prompt", "Inspect the corpus.",
+                    flag, exit_code=2, error=f"{flag} requires read access", **options,
+                )
+                self.assertFalse((self.out / "summary.json").exists())
+
+    def test_launcher_forwards_service_tier_and_reports_astra_downgrade(self):
+        result = self._run_wrapper("run_codex.sh", "research", "--dir", self.corpus, "--prompt", "Inspect.",
+                                   "--speed", "ultrafast")
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(tuple(summary[key] for key in ("model", "effort", "speed")),
+                         ("gpt-6.2-astra", "xhigh", "fast"))
+        self.assertIs(summary["fast"], True)
+        self.assertIn('service_tier="fast"', self._read_json(self.out / "codex-argv.json"))
+        self.assertIn("gpt-6.2-astra does not support ultrafast", result.stderr)
+
+    def test_run_codex_isolates_child_environment_and_artifacts(self):
+        forbidden = dict.fromkeys((
+            "SSH_AUTH_SOCK", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "ANTIGRAVITY_CSRF_TOKEN",
+        ), "fixture-secret")
+        preserved = {
+            "OPENAI_API_KEY": "fixture-openai-key",
+            "CODEX_TEST_FLAG": "codex-flag",
+            "TEST_CODEX_PROBE": "test-flag",
+            "PATH": self.env["PATH"],
+            "HOME": self.env["HOME"],
+        }
+        self.env.update(forbidden, **preserved, TEST_CODEX_ENV_KEYS=" ".join(forbidden | preserved))
+        self.out.mkdir(mode=0o755)
+        self._consult()
+        self.assertEqual(self._read_json(self.out / "codex-env.json"), preserved)
+        self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o700)
+
+    def test_runners_import_only_trusted_plugin_modules(self):
+        marker = self.temp / "untrusted-import"
+        payload = f"from pathlib import Path\nPath({str(marker)!r}).touch()\nraise RuntimeError('shadow import')\n"
+        shadow = self.temp / "codex_orch"
+        shadow.mkdir()
+        (shadow / "__init__.py").write_text(payload, encoding="utf-8")
+        pythonpath = self.temp / "pythonpath"
+        pythonpath.mkdir()
+        (pythonpath / "uuid.py").write_text(payload, encoding="utf-8")
+        self.env["PYTHONPATH"] = str(pythonpath)
+
+        self._consult("--structured")
+        self.assertIs(self._read_json(self.out / "summary.json")["structured_valid"], True)
+        self.assertFalse(marker.exists())
+
+        self.out = self.temp / "parallel"
+        self._run_wrapper(
+            "run_codex_parallel.sh", "--dir", self.corpus, "--structured",
+            "--manifest", self._manifest([{"name": "isolated"}]),
+        )
+        self.assertIs(self._read_json(self.out / "isolated" / "summary.json")["structured_valid"], True)
+        self.assertFalse(marker.exists())
+
+    def test_run_codex_command_budget_and_malformed_event_telemetry(self):
+        commands = [
+            {"type": "item.completed", "item": {
+                "type": "command_execution", "id": str(index), "exit_code": 0,
+            }} for index in range(3)
+        ]
+        for changed in ([], ["a.py", "b.py"]):
+            with self.subTest(modified_files=changed):
+                self.out = self.temp / ("changed" if changed else "unchanged")
+                events = [*commands, "{bad json", "[]"]
+                if changed:
+                    events.append({"type": "item.completed", "item": {
+                        "type": "file_change", "changes": [{"path": path} for path in [*changed, changed[0]]],
+                    }})
+                self.env["TEST_CODEX_EVENTS"] = json.dumps(events)
+                self._consult_in_process("--max-cmds", 2)
+                summary = self._read_json(self.out / "summary.json")
+                self.assert_fields(summary, commands=3, modified_files=changed, budget_exceeded=True,
+                                            budget_utilization=1.5, malformed_event_lines=2)
+                if changed:
+                    self.assertIsInstance(summary["cmd_per_modified_file"], float)
+                    self.assertEqual(summary["cmd_per_modified_file"], 1.5)
+                else:
+                    self.assertIsNone(summary["cmd_per_modified_file"])
+
+    def test_attempt_history_preserves_prior_artifacts(self):
+        attempts = self.out / "attempts"
+        first, second = (attempts / f"attempt-{number:03}" for number in (1, 2))
+        names = ("events.jsonl", "last_message.md", "summary.json")
+        self.env.update(TEST_CODEX_LAST_MESSAGE="first response",
+                        TEST_CODEX_EVENTS=json.dumps([{"type": "heartbeat", "index": 1}]))
+        self._consult()
+        self.assertEqual(self._read_json(self.out / "summary.json")["attempt_dir"], str(first))
+        original = {name: ((first / name).read_bytes(), (first / name).stat().st_mtime_ns) for name in names}
+
+        self.env.update(TEST_CODEX_LAST_MESSAGE="second response",
+                        TEST_CODEX_EVENTS=json.dumps([{"type": "heartbeat", "index": 2}]))
+        self._consult()
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual((summary["attempt_num"], summary["attempt_dir"]), (2, str(second)))
+        argv = self._read_json(self.out / "codex-argv.json")
+        self.assertEqual(Path(argv[argv.index("-o") + 1]), second / "last_message.md")
+        for name, (content, timestamp) in original.items():
+            self.assertEqual((first / name).read_bytes(), content)
+            self.assertEqual((first / name).stat().st_mtime_ns, timestamp)
+            self.assertNotEqual((second / name).read_bytes(), content)
+        for key, name in (("events", "events.jsonl"), ("last_message", "last_message.md")):
+            self.assertEqual(Path(summary["attempt_artifacts"][key]), second / name)
+            self.assertEqual((self.out / name).read_bytes(), (second / name).read_bytes())
+        self.assertEqual(sorted(path.name for path in attempts.glob("attempt-*")), [first.name, second.name])
+
+    def test_resume_inherits_model_and_dirs_from_deep_and_external_summaries(self):
+        runs = self.temp / "runs"
+        writable = self.temp / "extra writable dir"
+        writable.mkdir()
+        for name, prior_dir, resume_dir in (
+            ("deep", runs / "job" / "out with space" / "worker" / "round1", runs / "resume"),
+            ("external", self.temp / "nested_job" / "round1", self.temp / "nested_job" / "round2"),
+        ):
+            with self.subTest(location=name):
+                thread_id = f"test-thread-{name}"
+                prior = prior_dir / "summary.json"
+                prior.parent.mkdir(parents=True)
+                data = {"thread_id": thread_id, "model": "gpt-6.2-sol", "add_dirs": [str(writable)]}
+                prior.write_text(json.dumps(data), encoding="utf-8")
+                os.utime(prior, (1, 1))
+                nested = prior_dir / "attempts" / "attempt-001" / "summary.json"
+                nested.parent.mkdir(parents=True)
+                nested.write_text(json.dumps({**data, "model": "gpt-6.2-astra", "add_dirs": []}),
+                                  encoding="utf-8")
+                self.assertGreater(nested.stat().st_mtime, prior.stat().st_mtime)
+
+                self.out = resume_dir
+                args = ("resume", "--id", thread_id, "--dir", str(self.corpus), "--sandbox", "workspace-write",
+                        "--speed", "ultrafast", "--prompt", "Continue.")
+                result = (self._run_single(*args, runs_dir=runs) if name == "deep"
+                          else self._run_wrapper("run_codex.sh", *args))
+                summary = self._read_json(self.out / "summary.json")
+                self.assertEqual((summary["model"], summary["speed"], summary["add_dirs"]),
+                                 ("gpt-6.2-sol", "ultrafast", [str(writable)]))
+                self.assertEqual(summary["provenance"]["model"], {"source": "routed_flag", "value": "gpt-6.2-sol"})
+                self.assertEqual(summary["prior_session"]["summary_json"], str(prior))
+                self.assertNotIn("downgrading speed", result.stderr)
+                argv = self._read_json(self.out / "codex-argv.json")
+                self.assertIn(thread_id, argv)
+                self.assertIn('service_tier="ultrafast"', argv)
+                self.assertIn(f"sandbox_workspace_write.writable_roots={json.dumps([str(self.corpus), str(writable)])}",
+                              argv)
+
+    def test_resume_reusing_output_links_prior_immutable_summary(self):
+        self.env.update(TEST_CODEX_EXIT="17", TEST_CODEX_INPUT_TOKENS="123")
+        self._consult(exit_code=17)
+        first = self.out / "attempts" / "attempt-001" / "summary.json"
+        original = first.read_bytes()
+
+        self.env.update(TEST_CODEX_EXIT="0", TEST_CODEX_INPUT_TOKENS="456")
+        self._run_wrapper("run_codex.sh", "resume", "--id", "test-thread", "--dir", self.corpus,
+                          "--prompt", "Continue.")
+        latest = self._read_json(self.out / "summary.json")
+        self.assertEqual((latest["attempt_num"], latest["status"], latest["tokens"]["input"]), (2, "ok", 456))
+        self.assertEqual(latest["prior_session"], {
+            "summary_json": str(first), "status": "error", "input_tokens": 123,
+        })
+        self.assertEqual(first.read_bytes(), original)
+        prior = self._read_json(Path(latest["prior_session"]["summary_json"]))
+        self.assertEqual((prior["attempt_num"], prior["status"], prior["tokens"]["input"]), (1, "error", 123))
+
+    def test_non_git_implement_snapshots_and_verifies_workspace(self):
+        (self.corpus / "keep.txt").write_text("before\n")
+        (self.corpus / "remove.txt").write_text("remove\n")
+        (self.corpus / "binary.dat").write_bytes(b"\0before")
+        (self.corpus / ".codex-orchestrator.json").write_text("Untrusted and deliberately invalid.")
+        self.out = self.corpus / "artifacts"
+        self._stub_action(r"""
+            (target / 'keep.txt').write_text('after\n')
+            (target / 'remove.txt').unlink()
+            (target / 'new.txt').write_text('new')
+            (target / 'binary.dat').write_bytes(b'\0after')
+            (target / 'ignored.npy').write_bytes(b'ignored')
+        """)
+        argv = [sys.executable, "-B", "-c",
+                r"from pathlib import Path; assert Path('keep.txt').read_text() == 'after\n'"]
+        self._run_wrapper(
+            "run_codex.sh", "implement", "--dir", self.corpus, "--prompt", "Update these files.",
+            "--allowed-path", "*.txt", "--allowed-path", "binary.dat",
+            "--protected-path", ".codex-orchestrator.json", "--verify-cmd", json.dumps(argv),
+            "--verify-timeout", "10", "--verify-isolate-home",
+            "--no-clarity-footer", "--max-cmds", "0",
+        )
+        summary = self._read_json(self.out / "summary.json")
+        prompt = (self.out / "effective_prompt.md").read_text()
+        self.assertIn('## Protected Paths\n\nDo not change paths matching these patterns:\n- ".codex-orchestrator.json"\n', prompt)
+        self.assertNotIn("## Protected Test Paths", prompt)
+        diff = self._read_json(self.out / "non_git_diff.json")
+        verification = self._read_json(self.out / "verification.json")
+        self.assertEqual(verification["trust_mode"], "local_host_user_isolated_home")
+        self.assertIs(verification["home_isolated"], True)
+        self.assertIs(summary["worktree"], False)
+        self.assertTrue(summary["path_policy"]["ok"])
+        self.assert_fields(diff, added=["new.txt"], modified=["binary.dat", "keep.txt"], deleted=["remove.txt"],
+                                 changed_files=["binary.dat", "keep.txt", "new.txt", "remove.txt"],
+                                 text_diff_omitted=["binary.dat"])
+        patch = (self.out / "changes.patch").read_text()
+        self.assertIn("-before\n+after\n", patch)
+        self.assertIn("--- /dev/null\n+++ b/new.txt", patch)
+        self.assertIn("--- a/remove.txt\n+++ /dev/null", patch)
+        self.assertNotIn("binary.dat", patch)
+        self.assertIs(verification["non_git"], True)
+        self.assertIs(verification["ok"], True)
+        self.assertIsNone(verification["base_oid"])
+        for key in ("candidate_tree_oid", "reconstructed_tree_oid"):
+            self.assertEqual(verification[key], diff["snapshot_digest"])
+
+    def test_non_git_policy_and_explicit_preset(self):
+        contract = self.corpus / ".codex-orchestrator.json"
+        contract.write_text(json.dumps({"verify_commands": {"unit": [sys.executable, "-B", "-c", "print('ran')"]}}))
+        args = ("run_codex.sh", "implement", "--dir", self.corpus, "--prompt", "Implement.", "--verify-preset", "unit")
+        for status, action, policy in (
+            ("protected_path_violation", "(target / 'protected.txt').touch()", "--protected-path"),
+            ("scope_violation", "(target / 'out-of-scope.txt').touch()", "--allowed-path"),
+        ):
+            with self.subTest(status=status):
+                self.out = self.temp / status
+                self._stub_action(action)
+                self._run_wrapper(*args, "--contract", contract, policy, "protected.txt", exit_code=5)
+                summary = self._read_json(self.out / "summary.json")
+                self.assertEqual(summary["status"], status)
+                self.assertEqual(summary["contract_source"], f"file:{contract}")
+                proof = self._read_json(self.out / "verification.json")
+                self.assertEqual(proof["exit_code"], 5)
+                self.assertEqual(proof["stdout_tail"], "")
+
+    def test_non_git_review_uses_read_only_inventory(self):
+        (self.corpus / "notes.md").touch()
+        args = ("run_codex.sh", "review", "--dir", self.corpus)
+        self._run_wrapper(*args)
+        summary = self._read_json(self.out / "summary.json")
+        argv = self._read_json(self.out / "codex-argv.json")
+        prompt = (self.out / "review_prompt.md").read_text()
+        self.assertEqual((summary["review_engine"], summary["max_cmds"]), ("read-only-exec", 16))
+        self.assertIn("--skip-git-repo-check", argv)
+        self.assertIn("notes.md", prompt)
+        self.assertNotIn("git diff", prompt)
+        self.out = self.temp / "tree-review"
+        self._run_wrapper(*args, "--tree")
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual((summary["review_target"], summary["review_engine"]), ("tree", "read-only-exec"))
+        self.assertIn("notes.md", (self.out / "review_prompt.md").read_text())
+
+    def test_resume_last_inherits_matching_non_ephemeral_session(self):
+        extra = self.temp / "extra"
+        extra.mkdir()
+        session = {
+            "thread_id": "last-stub-thread", "dir": str(self.corpus), "model": "gpt-6.2-astra",
+            "effort": "max",
+            "add_dirs": [str(extra)], "tokens": {"input": 1_000_000}, "status": "timeout",
+        }
+        now = time.time()
+        for index, update in enumerate(({}, {"ephemeral": True}, {"dir": str(extra)}, {"thread_id": "unknown"})):
+            path = self.temp / f"prior-{index}" / "summary.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps({**session, **update}))
+            os.utime(path, (now + index, now + index))
+        result = self._run_wrapper("run_codex.sh", "resume", "--last", "--sandbox", "workspace-write",
+                                   "--dir", self.corpus, "--prompt", "Continue.")
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["model"], session["model"])
+        self.assertEqual((summary["effort"], summary["speed"]), (session["effort"], "fast"))
+        self.assertEqual(summary["add_dirs"], [str(extra)])
+        self.assertEqual(summary["resume_bloat_reasons"], [
+            "prior uncached input tokens (1,000,000) >= 500,000", "prior session ended with status 'timeout'",
+        ])
+        self.assertIn("resuming thread last-stub-thread", result.stderr)
+        argv = self._read_json(self.out / "codex-argv.json")
+        self.assertIn(session["thread_id"], argv)
+        self.assertEqual(argv[argv.index("-m") + 1], session["model"])
+        self.assertIn('model_reasoning_effort="max"', argv)
+        self.assertIn('service_tier="fast"', argv)
+
+
+class SingleRunnerGitTests(CodexGitTestCase):
+    def test_run_codex_allows_self_hosting_with_worktree_flag(self):
+        # Run from a committed copy so the test creates worktrees only in its own Git repository.
+        scripts = self.repo / SCRIPTS.relative_to(ROOT)
+        shutil.copytree(SCRIPTS, scripts)
+        shutil.copytree(PROFILES.parent, scripts.parent / "config")
+        self._commit_fixture()
+        launcher = scripts / "run_codex.sh"
+        self._run_wrapper(
+            launcher, "implement", "--dir", self.repo, "--prompt", "Inspect the target.", "--worktree",
+        )
+        argv = self._read_json(self.out / "codex-argv.json")
+        summary = self._read_json(self.out / "summary.json")
+        worker = argv[argv.index("-C") + 1]
+        self.assertNotEqual(Path(worker).resolve(), self.repo)
+        self.assertEqual(Path(worker), Path(summary["worktree_dir"]))
+        self.assertNotIn("--worktree", argv)
+        self.assertIs(summary["worktree"], True)
+        self.assertIs(summary["worktree_preserved"], False)
+        self.assertIs(summary["patch"]["custody_verified"], True)
+
+    def test_run_codex_review_image_selects_read_only_exec(self):
+        image = self._image()
+        repo = self.repo
+        self._run_wrapper("run_codex.sh", "review", "--dir", repo, "--image", image)
+        self._assert_exec_argv(self.out, target=repo, image=image.resolve())
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["review_engine"], "read-only-exec")
+
+    def test_run_codex_review_uses_dedicated_review_schema(self):
+        repo = self.repo
+        review_schema = REFERENCES / "review-output-schema.json"
+        receipt = {
+            "verdict": "needs_revision", "summary": "The preview exposes implementation prose.",
+            "findings": [{
+                "severity": "P1", "category": "Output contract", "location": "runner.py:12",
+                "issue": "The preview prints the complete report.",
+                "impact": "The caller receives internal shorthand.",
+                "suggested_fix": "Print the collection count and the report path.",
+            }],
+            "verification": [{"command": "git diff --check", "exit_code": 0, "key_output": "The check passed."}],
+            "unverified_areas": ["Live model output was unavailable."],
+        }
+        self.env["TEST_CODEX_LAST_MESSAGE"] = json.dumps(receipt)
+        result = self._run_wrapper("run_codex.sh", "review", "--dir", repo, "--structured", "--stdout-mode", "compact")
+        self._assert_exec_argv(self.out, target=repo, schema=review_schema.resolve())
+        summary = self._read_json(self.out / "summary.json")
+        self.assert_fields(summary, review_engine="read-only-exec", structured_valid=True, clarity_footer=True)
+        self.assertIn("findings=1 (P1=1)", result.stdout)
+        prompt = (Path(summary["attempt_dir"]) / "review_prompt.md").read_text(encoding="utf-8")
+        self.assertIn("## Output Clarity Contract", prompt)
+
+        self.out = self.temp / "invalid-review"
+        self.env["TEST_CODEX_LAST_MESSAGE"] = json.dumps({**receipt, "findings": [
+            {**receipt["findings"][0], "severity": "P4"},
+        ]})
+        self._run_wrapper("run_codex.sh", "review", "--dir", repo, "--structured", exit_code=3)
+
+        self.out = self.temp / "native-review"
+        del self.env["TEST_CODEX_LAST_MESSAGE"]
+        self._run_wrapper("run_codex.sh", "review", "--dir", repo, "--uncommitted")
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["review_engine"], "native-review")
+        self.assertIs(summary["clarity_footer"], False)
+        self.assertFalse((Path(summary["attempt_dir"]) / "review_prompt.md").exists())
+
+    def test_git_tree_review_includes_clean_tracked_and_untracked_files(self):
+        nested = self.repo / "subdir"
+        nested.mkdir()
+        (self.repo / "untracked.txt").touch()
+        (self.repo / "ignored").mkdir()
+        self._git(self.repo, "config", "core.excludesFile", self.temp / "excludes")
+        (self.temp / "excludes").write_text("ignored/\n")
+        (self.repo / "ignored" / "secret.txt").touch()
+        for number in range(85):
+            (self.repo / f"z{number:02d}.txt").touch()
+
+        self._run_wrapper("run_codex.sh", "review", "--dir", nested, "--tree")
+        summary = self._read_json(self.out / "summary.json")
+        argv = self._read_json(self.out / "codex-argv.json")
+        prompt = (self.out / "review_prompt.md").read_text()
+        self.assertEqual((summary["review_target"], summary["review_engine"]), ("tree", "read-only-exec"))
+        self.assertEqual(argv[1], "exec")
+        self.assertNotIn("--tree", argv)
+        self.assertIn("Review the entire repository working tree in place.", prompt)
+        self.assertIn("do not restrict the review to uncommitted diffs.", prompt)
+        self.assertIn("Run repository-wide inspection from", prompt)
+        snapshot = prompt.split("Compact Git snapshot\n\n")[1].split("\n## Instruction Precedence")[0]
+        self.assertLessEqual(len(snapshot.splitlines()), 80)
+        self.assertIn("    ?? untracked.txt\n", snapshot)
+        self.assertIn("    A.txt\n", snapshot)
+        self.assertNotIn("ignored/secret.txt", snapshot)
+
+    def test_run_codex_implement_announces_host_verification_first(self):
+        self._stub_action("(target / 'A.txt').write_text('verified change\\n', encoding='utf-8')\n")
+        verify_argv = [
+            "python3", "-B", "-c",
+            "from pathlib import Path; assert Path('A.txt').read_text() == 'verified change\\n'",
+        ]
+        result = self._run_wrapper(
+            "run_codex.sh", "implement", "--dir", self.repo, "--prompt", "Update A.txt.",
+            "--worktree", "--structured", "--verify-cmd", json.dumps(verify_argv),
+        )
+        summary = self._read_json(self.out / "summary.json")
+        self.assertIs(summary["worktree_preserved"], False)
+        self.assertFalse(Path(summary["worktree_dir"]).exists())
+        self.assertEqual(summary["stdout_mode"], "facts")
+        self.assertIs(summary["structured_valid"], True)
+        receipt = self._read_json(self.out / "last_message.md")
+        self.assertEqual(receipt["summary"], "Stub response")
+        host, preview = result.stdout.split("--- last_message ---\n", 1)
+        self.assertIn('host_changed_files: 1 ["A.txt"]\n', host)
+        self.assertRegex(host, r"(?m)^patch_file: .+\n")
+        self.assertRegex(host, r"(?m)^patch_bytes: [1-9]\d*\n")
+        self.assertIn("host_verification: ok=true exit_code=0 ", host)
+        self.assertIn("[facts preview:", preview)
+        self.assertNotIn(receipt["summary"], result.stdout)
+
+        self.assertIs(summary["worktree"], True)
+        self.assertEqual(self._git(self.repo, "worktree", "list", "--porcelain").count(b"worktree "), 1)
+        self.assertEqual((self.repo / "A.txt").read_text(), "base A.txt\n")
+        patch = summary["patch"]
+        self.assertIs(patch["custody_verified"], True)
+        self.assertEqual(patch["changed_files"], ["A.txt"])
+        patch_file = Path(patch["patch_file"])
+        self.assertEqual(patch_file.name, "changes.patch")
+        self._git(self.repo, "apply", "--check", patch_file)
+
+    def test_implement_keep_worktree_prints_shell_quoted_patch_hint(self):
+        self.out = self.temp / "artifact path"
+        self._stub_action("(target / 'A.txt').write_text('kept workspace\\n')\n")
+        result = self._run_wrapper(
+            "run_codex.sh", "implement", "--dir", self.repo, "--prompt", "Update A.txt.",
+            "--worktree", "--keep-worktree",
+        )
+        summary = self._read_json(self.out / "summary.json")
+        worker = Path(summary["worktree_dir"])
+        self.addCleanup(self._remove_worker, worker)
+        self.assertIs(summary["worktree_preserved"], True)
+        self.assertTrue(worker.is_dir())
+        self.assertIn(b"\ndetached\n", self._git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertIs(summary["patch"]["custody_verified"], True)
+        self.assertIn(f"worktree_dir: {worker}", result.stdout)
+        hint = next(line.removeprefix("Apply the patch with ") for line in result.stdout.splitlines()
+                    if line.startswith("Apply the patch with "))
+        self.assertEqual(shlex.split(hint), ["git", "-C", str(self.repo), "apply", summary["patch"]["patch_file"]])

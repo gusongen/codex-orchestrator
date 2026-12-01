@@ -114,6 +114,12 @@ def _format_object(instance: dict, budget: int) -> str:
     return "\n".join(filter(None, (verdict_line, summary_line, details)))
 
 
+def format_failure_line(summary: dict) -> str:
+    if summary["stdout_mode"] in ("facts", "compact") and "failure_summary" in summary:
+        return f"failure_summary: {summary['failure_summary']}\n"
+    return ""
+
+
 def format_last_message_preview(
     raw_bytes: bytes, *, mode: str = "auto", threshold_bytes: int = 4096,
     max_preview_bytes: int = 2048, last_message_path: str = "", summary_path: str = "",

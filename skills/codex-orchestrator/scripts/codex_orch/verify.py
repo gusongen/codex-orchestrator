@@ -6,19 +6,20 @@ import json
 import os
 import re
 import shlex
+import signal
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
 from .env import build_child_env, redact_secrets
-from .supervisor import _process_needs_cleanup, terminate_process_group
+from .supervisor import PROCESS_REGISTRY_ENV, _process_needs_cleanup, _terminate_group, terminate_process_group
 
 CONTRACT_FILENAME = ".codex-orchestrator.json"
 ALLOWED_CONTRACT_KEYS = frozenset({
@@ -415,8 +416,10 @@ def verification_trust_metadata(isolate_home: bool) -> dict:
 
 def _run_verify_command(
     argv: list[str], worktree: Path, cwd: Path, timeout_s: int, *, isolate_home: bool = False,
-) -> tuple[int, bool, str, str]:
+    should_cancel: Callable[[], bool] | None = None,
+) -> tuple[int, bool, bool, str, str]:
     source = build_child_env()
+    source.pop(PROCESS_REGISTRY_ENV, None)
     if isolate_home:
         source.update((key, value) for key, value in os.environ.items() if key.startswith("CONDA_"))
     env = {
@@ -438,23 +441,38 @@ def _run_verify_command(
                 directory = Path(home) / relative
                 directory.mkdir(parents=True)
                 env[variable] = str(directory)
+        if should_cancel is not None and should_cancel():
+            return 125, False, True, "", ""
         proc = subprocess.Popen(
             argv, cwd=cwd, env=env, shell=False, stdin=subprocess.DEVNULL, stdout=stdout,
             stderr=stderr, start_new_session=True,
         )
-        timed_out = False
+        timed_out = cancelled = False
         try:
-            exit_code = proc.wait(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            exit_code = 124
+            # Output goes directly to files, so polling cannot block on a full pipe.
+            while True:
+                if should_cancel is not None and should_cancel():
+                    cancelled = True
+                    exit_code = 125
+                    break
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    exit_code = 124
+                    break
+                time.sleep(min(0.05, remaining))
         finally:
-            if _process_needs_cleanup(proc):
+            if cancelled:
+                _terminate_group(proc.pid, 0.2, signal.SIGTERM, reap=proc.poll)
+            elif _process_needs_cleanup(proc):
                 terminate_process_group(proc.pid, reap=proc.poll)
             proc.wait()
         if exit_code < 0:
             exit_code = 128 - exit_code
-        return exit_code, timed_out, _read_tail(stdout), _read_tail(stderr)
+        return exit_code, timed_out, cancelled, _read_tail(stdout), _read_tail(stderr)
 
 
 def run_host_verification(
@@ -474,6 +492,7 @@ def run_host_verification(
     allowed_violations: Sequence[str] = (),
     test_snapshot_tree: str | None = None,
     isolate_home: bool = False,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> dict:
     started = time.monotonic()
     result = {
@@ -513,10 +532,12 @@ def run_host_verification(
             if expected_tree_oid is not None and reconstructed != expected_tree_oid:
                 raise ValueError(f"verification tree mismatch: expected {expected_tree_oid}, reconstructed {reconstructed}")
             cwd = _verify_cwd(worktree, cwd_rel)
-            exit_code, timed_out, stdout, stderr = _run_verify_command(
-                result["argv"], worktree, cwd, timeout_s, isolate_home=isolate_home,
+            exit_code, timed_out, cancelled, stdout, stderr = _run_verify_command(
+                result["argv"], worktree, cwd, timeout_s, isolate_home=isolate_home, should_cancel=should_cancel,
             )
             result.update(exit_code=exit_code, timed_out=timed_out, stdout_tail=stdout, stderr_tail=stderr)
+            if cancelled:
+                result["cancelled"] = True
         result["ok"] = result["exit_code"] == 0
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         result["ok"] = False
@@ -540,6 +561,7 @@ def run_non_git_verification(
     protected_violations: Sequence[str],
     allowed_violations: Sequence[str],
     isolate_home: bool = False,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> dict:
     started = time.monotonic()
     result = {
@@ -556,10 +578,12 @@ def run_non_git_verification(
             raise ValueError("verification blocked by the workspace path policy")
         if not _is_argv(result["argv"]) or timeout_s <= 0:
             raise ValueError("verification requires a non-empty argv list and a positive timeout")
-        code, timed_out, stdout, stderr = _run_verify_command(
-            result["argv"], target_root, target_root, timeout_s, isolate_home=isolate_home,
+        code, timed_out, cancelled, stdout, stderr = _run_verify_command(
+            result["argv"], target_root, target_root, timeout_s, isolate_home=isolate_home, should_cancel=should_cancel,
         )
         result.update(ok=code == 0, exit_code=code, timed_out=timed_out, stdout_tail=stdout, stderr_tail=stderr)
+        if cancelled:
+            result["cancelled"] = True
     except (OSError, ValueError, RuntimeError) as exc:
         result["stderr_tail"] = redact_secrets(_error_text(exc))[-_TAIL_CHARS:]
     result["duration_s"] = round(time.monotonic() - started, 3)

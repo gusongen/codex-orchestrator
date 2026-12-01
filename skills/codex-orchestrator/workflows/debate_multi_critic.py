@@ -47,7 +47,8 @@ def normalize_result(result, schema, *list_fields):
 
 
 async def main():
-    timeout = args.get("timeout", 1200)
+    timeout = args.get("timeout")
+    timeout_args = ["--timeout", str(timeout)] if timeout is not None else []
     runner = (Path(globals()["__file__"]).resolve().parents[1] / "scripts" / "run_codex.sh"
               if "__file__" in globals() else None)
     if runner is None or not runner.is_file():
@@ -66,7 +67,7 @@ async def main():
         spec_path = f"{worker_dir}/spec.md"
         command = shlex.join([
             str(runner), "critique", "--structured", "--ephemeral", "--dir", target_dir,
-            "--spec", spec_path, "--out-dir", worker_dir, "--timeout", str(timeout),
+            "--spec", spec_path, "--out-dir", worker_dir, *timeout_args,
         ])
         result = await agent(
             prompt=(

@@ -18,12 +18,14 @@ case "${1:-}" in
     parallel) wrapper=run_codex_parallel.sh ;;
     dispatch) wrapper=remote_dispatch.sh ;;
     handoff) wrapper=handoff.sh ;;
+    analytics) wrapper=analytics.sh ;;
+    doctor) wrapper=doctor.sh ;;
     --version)
         awk -F '"' '/^[[:space:]]*"version"[[:space:]]*:/ { print "codex-orch " $4; exit }' "$ROOT/plugin.json"
         exit 0
         ;;
     --help|-h|"")
-        printf '%s\n' 'Usage: codex-orch {run|parallel|dispatch|handoff} [arguments]' \
+        printf '%s\n' 'Usage: codex-orch {run|parallel|dispatch|handoff|analytics|doctor} [arguments]' \
             '       codex-orch --version'
         exit 0
         ;;

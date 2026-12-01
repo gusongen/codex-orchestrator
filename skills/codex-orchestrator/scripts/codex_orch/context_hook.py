@@ -24,6 +24,7 @@ from .context_telemetry import (
     update_conversation_state,
 )
 from .profiles import default_profiles_path, load_profiles, resolve_context_handoff_config
+from .read_guard import RESEARCH_ROUTING
 
 SKIP_HANDOFF_RE = re.compile(
     r"不用接力|别接力|不要接力|不要开新会话|跳过接力|"
@@ -143,13 +144,14 @@ def _band_notice(
             tip = "已达接力跳数上限，可用 /compact 压缩"
         elif mode == "auto":
             message = (
-                "Context pressure is rising. Finish the current step and note the state needed for "
-                "an automatic handoff if pressure increases. The user can use `/handoff` now."
+                "Context pressure is rising. If >= 10 turns or a new phase remain, collect active subagent "
+                "receipts and run `/handoff` at the next safe completed milestone. "
+                "Finish in this session only if the task is nearly complete."
             )
         else:
             message = (
-                "Context pressure is rising. Finish the current step and keep the next action clear. "
-                "Mention `/handoff` for a fresh session or `/compact` to stay in this session."
+                "Context pressure is rising. Finish the current step. If >= 10 turns or a new phase remain, "
+                "proactively offer `/handoff` or `/compact` at the next safe completed milestone."
             )
     else:
         urgency = (
@@ -207,17 +209,17 @@ def _noise_notice(
         status = (
             f"当前上下文已直接读取 {telemetry.read_file_count} 次文件{unbounded}，"
             f"已使用 {assessment.active_tokens:,} tokens。{spike}"
-            f'{advice}；把剩余跨文件排查直接委派给内置 research 子代理'
-            '（invoke_subagent(TypeName="research")），主会话仅保留 <= 200 行带 StartLine/EndLine 的局部读取。'
+            f"{advice}。主会话仅保留 <= 200 行带 StartLine/EndLine 的局部读取。{RESEARCH_ROUTING}"
         )
     else:
+        soft = assessment.soft_threshold
+        soft_label = f"{soft // 1000}K" if soft % 1000 == 0 else f"{soft:,} tokens"
         status = (
             f"当前上下文累计直接读取文件 {telemetry.read_file_count} 次，"
             f"距上次委派 research 后直接读取 {telemetry.reads_since_last_research} 次"
             "（尚未委派时从本轮 checkpoint 开始计数）。"
             f"已使用 {assessment.active_tokens:,} tokens。"
-            '请立即委派内置 research 子代理（invoke_subagent(TypeName="research")）'
-            '或用 rg/python3 提取所需片段，以保留 200K soft budget。'
+            f"可用 rg/python3 提取所需片段，保留 {soft_label} soft budget。{RESEARCH_ROUTING}"
         )
     return _inject(
         f"[codex-context-handoff:{nudge}] {status}",

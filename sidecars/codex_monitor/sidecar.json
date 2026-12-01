@@ -1,0 +1,21 @@
+{
+  "command": "python3",
+  "args": ["-I", "-B", "server.py"],
+  "restart_policy": "on-failure",
+  "display_name": "Codex Monitor",
+  "description": "Read-only live monitor for dispatched Codex tasks, command timelines, intermediate narration, and reply progress.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Codex Monitor",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Codex Monitor"
+      }
+    ]
+  }
+}

@@ -33,7 +33,11 @@ from .context_telemetry import (
     save_conversation_state,
     update_conversation_state,
 )
-from .env import build_child_env, ensure_private_dir, plugin_data_dir, redact_secrets, secret_pattern_offsets
+from .env import (
+    build_child_env, ensure_private_dir, packet_secret_findings, plugin_data_dir,
+    redact_packet_secrets, redact_secrets,
+)
+from .process_identity import read_process_start
 from .remote.models import TERMINAL_TASK_STATES
 
 _HANDOFFS = Path("/tmp/codex-orchestrator/handoffs")
@@ -98,11 +102,17 @@ class _Parser(argparse.ArgumentParser):
         raise _PreflightError(message)
 
 
-def _secret_safe(text, environ):
+def _redact_literal_csrf(text, environ):
     token = environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
-    if len(token) >= 8:
-        text = text.replace(token, "[REDACTED]")
-    return redact_secrets(text)
+    return text.replace(token, "[REDACTED]") if len(token) >= 8 else text
+
+
+def _secret_safe(text, environ):
+    return redact_secrets(_redact_literal_csrf(text, environ))
+
+
+def _packet_secret_safe(text, environ):
+    return redact_packet_secrets(_redact_literal_csrf(text, environ))
 
 
 def _safe_data(value, environ):
@@ -254,18 +264,15 @@ def _validate_packet(packet_path, workspaces, environ):
     if "<!--" in text or re.search(r"<(?:REPLACE_ME|TODO)>", text, re.IGNORECASE):
         errors.append("Packet contains unresolved HTML comments or placeholders")
     token = environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
-    redacted = redact_secrets(text)
-    token_offsets = [match.start() for match in re.finditer(re.escape(token), text)] if len(token) >= 8 else []
-    has_secret = redacted != text or bool(token_offsets)
-    if has_secret:
-        pattern_offsets = list(secret_pattern_offsets(text))
-        if redacted != text and not pattern_offsets:
-            start = next((i for i, pair in enumerate(zip(text, redacted)) if pair[0] != pair[1]),
-                         min(len(text), len(redacted)))
-            pattern_offsets.append(start)
-        locations = {(text.count("\n", 0, offset) + 1, "token/credential pattern") for offset in pattern_offsets}
-        locations.update((text.count("\n", 0, offset) + 1, "CSRF token") for offset in token_offsets)
-        diagnostics = ", ".join(f"line {number} ({rule})" for number, rule in sorted(locations))
+    locations = {
+        (text.count("\n", 0, offset) + 1, f"(token/credential pattern) [{rule}]")
+        for offset, rule in packet_secret_findings(text)
+    }
+    if len(token) >= 8:
+        locations.update((text.count("\n", 0, match.start()) + 1, "(CSRF token)")
+                         for match in re.finditer(re.escape(token), text))
+    if locations:
+        diagnostics = ", ".join(f"line {number} {rule}" for number, rule in sorted(locations))
         errors.append("Packet contains an unredacted secret: " + diagnostics)
 
     # Ignore headings and references embedded in comments when checking content.
@@ -294,14 +301,19 @@ def _validate_packet(packet_path, workspaces, environ):
         elif len(sections[number]) < 10:
             errors.append(f"Packet section {number} must have at least 10 characters of content")
 
-    if has_secret:
+    if locations:
         return errors, info, text
     references = "\n".join(section_links.values())
     paths = sorted(set(_referenced_paths(references, workspaces)))
     info["referenced_paths"] = [str(path) for path in paths]
     for path in paths:
         if not path.exists():
-            errors.append(f"Referenced path does not exist: {path}")
+            hint = "Use host:/path (e.g. ARX3:/tmp/...) for a remote path or `*/suffix` for a path fragment."
+            if workspaces:
+                roots = ", ".join(os.path.abspath(Path(root).expanduser()) for root in workspaces)
+                hint = (f"Declared workspace roots checked: {roots}. Pass --workspace <subdir> or qualify "
+                        f"relative paths from the workspace root. {hint}")
+            errors.append(f"Referenced path does not exist: {path}. {hint}")
     for workspace in workspaces:
         errors.extend(_workspace_errors(Path(workspace).expanduser()))
     return errors, info, text
@@ -481,14 +493,9 @@ def _controller_alive(path, pid):
         return lock_held
     recorded_start = metadata.get("process_start")
     if recorded_start and (lock_backed is False or metadata.get("pid") == pid):
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-            process_start = stat.rsplit(") ", 1)[1].split()[19]
-        except (OSError, IndexError):
-            pass
-        else:
-            if process_start != recorded_start:
-                return False
+        current_start = read_process_start(pid)
+        if current_start and current_start != recorded_start:
+            return False
     if lock_held:
         return True
     try:
@@ -645,7 +652,7 @@ def build_bootstrap_prompt(*, packet_path: Path, manifest_path: Path, prev_conve
     if resume_mode == "auto":
         action = (
             "auto：遵守第 1 节约束，立即执行第 2 节的 Immediate Next Atomic Action，无需重复确认；"
-            "若第 2 节包含并行子代理轨（如 `remote-runner` / `research`），首轮即并行派发。"
+            "若第 2 节包含并行 `remote-runner` 任务，首轮即并行派发。"
         )
     else:
         action = "pause：用不超过 5 行中文确认就绪状态并说明第 8 节待决事项，然后等待用户确认。"
@@ -663,10 +670,10 @@ def build_bootstrap_prompt(*, packet_path: Path, manifest_path: Path, prev_conve
         f"上一会话：conversation://{prev_conversation_id}\n\n"
         f"1. 本步仅用 `read_file` 读取 `{packet_path}`。禁止再读 `handoff-manifest.json`，其快照已在第 9 节。"
         "禁止预读第 6 节（Active Working Set）的所有文件、扫描整个仓库或通读上一会话 transcript。"
-        "若第 1 轮只需 1–2 个片段，必须用 `StartLine`/`EndLine` 限定范围，或用 `rg`/`python3` 提取。"
-        '若需理解 >= 3 个代码或数据文件，第 1 轮必须并行派发内置 `research` 子代理（`invoke_subagent(TypeName="research")`）。'
         f"只在需要时查询 `{prev_transcript_path or '上一会话 transcript（路径未记录）'}` 的相关片段。\n"
-        f"2. {verification}\n"
+        f"2. {verification} 先查第 6 节证据锚点，按需用 `StartLine`/`EndLine` 或定向 `rg` 读取片段。"
+        '获准推进后，仅为明确的未解决问题派发 `research`（确定性查询用 Model="flash"，'
+        '跨模块架构或状态流审计用 Model="inherit" 并明确范围和停止条件）。\n'
         f"3. {action}\n"
         + json.dumps({"prev_conversation_id": prev_conversation_id,
                       "prev_transcript_path": prev_transcript_path, "chain_id": chain_id,
@@ -803,11 +810,18 @@ def _commit_handoff(cid, state, new_id, *, epoch, chain, hop, is_root, created_a
         state["is_root"] = is_root
 
 
-def _seed_successor(new_id, chain, hop, resume_mode, environ):
+_UNSET_CHAIN_MODE = object()
+
+
+def _seed_successor(new_id, chain, hop, resume_mode, environ, *, chain_handoff_mode=_UNSET_CHAIN_MODE):
+    resolved_mode = chain_handoff_mode
+    if resolved_mode is _UNSET_CHAIN_MODE:
+        resolved_mode = "auto" if resume_mode == "auto" else None
+
     def seed_successor(successor):
         successor.update(conversation_id=new_id, is_root=True, chain_id=chain, hop_index=hop)
-        if resume_mode == "auto":
-            successor["chain_handoff_mode"] = "auto"
+        if resolved_mode in ("auto", "propose"):
+            successor["chain_handoff_mode"] = resolved_mode
 
     try:
         update_conversation_state(new_id, seed_successor, environ=environ)
@@ -919,8 +933,8 @@ def _rollback_pending(cid, attempt_tag, environ):
     return True
 
 
-def _seed_result(new_id, chain, hop, resume_mode, environ):
-    seeded = _seed_successor(new_id, chain, hop, resume_mode, environ)
+def _seed_result(new_id, chain, hop, resume_mode, environ, *, chain_handoff_mode=_UNSET_CHAIN_MODE):
+    seeded = _seed_successor(new_id, chain, hop, resume_mode, environ, chain_handoff_mode=chain_handoff_mode)
     result = {"successor_state_seeded": seeded}
     if not seeded:
         result["warning"] = "The successor was created, but its local handoff state could not be seeded."
@@ -936,7 +950,12 @@ def _resolve_prior_handoff(cid, pending, environ):
             cid, state, found, epoch=pending.get("epoch"), chain=chain, hop=hop,
             is_root=state.get("is_root"), created_at=pending.get("created_at"),
         ))
-        details = _seed_result(found, chain, hop, pending.get("resume_mode", "pause"), environ) if committed else {}
+        details = {}
+        if committed:
+            details = _seed_result(
+                found, chain, hop, pending.get("resume_mode", "pause"), environ,
+                chain_handoff_mode=pending.get("chain_handoff_mode", _UNSET_CHAIN_MODE),
+            )
         raise _PreflightError(f"A prior handoff attempt already created successor {found}", **details)
     raise _PreflightError(
         "A prior handoff attempt has an unknown outcome. Verify existing conversations or pass --force.",
@@ -946,6 +965,8 @@ def _resolve_prior_handoff(cid, pending, environ):
 
 def _create(args, environ, packet_text, cid):
     cfg = _settings(args, environ)
+    effective_resume_mode = args.resume_mode or "pause"
+    successor_chain_mode = "auto" if args.resume_mode == "auto" else None
     available = bool(environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip() and
                      environ.get("ANTIGRAVITY_CSRF_TOKEN"))
     max_hops = cfg["max_hops"] if args.max_hops is None else args.max_hops
@@ -967,7 +988,8 @@ def _create(args, environ, packet_text, cid):
     epoch = telemetry.checkpoint_epoch
     reservation = {
         "attempt_tag": attempt_tag, "phase": "preparing", "epoch": epoch,
-        "created_at": datetime.now(timezone.utc).isoformat(), "resume_mode": args.resume_mode,
+        "created_at": datetime.now(timezone.utc).isoformat(), "resume_mode": effective_resume_mode,
+        "chain_handoff_mode": successor_chain_mode,
     }
     if cid:
         with conversation_state_lock(cid, environ=environ):
@@ -980,6 +1002,10 @@ def _create(args, environ, packet_text, cid):
                 if (state.get("handed_off") is True and handed_off_epoch in (None, epoch)
                         and not args.force):
                     raise _PreflightError("A handoff already exists for this checkpoint epoch")
+                stored_mode = state.get("chain_handoff_mode")
+                if args.resume_mode is None and stored_mode in ("auto", "propose"):
+                    successor_chain_mode = stored_mode
+                    reservation["chain_handoff_mode"] = successor_chain_mode
                 state["pending_handoff"] = reservation
                 save_conversation_state(cid, state, environ=environ)
     if prior:
@@ -995,6 +1021,9 @@ def _create(args, environ, packet_text, cid):
             except _ServiceUnavailable as exc:
                 unavailable = str(exc)
         metadata = _object(source.get("metadata"))
+        if args.resume_mode is None and successor_chain_mode is None:
+            successor_chain_mode = chain_position_from_tags(_conversation_tags(source)).get("chain_handoff_mode")
+            reservation["chain_handoff_mode"] = successor_chain_mode
         root_id = metadata.get("rootConversationId", source.get("rootConversationId"))
         parent_id = metadata.get("parentConversationId", source.get("parentConversationId"))
         is_root = (not parent_id and
@@ -1024,19 +1053,19 @@ def _create(args, environ, packet_text, cid):
         )
         assessment = evaluate_context_band(telemetry, cfg, model_hint=model)
         manifest = {
-            "chain_id": chain, "hop_index": hop, "max_hops": max_hops, "resume_mode": args.resume_mode,
+            "chain_id": chain, "hop_index": hop, "max_hops": max_hops, "resume_mode": effective_resume_mode,
             "source_conversation_id": cid, "source_transcript_path": transcript,
             "checkpoint_epoch": telemetry.checkpoint_epoch, "title": title, "model_requested": model,
             "packet_path": str(packet_path), "manifest_path": str(manifest_path),
             "runtime_snapshot": snapshot, "assessment": assessment.to_dict(),
         }
-        _write(packet_path, _secret_safe(packet_text.rstrip(), environ) +
+        _write(packet_path, _packet_secret_safe(packet_text.rstrip(), environ) +
                "\n\n## 9. Deterministic Runtime Snapshot\n\n```json\n" + _json(snapshot) + "```\n")
         _write(manifest_path, _json(_safe_data(manifest, environ)))
         prompt = _secret_safe(build_bootstrap_prompt(
             packet_path=packet_path, manifest_path=manifest_path, prev_conversation_id=cid,
             prev_transcript_path=transcript, chain_id=chain, hop_index=hop, max_hops=max_hops,
-            resume_mode=args.resume_mode,
+            resume_mode=effective_resume_mode,
             has_git_workspace=any(w.get("is_git_repo") for w in snapshot["workspaces"]),
         ), environ)
         receipt = dict(manifest, receipt_path=str(receipt_path), model_used=model, model_fallback_applied=False)
@@ -1056,8 +1085,8 @@ def _create(args, environ, packet_text, cid):
             return fallback_receipt("ls_api_unreachable", 7, error=unavailable)
 
         tags = ["codex-handoff", f"chain:{chain}", f"hop:{hop}", f"from:{cid[:8]}"]
-        if args.resume_mode == "auto":
-            tags.append("handoff-mode:auto")
+        if successor_chain_mode in ("auto", "propose"):
+            tags.append(f"handoff-mode:{successor_chain_mode}")
         tags.append(attempt_tag)
         payload = {
             "title": title, "model": model, "tags": tags,
@@ -1137,7 +1166,8 @@ def _create(args, environ, packet_text, cid):
     if not committed:
         return unknown_outcome(error="Successor created but the handoff reservation changed before commit.")
 
-    receipt.update(_seed_result(new_id, chain, hop, args.resume_mode, environ))
+    receipt.update(_seed_result(new_id, chain, hop, effective_resume_mode, environ,
+                                chain_handoff_mode=successor_chain_mode))
     try:
         write_receipt()
         chain_dir = ensure_private_dir(ensure_private_dir(_HANDOFFS) / chain)
@@ -1188,7 +1218,7 @@ def _parser():
         command.add_argument("--artifact-dir", action="append", default=[])
     create.add_argument("--title")
     create.add_argument("--dispatch-run-dir", action="append", default=[])
-    create.add_argument("--resume-mode", choices=("auto", "pause"), default="pause")
+    create.add_argument("--resume-mode", choices=("auto", "pause"), default=None)
     create.add_argument("--archive-old", action="store_true")
     create.add_argument("--max-hops", type=int)
     create.add_argument("--force", action="store_true")

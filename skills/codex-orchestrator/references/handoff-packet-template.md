@@ -14,7 +14,7 @@ Write your draft Handoff Packet (`1.5K–3.5K` tokens; hard bounds `400 B – 24
 - [ ] Phase 3 — Remaining milestone
 - **Immediate Next Atomic Action**. State the first actions after cold-start verification:
   - **Main Track**. Specify the primary manager decision or one-hop `run_codex.sh` action.
-  - **Parallel Subagent Track (Optional)**. Specify a short atomic wave to launch in parallel on Turn 1. Use `remote-runner` for sync or Launch-Verify-Return. Dispatch built-in `research` on Turn 1 when comprehension requires >= 3 code or data files.
+  - **Parallel Subagent Track (Optional)**. Specify a short atomic wave to launch in parallel on Turn 1. Use `remote-runner` for sync or Launch-Verify-Return. Name any unresolved question for `research` after checking Section 6 evidence anchors. Use `Model="flash"` for bounded lookups.
 
 ## 3. Verified Facts & Evidence Anchors
 - Separate confirmed facts from hypotheses. Cite exact `file:line`, commit SHAs, command exit codes, and measured metrics.
@@ -40,10 +40,11 @@ Optional and recommended after at least 3 consecutive research hops. In 1–2 se
 ## 6. Active Working Set
 - **Immediate Touch**. Give at most 1–2 exact paths with target line ranges for the next atomic action (`/absolute/path/to/primary_file.py:1-120`). Read only those fragments when needed.
 - **Reference Map (Do NOT Pre-Read)**. List remaining paths and their roles for on-demand bounded reads or the built-in `research` subagent.
+- In Sections 6–7, use `host:/path` for remote paths outside `/mnt/`, `/root/`, `/home/`, `/data/`, `/opt/conda/`, and `/workspace/` (e.g. `ARX3:/tmp/run.json`). Use a backticked glob like `*/plots/keyframes` for suffix fragments. Pass `--workspace <subdir>` or qualify relative paths from the declared workspace root.
 
 ## 7. Codex Orchestrator & Artifact State
 - Active `/tmp/codex-orchestrator/<task-id>/` paths (`spec.md`, `contract.md`, `summary.json`, `parallel-summary.json`, `verification.json`, `changes.patch`, `corpus/`).
-- Active Codex `thread_id`s and whether each is healthy for `resume` (`< 1,000,000` input tokens, non-timeout) or requires a fresh run.
+- Active Codex `thread_id`s and whether each is healthy for `resume` (`tokens.uncached_input < 500,000`, non-timeout) or requires a fresh run.
 - Approved conversation artifacts (e.g., `implementation_plan.md`).
 
 ## 8. Open Risks, Unverified Boundaries & Pending User Decisions

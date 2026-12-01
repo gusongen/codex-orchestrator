@@ -26,7 +26,15 @@
       "critique": "high",
       "analyze": "high"
     },
-    "stdout_mode_by_mode": {"implement": "facts", "default": "auto"},
+    "stdout_mode_by_mode": {
+      "implement": "facts",
+      "review": "compact",
+      "critique": "compact",
+      "research": "compact",
+      "analyze": "compact",
+      "resume": "compact",
+      "default": "auto"
+    },
     "max_cmds_by_mode": {
       "implement": 24,
       "research": 18,
@@ -49,9 +57,9 @@
       "implement": "high",
       "review": "max",
       "resume": "high",
-      "research": "high",
+      "research": "xhigh",
       "critique": "max",
-      "analyze": "high"
+      "analyze": "xhigh"
     },
     "speed_by_mode": {
       "implement": "ultrafast",

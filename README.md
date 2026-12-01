@@ -26,7 +26,7 @@
 - **Local OpenAI Codex CLI** as **Staff Implementer, Independent Reviewer & Red-Team Analyst** — executes scoped patches in isolated worktrees, structured reviews, parallel DAG tasks, and blind critiques.
 - **Pure-Stdlib Local Master Scheduler** (`scripts/remote_dispatch.sh`) — dynamically schedules heterogeneous multi-server GPU sweeps across air-gapped clusters without `rsync`, static wave barriers, or per-tick LLM token overhead.
 
-The [`bin/codex-orch`](./bin/codex-orch) command provides `run`, `parallel`, `dispatch`, and `handoff`. It also works through a symlink on your `PATH`.
+The [`bin/codex-orch`](./bin/codex-orch) command provides `run`, `parallel`, `dispatch`, `handoff`, `analytics`, and `doctor`. It also works through a symlink on your `PATH`.
 
 > [!NOTE]
 > Zero third-party Python dependencies (`python3 -I -B` stdlib + POSIX `bash`/`ssh`/`tar` only). Strict fail-closed exit codes, immutable per-attempt artifacts, and automatic secret redaction throughout.
@@ -34,9 +34,9 @@ The [`bin/codex-orch`](./bin/codex-orch) command provides `run`, `parallel`, `di
 ---
 
 
-In v4.4.0, `implement` defaults to `gpt-6.2-sol high ultrafast`, low verbosity, facts stdout, a 1200-second wall timeout, and a 24-command budget. `review` and `critique` use `gpt-6.2-astra max fast`, while `research` and `analyze` use `gpt-6.2-astra high fast`, all with high verbosity and an 1800-second wall timeout. Use `review --tree` for whole-repository review in Git and non-Git directories. `consult` uses `gpt-6.2-astra high fast` with a 300-second timeout, and `resume` inherits the prior model when available.
+In v4.4.0, `implement` defaults to `gpt-6.2-sol high ultrafast`, low verbosity, a 1200-second wall timeout, and a 24-command budget. `review` and `critique` use `gpt-6.2-astra max fast`, while `research` and `analyze` use `gpt-6.2-astra xhigh fast`, all with high verbosity and an 1800-second wall timeout. Use `review --tree` for whole-repository review in Git and non-Git directories. `consult` uses `gpt-6.2-astra high fast` with a 300-second timeout. `resume` inherits the prior model and valid effort when available, uses `high` as the effort fallback, and honors explicit `--effort`.
 
-Custom profiles can set `effort_by_mode`, `speed_by_mode`, `timeout_by_mode`, `max_cmds_by_mode`, and model-specific `max_speed`. Worker receipts and facts output report uncached input for resume decisions. The `context_handoff` defaults use 240K and 340K absolute caps with 45% and 65% ratios, and the read-noise threshold and rearm delta are both 8. [CLI reference](./skills/codex-orchestrator/references/cli-reference.md)
+Custom profiles can set `effort_by_mode`, `speed_by_mode`, `timeout_by_mode`, `max_cmds_by_mode`, and model-specific `max_speed`. The bundled `stdout_mode_by_mode` uses `facts` for `implement`, `compact` for `review`, `critique`, `research`, `analyze`, and `resume`, and `auto` for `consult` and the default. Short consult replies up to 4096 bytes stay inline. Full receipts remain in `last_message.md` and `summary.json`. Worker receipts and facts output report uncached input for resume decisions. The `context_handoff` defaults use 240K and 340K absolute caps with 45% and 65% ratios, and the read-noise threshold and rearm delta are both 8. [CLI reference](./skills/codex-orchestrator/references/cli-reference.md)
 
 ## Key Capabilities
 
@@ -210,9 +210,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover \
 agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 ```
 
-- **`tests/test_plugin.py`** — plugin manifest, doc-line/byte budgets, hook contracts, Codex wrappers, patch custody, TDD gates, and repo hygiene (zero `__pycache__`, zero personal paths).
-- **`tests/test_handoff.py`** — transcript telemetry, read/remote noise nudges, fail-closed packet validation, ConversationService relay, and Section 9 `dispatch_runs` snapshots.
-- **`tests/test_remote_dispatch.py`** — schemas, heterogeneous work-stealing, DAG isolation, DSW PID-namespace probes, co-tenancy policies, gang drain, `add-tasks`, `stall_timeout_s`, and resumable SHA256 `relay_inputs`.
+- **`tests/test_plugin.py`, `test_cli_tools.py`, `test_profiles_and_stdout.py`, `test_single_runner.py`, `test_supervisor_and_cancellation.py`, `test_parallel_custody.py`, `test_verification_and_tdd.py`** — plugin manifest, doc-line/byte budgets, hook contracts, `analytics`/`doctor` CLIs, profile routing & stdout compaction, Codex wrappers, supervisor/cancellation, patch custody, TDD gates, and repo hygiene (zero `__pycache__`, zero personal paths).
+- **`tests/test_handoff_*.py`** (`telemetry`, `validation`, `lifecycle`, `hook`) — transcript telemetry, read/remote noise nudges, fail-closed packet validation, ConversationService relay, locking/reconciliation, and Section 9 `dispatch_runs` snapshots.
+- **`tests/test_remote_*.py`** (`scheduler`, `controller`, `backends`, `transport`) — schemas, heterogeneous work-stealing, DAG isolation, DSW PID-namespace probes, co-tenancy policies, gang drain, `add-tasks`, `stall_timeout_s`, batch/SSH backends, and resumable SHA256 `relay_inputs`.
 
 ---
 
@@ -231,7 +231,7 @@ agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 | [`skills/codex-orchestrator/scripts/`](./skills/codex-orchestrator/scripts) | Thin shims (`run_codex.sh`, `run_codex_parallel.sh`, `remote_dispatch.sh`, `handoff.sh`, hook wrappers) + zero-dependency `codex_orch/` package |
 | [`skills/codex-orchestrator/workflows/`](./skills/codex-orchestrator/workflows) | Reusable Antigravity `/run-workflow` read-only templates (`research_parallel.py`, `debate_multi_critic.py`) |
 | [`skills/codex-orchestrator/references/`](./skills/codex-orchestrator/references) | Draft-07 JSON schemas, `cluster-inventory-example.json`, `cli-reference.md`, Spec/Handoff templates, and [`user-brief-template.md`](./skills/codex-orchestrator/references/user-brief-template.md) |
-| [`tests/`](./tests) | Offline stdlib conformance suites (`test_plugin.py`, `test_handoff.py`, `test_remote_dispatch.py`) |
+| [`tests/`](./tests) | Modular offline stdlib conformance suites (`test_*.py`, `<= 800` lines/file + shared `_*.py` fixtures) |
 
 ---
 

@@ -280,6 +280,7 @@ def resolve_execution_profile(
     fast_mode: bool = False,
     profile_name: str | None = None,
     prior_model: str | None = None,
+    prior_effort: str | None = None,
 ) -> tuple[str, str, str, list[str]]:
     if mode not in profiles["valid_modes"]:
         raise ValueError(f"invalid mode: {mode!r}")
@@ -299,6 +300,10 @@ def resolve_execution_profile(
         if mode == "resume" and prior_model:
             default_model = prior_model
         default_effort = defaults.get("effort_by_mode", {}).get(mode, defaults["effort"])
+        same_model = not model or not prior_model or model == prior_model
+        if (mode == "resume" and same_model and prior_effort and prior_effort != "inherit"
+                and prior_effort in profiles["valid_efforts"]):
+            default_effort = prior_effort
 
     resolved_model = model or default_model
     resolved_effort = effort or default_effort

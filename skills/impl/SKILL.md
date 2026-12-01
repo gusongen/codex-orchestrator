@@ -19,10 +19,11 @@ Execute strictly in order:
    * For bug fixes or strict algorithmic contracts, use host `--tdd` to verify RED and GREEN and protect the staged tests. See `cli-reference.md` for flags.
 3. **Delegate Implementation (1-Hop First)**:
    * **Default (1-hop)**: Invoke `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh implement --dir "<repo>" --structured --stdout-mode facts --timeout 1200 --spec /tmp/codex-orchestrator/<task-id>/spec.md --out-dir /tmp/codex-orchestrator/<task-id>/implement` (add `--verify-cmd` / `--verify-preset` and `--protected-path` when host-side Proof-of-Work is desired). `implement` defaults to `gpt-6.2-sol high ultrafast`.
-   * For edits exceeding 100 lines or spanning multiple modules, run `run_codex.sh review --dir "<edited checkout>" --uncommitted --structured` after implementation. The review defaults to `gpt-6.2-astra max fast`.
+   * For edits exceeding 100 lines or spanning multiple modules, use `run_codex.sh review --dir "<edited checkout>" --uncommitted --structured` after implementation. Reuse a valid review only after verifying identical baseline, scope, inputs, and actual file contents. Summary statistics alone cannot establish file content equality. Run a new review after edits or if any of these conditions cannot be verified. The review defaults to `gpt-6.2-astra max fast`.
    * Use `codex-worker` for local repair loops (`<= 2` rounds) or noisy local build logs. Route remote SSH/GPU operations to `remote-runner` or `/dispatch`.
    * Never run `implement` in-place against this plugin's own script directory; pass `--worktree` or run from a frozen `/tmp` script copy.
 4. **Layered Independent Verification**:
+   * Always complete final host verification after writes. Reuse valid verification only after verifying identical baseline, scope, inputs, and actual file contents. Rerun checks after edits or if any of these conditions cannot be verified.
    * Confirm `status == "ok"`, `exit_code == 0`, `structured_valid == true`, and (when enabled) `verification.json["ok"] == true` in `summary.json`.
    * Before reading `last_message.md`, inspect `git diff --stat`, key hunks and host `verification.json` when present. Audit every Spec `Done When` item for diff or test proof and explicitly report skipped or unverified items. The `facts` preview keeps Codex prose off stdout.
 5. **Chinese Executive Brief**:

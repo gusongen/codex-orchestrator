@@ -26,6 +26,7 @@ from threading import Lock
 from typing import Any, Callable, Sequence
 
 from ..env import ensure_private_dir, plugin_data_dir, redact_secrets
+from ..process_identity import read_process_start
 from .backends import backend_for_host, cache_adapter_relay
 from .gpu_probe import probe_host
 from .models import (
@@ -213,18 +214,7 @@ def _alive(pid: int | None) -> bool:
 
 
 def _process_start(pid: int) -> str:
-    if sys.platform.startswith("linux"):
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-            return stat.rsplit(") ", 1)[1].split()[19]
-        except (OSError, IndexError):
-            pass
-    try:
-        result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
-                                text=True, timeout=2.0, check=False)
-        return result.stdout.strip() if result.returncode == 0 else ""
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return ""
+    return read_process_start(pid) or ""
 
 
 def _controller_metadata(run_dir: Path) -> dict:
