@@ -3,7 +3,7 @@ name: codex-orchestrator
 description: Orchestrate local OpenAI Codex CLI, isolated workers, native research and remote-runner, verified patches, and session handoff.
 ---
 
-# Codex Orchestrator (v4.4)
+# Codex Orchestrator (v4.5)
 
 ## Fold-First Routing
 

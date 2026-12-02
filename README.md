@@ -6,10 +6,10 @@
 
 **Dual-Brain Engineering, Research, Session Continuity & Multi-Server GPU Orchestration for Google Antigravity**
 
-[![Version](https://img.shields.io/badge/version-v4.4.0-3B82F6?style=flat-square)](./plugin.json)
+[![Version](https://img.shields.io/badge/version-v4.5.0-3B82F6?style=flat-square)](./plugin.json)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-10B981?style=flat-square)](#-requirements--installation)
 [![Components](https://img.shields.io/badge/skills-9%20%7C%20agents%202%20%7C%20hooks%203-0F172A?style=flat-square)](#-skills--agents)
-[![Conformance](https://img.shields.io/badge/tests-342%20passing-10B981?style=flat-square)](#-verification--conformance)
+[![Conformance](https://img.shields.io/badge/tests-409%20passing-10B981?style=flat-square)](#-verification--conformance)
 [![Spec](https://img.shields.io/badge/spec-SPEC.md-6366F1?style=flat-square)](./SPEC.md)
 
 [Architecture](#-architecture) · [Quick Start](#-quick-start) · [Skills & Agents](#-skills--agents) · [GPU Master Scheduler](#-multi-server-gpu-master-scheduler-dispatch) · [Session Handoff](#-context-hygiene--session-handoff-handoff) · [Verification](#-verification--conformance) · [Changelog](#-release-history)
@@ -20,7 +20,7 @@
 
 ## Overview
 
-**Codex Orchestrator** (`v4.4.0`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
+**Codex Orchestrator** (`v4.5.0`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
 
 - **Gemini** as **Principal Manager, Corpus Collector & Verifier** — owns specifications, objective artifact inspection, host-side Proof-of-Work, and synthesis.
 - **Local OpenAI Codex CLI** as **Staff Implementer, Independent Reviewer & Red-Team Analyst** — executes scoped patches in isolated worktrees, structured reviews, parallel DAG tasks, and blind critiques.
@@ -34,7 +34,7 @@ The [`bin/codex-orch`](./bin/codex-orch) command provides `run`, `parallel`, `di
 ---
 
 
-In v4.4.0, `implement` defaults to `gpt-6.2-sol high ultrafast`, low verbosity, a 1200-second wall timeout, and a 24-command budget. `review` and `critique` use `gpt-6.2-astra max fast`, while `research` and `analyze` use `gpt-6.2-astra xhigh fast`, all with high verbosity and an 1800-second wall timeout. Use `review --tree` for whole-repository review in Git and non-Git directories. `consult` uses `gpt-6.2-astra high fast` with a 300-second timeout. `resume` inherits the prior model and valid effort when available, uses `high` as the effort fallback, and honors explicit `--effort`.
+In v4.5.0, `implement` defaults to `gpt-6.2-sol high ultrafast`, low verbosity, a 1200-second wall timeout, and a 24-command budget. `review` and `critique` use `gpt-6.2-astra max fast`, while `research` and `analyze` use `gpt-6.2-astra xhigh fast`, all with high verbosity and an 1800-second wall timeout. Use `review --tree` for whole-repository review in Git and non-Git directories. `consult` uses `gpt-6.2-astra high fast` with a 300-second timeout. `resume` inherits the prior model and valid effort when available, uses `high` as the effort fallback, and honors explicit `--effort`.
 
 Custom profiles can set `effort_by_mode`, `speed_by_mode`, `timeout_by_mode`, `max_cmds_by_mode`, and model-specific `max_speed`. The bundled `stdout_mode_by_mode` uses `facts` for `implement`, `compact` for `review`, `critique`, `research`, `analyze`, and `resume`, and `auto` for `consult` and the default. Short consult replies up to 4096 bytes stay inline. Full receipts remain in `last_message.md` and `summary.json`. Worker receipts and facts output report uncached input for resume decisions. The `context_handoff` defaults use 240K and 340K absolute caps with 45% and 65% ratios, and the read-noise threshold and rearm delta are both 8. [CLI reference](./skills/codex-orchestrator/references/cli-reference.md)
 
@@ -220,7 +220,7 @@ agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 
 | Path | Role |
 | :--- | :--- |
-| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.4.0`) and brand icon |
+| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.5.0`) and brand icon |
 | [`SPEC.md`](./SPEC.md) | Formal behavioral specification (exit codes, patch custody, Proof-of-Work, TDD, handoff, and remote GPU scheduler) |
 | [`TODO.md`](./TODO.md) | Roadmap and milestone tracking |
 | [`hooks.json`](./hooks.json) | Root `PreToolUse` (`codex-delegate-guard`, `codex-read-guard`) and `PreInvocation` + `Stop` (`codex-context-handoff`) registrations |
@@ -237,6 +237,7 @@ agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 
 ## Release History
 
+- **`v4.5.0` — Live Monitor Sidecar, Diagnostics & Efficiency.** Added the read-only `codex_monitor` live sidecar UI, `doctor` and `analytics` CLIs, live event/state telemetry, modular conformance test suites, `research`/`analyze` `xhigh` routing with stdout compaction and `resume` effort inheritance, prose-safe handoff secret scanning, chain `resume_mode` inheritance, and unified `research` subagent routing.
 - **`v4.4.0` — Architecture Hardening & Transaction Safety.** Whole-repository review, stricter patch custody and verification, bounded guard reads, durable handoff reconciliation, and remote dispatch recovery.
 - **`v4.3.0` — Full-Power Routing & Budget Telemetry.** Mode-specific model, effort, speed, and command budgets, uncached-input telemetry, and 240K/340K context watermark ceilings.
 - **`v4.2.0` — Batch Execution.** Protocol v1 batch adapters support submission, cancellation, cross-backend relays, and artifact receipts.

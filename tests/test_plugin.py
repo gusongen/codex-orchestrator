@@ -92,7 +92,7 @@ class AntigravityPluginTests(TempDirTestCase):
         self.assertIsInstance(plugin, dict)
         self.assertEqual(plugin["name"], "codex-orchestrator")
         self.assertEqual(plugin["displayName"], "Codex Orchestrator")
-        self.assertEqual(plugin["version"], "4.4.0")
+        self.assertEqual(plugin["version"], "4.5.0")
         self.assertEqual(json.loads(PROFILES.read_text(encoding="utf-8"))["version"], plugin["version"])
         self.assertEqual(plugin["logo"], "assets/logo.svg")
         self.assertTrue((ROOT / plugin["logo"]).is_file())
@@ -344,7 +344,7 @@ class AntigravityPluginTests(TempDirTestCase):
                 "深度调研 / 红队辩论 / 实验核查",
             ),
             RULES: ("Communication Charter v3.2", "Dynamic Structure Routing", charter.name),
-            ROOT / "README.md": ("v4.4.0", "Communication Charter v3.2", charter.name),
+            ROOT / "README.md": ("v4.5.0", "Communication Charter v3.2", charter.name),
             SKILLS / "codex-orchestrator" / "SKILL.md": ("Communication Charter v3.2", charter.name),
             SKILLS / "impl" / "SKILL.md": ("Communication Charter v3.2", "lightweight route", charter.name),
             SKILLS / "review" / "SKILL.md": ("Communication Charter v3.2", "review", charter.name),
@@ -382,7 +382,7 @@ class AntigravityPluginTests(TempDirTestCase):
         }
         commands = "|".join(routes)
         self.assertIn("{" + commands + "}", self._run([str(link), "--help"]))
-        self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.4.0")
+        self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.5.0")
         self.assertEqual(self._run([str(link), "run", "--help"]), run_cli(single_runner.main, ["--help"]).stdout)
 
         # Observe the shell dispatch target and forwarded argv for every subcommand.

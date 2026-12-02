@@ -30,7 +30,7 @@ Exit `0` means all checks were `ok` or `advisory`. Exit `1` means a required che
 
 ## Declarative Profiles, Proof-of-Work & Opt-In Independent TDD
 
-The v4.4.0 defaults come from [`config/profiles.json`](../config/profiles.json). Override them with `--profiles-file` or `CODEX_ORCH_PROFILES_FILE`. The `max_cmds_by_mode` map distinguishes native and exec review.
+The v4.5.0 defaults come from [`config/profiles.json`](../config/profiles.json). Override them with `--profiles-file` or `CODEX_ORCH_PROFILES_FILE`. The `max_cmds_by_mode` map distinguishes native and exec review.
 
 | Mode | Model | Effort | Speed | Verbosity | Wall timeout | Command budget |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -82,7 +82,7 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 * **Bounded Stdout (`--stdout-mode auto|compact|facts|full`)**. `stdout_mode_by_mode` selects `facts` for `implement`, `compact` for `review`, `critique`, `research`, `analyze`, and `resume`, and `auto` for `consult` and the default. `facts` reports structural counts, severity and verification rollups, and artifact pointers. `auto` compacts responses larger than 4096 bytes. Bounded previews preserve full receipts in `last_message.md` and `summary.json`. Mid-flight agent messages are available in the failure summary on disk.
 * **Self-Hosting Safety**: Both `.sh` shims invoke `exec python3 -I -B` and refuse in-place `implement` targeting `scripts/` without `--worktree`.
 
-## Context Telemetry & Native Session Handoff (`/handoff`, `v4.4`)
+## Context Telemetry & Native Session Handoff (`/handoff`, `v4.5`)
 
 * **Dual-Constraint Performance Thresholds (`config/profiles.json` `context_handoff`)**: Resolves Antigravity platform truncation limits (`cpLimit`: Gemini 4 / Orchestrator `512K`, Claude 5.5 / Gemini 3.8 `256K`, Claude 4.6 `160K`, Gemini 3.1 Pro `128K`, GPT-OSS `80K`; Orchestrator dual-model threads take the conservative minimum) and computes `Soft = min(240K, 45% × cpLimit)`, `Hard = min(340K, 65% × cpLimit)`, and `Emergency = 80% × cpLimit` (overridable via `CODEX_HANDOFF_*` env vars).
 * **Native Lifecycle Hook (`codex-context-handoff` in `hooks.json`)**: Fail-open `PreInvocation` + `Stop` guard (`hook_context_guard.py`, `timeout: 5s`) shares `$ANTIGRAVITY_APP_DATA_DIR/plugin_data/codex-orchestrator/handoff_state` with `handoff.sh`, skips child subagents, resets on `/compact` (`checkpoint_epoch`), fires each band at most once per epoch (omitting `systemMessage.metadata` by default to avoid Antigravity `v2.35.1`'s `ScrubInternalFields` map panic; opt in via `CODEX_HANDOFF_HOOK_METADATA=1`), guards against post-handoff split-brain edits, and supports `CODEX_HANDOFF_MODE=propose|auto|off` (`Stop` nudge active only in effective `auto` mode with `fullyIdle == true` and `continuationActive == false`).
