@@ -12,7 +12,7 @@
 [![Conformance](https://img.shields.io/badge/tests-409%20passing-10B981?style=flat-square)](#-verification--conformance)
 [![Spec](https://img.shields.io/badge/spec-SPEC.md-6366F1?style=flat-square)](./SPEC.md)
 
-[Architecture](#-architecture) · [Quick Start](#-quick-start) · [Skills & Agents](#-skills--agents) · [GPU Master Scheduler](#-multi-server-gpu-master-scheduler-dispatch) · [Session Handoff](#-context-hygiene--session-handoff-handoff) · [Verification](#-verification--conformance) · [Changelog](#-release-history)
+[Architecture](#-architecture) · [Quick Start](#-quick-start) · [Skills & Agents](#-skills--agents) · [GPU Master Scheduler](#-multi-server-gpu-master-scheduler-dispatch) · [Session Handoff](#-context-hygiene--session-handoff-handoff) · [Verification](#-verification--conformance) · [Companion Ecosystem](#companion-ecosystem) · [Changelog](#-release-history)
 
 </div>
 
@@ -232,6 +232,21 @@ agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 | [`skills/codex-orchestrator/workflows/`](./skills/codex-orchestrator/workflows) | Reusable Antigravity `/run-workflow` read-only templates (`research_parallel.py`, `debate_multi_critic.py`) |
 | [`skills/codex-orchestrator/references/`](./skills/codex-orchestrator/references) | Draft-07 JSON schemas, `cluster-inventory-example.json`, `cli-reference.md`, Spec/Handoff templates, and [`user-brief-template.md`](./skills/codex-orchestrator/references/user-brief-template.md) |
 | [`tests/`](./tests) | Modular offline stdlib conformance suites (`test_*.py`, `<= 800` lines/file + shared `_*.py` fixtures) |
+
+---
+
+## Companion Ecosystem
+
+To keep `codex-orchestrator` zero-dependency and cloud-agnostic, optional companion plugins, cloud batch adapters, cluster ops daemons, and storage governance tools live in [**`codex-orchestrator-extras`**](https://github.com/yukki555/codex-orchestrator-extras) (modular symlink installer via `./install.sh --profile local|cluster|pai`):
+
+| Component | Type | Pairs With |
+| :--- | :--- | :--- |
+| [**`local-toolkit`** (`ag-peek`)](https://github.com/yukki555/codex-orchestrator-extras/tree/main/plugins/local-toolkit) | Plugin + CLI | `codex-read-guard` — bounded outlines, slices, search, and Parquet/CSV/JSONL previews |
+| [**`conversation-organizer`**](https://github.com/yukki555/codex-orchestrator-extras/tree/main/skills/conversation-organizer) | Skill + Sidecar | `/handoff` — lossless title/tag curation, handoff-chain archival, and 24h digests |
+| [**`aliyun-pai`** (`pai_ctl`, `pai_dlc_adapter`)](https://github.com/yukki555/codex-orchestrator-extras/tree/main/skills/aliyun-pai) | Skill + Adapter | `/dispatch` — Protocol v1 `batch_cli` adapter and remote PAI DSW/DLC control plane |
+| [**`dsw-watchdog`** & **`dsw-cpu-keepalive`**](https://github.com/yukki555/codex-orchestrator-extras/tree/main/ops/dsw-watchdog) | Daemons + `launchd` | `/dispatch` & `remote-runner` — smart DSW auto-restart, pinned-key SSH/IP sync, anti-reclaim |
+| [**`codex-ssh-manager`**](https://github.com/yukki555/codex-orchestrator-extras/tree/main/ops/codex-ssh-manager) | Zsh CLI | `/dispatch` & `remote-runner` — interactive SSH host registry and `~/.ssh/config` backups |
+| [**`storage-audit`** (`cpfs-audit`)](https://github.com/yukki555/codex-orchestrator-extras/tree/main/plugins/storage-audit) | Plugin + CLI | Multi-server training outputs — CPFS/POSIX scanning, DuckDB reports, and `ossfs2`-safe archiving |
 
 ---
 
