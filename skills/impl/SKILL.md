@@ -13,7 +13,9 @@ Execute strictly in order:
 
 1. **Fold-First Check & Targeted Exploration**:
    * Use bounded `read_file` slices of <= 200 lines and compact read-only checks. Delegate read-only exploration across >= 3 files or any > 20 KB file to built-in `research`.
-   * Clarify any major architecture or scope tradeoff with the user before implementing. If the task modifies `>= 3` loosely coupled files or `> 200` lines, switch to `/dag` (or native `/swarm` followed by `/review` if mid-flight negotiation is required).
+   * Clarify any major architecture or scope tradeoff with the user before implementing.
+   * For changes to visible layout, theme, hierarchy, responsive behavior, or interaction states, apply ../codex-orchestrator/references/frontend-visual-workflow.md before choosing single-task or DAG implementation.
+   * If the task modifies `>= 3` loosely coupled files or `> 200` lines, switch to `/dag` (or native `/swarm` followed by `/review` if mid-flight negotiation is required).
 2. **Author GPT-6.2 Spec (Optional Cross-Model TDD)**:
    * Write `/tmp/codex-orchestrator/<task-id>/spec.md` using `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/references/task-spec-template.md`.
    * For bug fixes or strict algorithmic contracts, use host `--tdd` to verify RED and GREEN and protect the staged tests. See `cli-reference.md` for flags.

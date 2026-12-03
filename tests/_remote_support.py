@@ -237,11 +237,22 @@ class InProcessBatchAdapter:
         assert env["MOCK_ADAPTER_ENV"] == self.ENV["MOCK_ADAPTER_ENV"]
         request = json.loads(input.decode("utf-8"))
         common = {"protocol_version", "action", "host_id", "work_root", "accelerator", "gpu_ids",
-                  "env", "vars", "setup_cmd", "config", "timeout_s"}
+                  "env", "vars", "setup_cmd", "config", "timeout_s",
+                  "max_concurrent_jobs", "workspace_dir"}
+        additions = {
+            "submit": {"nodes", "priority", "backend_overrides", "explicit_fields"},
+            "server_dry_run": {"nodes", "priority", "backend_overrides", "explicit_fields", "server_dry_run"},
+            "probe": {"all_managed_job_ids"},
+        }
         optional = {"attempt", "submission_key"} if action == "submit" else set()
-        assert request.keys() - optional == common | set(self.fields[action].split()), request
+        assert request.keys() - optional == common | set(self.fields[action].split()) | additions.get(action, set()), request
         assert request["action"] == action and request["protocol_version"] == "1"
-        assert request["config"] == self.CONFIG
+        expected_config = {**self.CONFIG, **request.get("backend_overrides", {})}
+        if "envs" in request.get("backend_overrides", {}):
+            expected_config["envs"] = {**self.CONFIG.get("envs", {}), **request["backend_overrides"]["envs"]}
+        if action == "server_dry_run":
+            expected_config["server_dry_run"] = True
+        assert request["config"] == expected_config
         assert isinstance(request["host_id"], str) and request["host_id"]
         assert request["work_root"].startswith("/")
         assert request["accelerator"] in ("nvidia", "ppu", "cpu")
@@ -249,7 +260,7 @@ class InProcessBatchAdapter:
         assert ids is None or (isinstance(ids, list) and all(type(index) is int for index in ids))
         assert isinstance(request["env"], dict) and isinstance(request["vars"], dict)
         assert request["setup_cmd"] is None or isinstance(request["setup_cmd"], str)
-        if action != "submit":
+        if action not in ("submit", "server_dry_run"):
             assert 0 < timeout <= request["timeout_s"]
         elif optional & request.keys():
             assert type(request["attempt"]) is int and request["attempt"] > 0

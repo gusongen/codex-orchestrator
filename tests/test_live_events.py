@@ -385,6 +385,27 @@ class RunArtifactsTests(TempDirTestCase):
         self.assertEqual(len(summary["failure_summary"]), 4096)
         self.assertTrue(summary["failure_summary"].startswith(masked))
 
+    def test_summary_projects_only_bounded_patch_metadata(self):
+        secret = "OPENAI_API_KEY=patch-canary"
+        self.write_json("summary.json", {"patch": {
+            "basis": "pre_run_tree", "capture_status": "skipped", "custody_verified": False,
+            "partial": True, "patch_bytes": 0, "reason": secret + " " + "x" * 300,
+            "changed_files": [secret] + ["汉" * 200] * 101, "patch_file": "/private/sensitive/changes.patch",
+            "pre_tree_oid": "1" * 40, "post_tree_oid": "2" * 40, "extra": "private",
+        }})
+        patch = self.read()[0]["summary"]["patch"]
+        self.assertEqual(patch, {
+            "basis": "pre_run_tree", "capture_status": "skipped", "custody_verified": False,
+            "partial": True, "patch_bytes": 0, "reason": ("OPENAI_API_KEY=[REDACTED] " + "x" * 300)[:256],
+            "changed_files": ["OPENAI_API_KEY=[REDACTED]"] + ["汉" * 170] * 99,
+        })
+
+        self.write_json("summary.json", {"patch": {
+            "basis": "a" * 80, "capture_status": "b" * 80, "custody_verified": "true",
+            "partial": 1, "patch_bytes": True, "reason": ["private"], "changed_files": "private",
+        }})
+        self.assertEqual(self.read()[0]["summary"]["patch"], {"basis": "a" * 64, "capture_status": "b" * 64})
+
     def test_verification_projects_bounded_tails_and_redacts_separate_argv_credentials(self):
         secret = "OPENAI_API_KEY=verification-canary"
         masked = "OPENAI_API_KEY=[REDACTED]"

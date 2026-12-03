@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import selectors
 import shlex
 import signal
 import shutil
@@ -22,6 +23,8 @@ from .env import build_child_env, redact_secrets
 from .supervisor import PROCESS_REGISTRY_ENV, _process_needs_cleanup, _terminate_group, terminate_process_group
 
 CONTRACT_FILENAME = ".codex-orchestrator.json"
+OBSERVATION_DEFAULT_TIMEOUT_S = 15.0
+OBSERVATION_DEFAULT_MAX_PATCH_BYTES = 8 * 1024 * 1024
 ALLOWED_CONTRACT_KEYS = frozenset({
     "version", "allowed_paths", "protected_paths", "dirty_policy", "max_timeout_s",
     "verify_commands",
@@ -52,13 +55,17 @@ _PYTEST_SUMMARY = re.compile(
 )
 
 
-def _git(repo: Path, *args: str, index: Path | None = None, **kwargs) -> subprocess.CompletedProcess:
+def _git_env(index: Path | None = None) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in _GIT_REPO_ENV}
     if index is not None:
         env["GIT_INDEX_FILE"] = str(index)
+    return env
+
+
+def _git(repo: Path, *args: str, index: Path | None = None, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
-        env=env, capture_output=True, check=True, **kwargs,
+        env=_git_env(index), capture_output=True, check=True, **kwargs,
     )
 
 
@@ -70,9 +77,10 @@ def _paths(nul_delimited: bytes) -> list[str]:
     return [os.fsdecode(value) for value in nul_delimited.split(b"\0") if value]
 
 
-def _changed_paths(repo: Path, base_oid: str, tree_oid: str) -> list[str]:
+def _changed_paths(repo: Path, base_oid: str, tree_oid: str, *, timeout: float | None = None) -> list[str]:
     names = _git(
-        repo, "diff", "--no-renames", "--no-relative", "--name-only", "-z", base_oid, tree_oid, "--"
+        repo, "diff", "--no-renames", "--no-relative", "--name-only", "-z", base_oid, tree_oid, "--",
+        timeout=timeout,
     ).stdout
     return sorted(_paths(names))
 
@@ -220,15 +228,19 @@ def check_scoped_path_policies(
     return policy
 
 
-def _check_dirty_submodules(worktree: Path, *, index: Path) -> None:
+def _check_dirty_submodules(worktree: Path, *, index: Path, deadline: float | None = None) -> None:
     dirty = []
-    for entry in _git(worktree, "ls-files", "-s", "-z", index=index).stdout.split(b"\0"):
+    timeout = _observation_remaining(deadline) if deadline is not None else None
+    entries = _git(worktree, "ls-files", "-s", "-z", index=index, timeout=timeout).stdout
+    status_args = ("--no-optional-locks", "status") if deadline is not None else ("status",)
+    for entry in entries.split(b"\0"):
         if not entry.startswith(b"160000 "):
             continue
         rel_path = os.fsdecode(entry.partition(b"\t")[2])
         submodule = worktree / rel_path
         if (submodule / ".git").exists() and _git(
-            submodule, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none",
+            submodule, *status_args, "--porcelain", "--untracked-files=all", "--ignore-submodules=none",
+            timeout=_observation_remaining(deadline) if deadline is not None else None,
         ).stdout:
             dirty.append(rel_path)
     if dirty:
@@ -275,6 +287,7 @@ def export_and_verify_patch(worktree: Path, base_ref: str, patch_path: Path) -> 
         raise ValueError(f"patch custody mismatch: reconstructed tree {reconstructed} differs from {final_tree}")
     _atomic_write(patch_path, patch)
     return {
+        "basis": "base_oid",
         "base_oid": base_ref,
         "final_tree_oid": final_tree,
         "reconstructed_tree_oid": reconstructed,
@@ -283,6 +296,128 @@ def export_and_verify_patch(worktree: Path, base_ref: str, patch_path: Path) -> 
         "patch_bytes": len(patch),
         "patch_file": str(patch_path),
     }
+
+
+def resolve_git_toplevel(directory: Path) -> Path | None:
+    try:
+        root = _git(directory, "rev-parse", "--show-toplevel", timeout=OBSERVATION_DEFAULT_TIMEOUT_S).stdout
+    except subprocess.CalledProcessError:
+        return None
+    return Path(os.fsdecode(root.removesuffix(b"\n"))).resolve()
+
+
+def _observation_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Git observation deadline exceeded")
+    return remaining
+
+
+def snapshot_observation_tree(
+    repo: Path, *, exclude_rel: str | None = None, timeout_s: float = OBSERVATION_DEFAULT_TIMEOUT_S,
+) -> str:
+    deadline = time.monotonic() + timeout_s
+    if exclude_rel is not None:
+        path = PurePosixPath(exclude_rel)
+        if path.is_absolute() or ".." in path.parts or exclude_rel in ("", ".") or path.as_posix() != exclude_rel:
+            raise ValueError("observation exclusion must be a normalized repository-relative path")
+
+    real_index = repo / os.fsdecode(
+        _git(repo, "rev-parse", "--git-path", "index", timeout=_observation_remaining(deadline))
+        .stdout.removesuffix(b"\n")
+    )
+    with tempfile.TemporaryDirectory() as private_dir:
+        index = Path(private_dir) / "obs.index"
+
+        def git(*args: str) -> bytes:
+            return _git(repo, *args, index=index, timeout=_observation_remaining(deadline)).stdout
+
+        try:
+            shutil.copyfile(real_index, index)
+        except FileNotFoundError:
+            try:
+                git("rev-parse", "--verify", "HEAD")
+            except subprocess.CalledProcessError:
+                git("read-tree", "--empty")
+            else:
+                git("read-tree", "HEAD")
+        else:
+            if git("ls-files", "-u"):
+                raise ValueError("index contains unmerged entries")
+            staged_tree = git("write-tree").decode("ascii").strip()
+            # Recreate the index so Git checks file contents even if cached stat data would match.
+            index.unlink()
+            git("read-tree", staged_tree)
+
+        add_paths = ["."]
+        if exclude_rel is not None:
+            git("rm", "--cached", "-rf", "--ignore-unmatch", "--", f":(literal){exclude_rel}")
+            add_paths.append(f":(exclude,literal){exclude_rel}")
+        git("add", "-A", "--", *add_paths)
+        _check_dirty_submodules(repo, index=index, deadline=deadline)
+        return git("write-tree").decode("ascii").strip()
+
+
+def _stream_observation_diff(repo, pre_tree, post_tree, stream, deadline, max_patch_bytes):
+    argv = [
+        "git", "-C", str(repo), "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames",
+        "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", pre_tree, post_tree, "--",
+    ]
+    patch_bytes = 0
+    _observation_remaining(deadline)
+    with subprocess.Popen(argv, env=_git_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while selector.select(_observation_remaining(deadline)):
+                    chunk = os.read(proc.stdout.fileno(), min(65536, max_patch_bytes + 1 - patch_bytes))
+                    if not chunk:
+                        break
+                    patch_bytes += len(chunk)
+                    if patch_bytes > max_patch_bytes:
+                        return patch_bytes
+                    stream.write(chunk)
+                else:
+                    raise TimeoutError("Git observation deadline exceeded")
+            code = proc.wait(timeout=_observation_remaining(deadline))
+            if code:
+                raise subprocess.CalledProcessError(code, argv)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return patch_bytes
+
+
+def export_observation_patch(
+    repo: Path, pre_tree: str, patch_path: Path, *, exclude_rel: str | None = None,
+    timeout_s: float = OBSERVATION_DEFAULT_TIMEOUT_S,
+    max_patch_bytes: int = OBSERVATION_DEFAULT_MAX_PATCH_BYTES, partial: bool = False,
+) -> dict:
+    if max_patch_bytes < 0:
+        raise ValueError("patch byte limit must be non-negative")
+    deadline = time.monotonic() + timeout_s
+    post_tree = snapshot_observation_tree(repo, exclude_rel=exclude_rel, timeout_s=_observation_remaining(deadline))
+    metadata = {
+        "basis": "pre_run_tree",
+        "pre_tree_oid": pre_tree,
+        "post_tree_oid": post_tree,
+        "changed_files": _changed_paths(repo, pre_tree, post_tree, timeout=_observation_remaining(deadline)),
+    }
+    if partial:
+        metadata["partial"] = True
+    patch_path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(dir=patch_path.parent, prefix=f".{patch_path.name}.", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            patch_bytes = _stream_observation_diff(repo, pre_tree, post_tree, stream, deadline, max_patch_bytes)
+        if patch_bytes > max_patch_bytes:
+            return {**metadata, "capture_status": "skipped", "reason": f"patch exceeded {max_patch_bytes} byte limit"}
+        _observation_remaining(deadline)
+        os.replace(temp, patch_path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return {**metadata, "capture_status": "complete", "patch_bytes": patch_bytes, "patch_file": str(patch_path)}
 
 
 def resolve_verify_argv(

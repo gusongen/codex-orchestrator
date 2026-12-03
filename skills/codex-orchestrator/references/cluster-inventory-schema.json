@@ -32,6 +32,7 @@
                 "description": "Non-empty list of non-empty strings containing the adapter executable and fixed arguments. Required for batch_cli execution."
               },
               "timeout_s": {"type": "number", "description": "Positive adapter subprocess timeout in seconds. Defaults to 60."},
+              "max_pods_per_job": {"type": "integer"},
               "max_concurrent_jobs": {"type": "integer", "description": "Positive number of virtual slots when no GPU inventory is provided. Defaults to 1."},
               "env": {"type": "object", "additionalProperties": {"type": "string"}},
               "config": {"type": "object", "additionalProperties": true, "description": "Opaque adapter configuration."}
@@ -40,9 +41,16 @@
           "yield_max_busy_gpus": {"type": ["integer", "null"]},
           "gpu_cooldown_s": {"type": "integer"},
           "max_drain_wait_s": {"type": ["integer", "null"]},
+          "agents_md_label": {
+            "type": ["string", "array", "null"],
+            "items": {"type": "string"}
+          },
+          "agents_md_path": {"type": ["string", "null"]},
+          "shared_storage_group": {"type": ["string", "null"]},
+          "raw_ssh_target": {"type": ["string", "null"]},
           "ssh_target": {
             "type": "string",
-            "description": "An SSH destination in host or user@host form."
+            "description": "A host or user@host destination, or auto to resolve an ssh_host from AGENTS.md."
           },
           "ssh_port": {
             "type": "integer"

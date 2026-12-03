@@ -17,6 +17,7 @@ description: Orchestrate local OpenAI Codex CLI, isolated workers, native resear
    - Use `/dag` (`scripts/run_codex_parallel.sh`) for loosely coupled changes across >= 3 code files or > 200 lines. Use native `/swarm` when workers must coordinate mid-flight, then `/review` on the landed baseline. Read-only composition can use `/run-workflow` with the bundled workflows.
 
 - Open [Codex Monitor](sidecar://codex-orchestrator/codex_monitor/) for the built-in read-only panel showing live Codex runs, commands, narration, and replies.
+- For visible frontend or UI design changes, apply [frontend-visual-workflow.md](./references/frontend-visual-workflow.md) (Gemini visual blueprint and browser screenshot acceptance + Codex implementation).
 
 ## Guard Policy
 

@@ -208,7 +208,19 @@ def _is_remote_segment(words: list[str]) -> bool:
                 index += 1  # Duration
             continue
 
-        # Orchestrator helpers and shells running scripts are outside this command allowlist.
+        if head in ("pai_ctl.py", "pai_dlc_adapter.py", "remote_dispatch.sh"):
+            return True
+        if head in ("codex-orch", "co"):
+            return words[index:index + 1] == ["dispatch"]
+        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", head) or head in ("sh", "bash", "zsh"):
+            while words[index:index + 1] and words[index] in ("-B", "-u", "-I", "-s", "-S", "-E",
+                                                              "-O", "-OO", "-x", "-e", "-ex"):
+                index += 1
+            if words[index:index + 1] == ["--"]:
+                index += 1
+            return index < len(words) and os.path.basename(words[index]) in (
+                ("pai_ctl.py", "pai_dlc_adapter.py") if head.startswith("python") else ("remote_dispatch.sh",)
+            )
         if head in ("ssh", "scp", "sbatch", "squeue", "ossutil", "hz_dlc", "dlc", "srun", "scancel"):
             return True
         if head == "rsync":

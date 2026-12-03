@@ -30,7 +30,7 @@ from codex_orch.remote.gpu_probe import REMOTE_PROBE_SCRIPT, build_probe_request
 from codex_orch.remote.models import AttemptProbeStatus, GpuSlotSnapshot, HostConfig, HostProbeSnapshot, TaskSpec
 from codex_orch.remote.ssh_transport import (
     ControlSocketManager, RelayError, SshResult, SshTransport, _LOOKUP_SUBMISSION, _RELAY_REMOTE,
-    compute_file_sha256, safe_extract_tar_bytes,
+    compute_file_sha256, host_key_diagnostic, safe_extract_tar_bytes,
 )
 
 
@@ -181,6 +181,26 @@ class SshSubmissionRecoveryTests(SimulatedDispatchTestBase):
                     submit.assert_called_once()
                 attempts = self.status()["tasks"]["job"]["attempts"]
                 self.assertEqual([attempt["pgid"] for attempt in attempts], pgids)
+
+
+class HostKeyDiagnosticTests(unittest.TestCase):
+    def test_recognizes_openssh_signatures_and_preserves_the_message(self):
+        host = HostConfig("dsw", "worker@rebuilt.example.invalid", "/work", ssh_port=2209)
+        for message in (
+            "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n",
+            "Host key verification failed.\n",
+            "Offending ED25519 key in /etc/ssh/ssh_known_hosts:7\n",
+            "@ WARNING: POSSIBLE DNS SPOOFING DETECTED! @\n",
+        ):
+            with self.subTest(message=message):
+                diagnostic = host_key_diagnostic(host, message)
+                self.assertTrue(diagnostic.startswith(message))
+                for phrase in ("dsw", "ssh_target=worker@rebuilt.example.invalid", "ssh_port=2209",
+                               "host key fingerprint", "trusted channel", "known_hosts"):
+                    self.assertIn(phrase, diagnostic)
+        self.assertIsNone(host_key_diagnostic(host, "ssh: connect to host: Connection refused"))
+        raw = "Host key verification failed."
+        self.assertEqual(host_key_diagnostic(host, "generic failure", raw), host_key_diagnostic(host, raw))
 
 
 class LocalTransportTests(FileTestBase):

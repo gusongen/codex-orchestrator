@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from .models import AttemptProbeStatus, GpuSlotSnapshot, HostConfig, HostProbeSnapshot
-from .ssh_transport import SshTransport
+from .ssh_transport import SshTransport, host_key_diagnostic
 
 
 PROBE_ENV_ALLOWLIST = (
@@ -306,6 +306,8 @@ def probe(request):
             if type(pgid) is int and pgid > 1 and (pgid in live_pgids or kill0_pgid(pgid)):
                 for gpu_index in attempt.get("gpu_ids", []):
                     leased_gpu_pgids[gpu_index].add(pgid)
+        for gpu_index, pgids in request.get("sibling_gpu_pgids", {}).items():
+            leased_gpu_pgids[int(gpu_index)].update(pgid for pgid in pgids if pgid in live_pgids or kill0_pgid(pgid))
         if accelerator == "nvidia":
             gpus, warning = nvidia_slots(processes, managed, leased_gpu_pgids)
         else:
@@ -360,6 +362,8 @@ if __name__ == "__main__":
 def build_probe_request(
     host: HostConfig, active_attempts: Sequence[dict[str, Any]], *,
     marker_checks: Sequence[dict[str, Any]] = (),
+    managed_pgids: Sequence[int] = (),
+    sibling_gpu_pgids: dict[int, list[int]] | None = None,
 ) -> dict[str, Any]:
     attempt_keys = ("task_id", "attempt", "pgid", "attempt_dir", "out_dir", "done_markers")
     attempts = [
@@ -373,12 +377,13 @@ def build_probe_request(
         "mirror_root": host.mirror_root,
         "ppu_probe_cmd": host.ppu_probe_cmd,
         "env": {k: v for k, v in host.env.items() if k in PROBE_ENV_ALLOWLIST},
-        "managed_pgids": sorted({
+        "managed_pgids": sorted(set(managed_pgids) | {
             attempt["pgid"] for attempt in attempts
             if type(attempt["pgid"]) is int and attempt["pgid"] > 1
         }),
         "attempts": attempts,
         "marker_checks": list(marker_checks),
+        **({"sibling_gpu_pgids": sibling_gpu_pgids} if sibling_gpu_pgids else {}),
     }
 
 
@@ -453,13 +458,18 @@ def parse_probe_response(host: HostConfig, raw_stdout: str) -> HostProbeSnapshot
 def probe_host(
     transport: SshTransport, host: HostConfig, active_attempts: Sequence[dict[str, Any]], *,
     timeout_s: float = 25.0, marker_checks: Sequence[dict[str, Any]] = (),
+    managed_pgids: Sequence[int] = (),
+    sibling_gpu_pgids: dict[int, list[int]] | None = None,
 ) -> HostProbeSnapshot:
     request = json.dumps(
-        build_probe_request(host, active_attempts, marker_checks=marker_checks), separators=(",", ":"),
+        build_probe_request(host, active_attempts, marker_checks=marker_checks, managed_pgids=managed_pgids,
+                            sibling_gpu_pgids=sibling_gpu_pgids),
+        separators=(",", ":"),
     )
     encoded = base64.b64encode(request.encode("utf-8")).decode("ascii")
     command = shlex.join(("python3", "-c", REMOTE_PROBE_SCRIPT, encoded))
     result = transport.run_remote(host, command, timeout_s=timeout_s)
     if not result.ok:
-        return HostProbeSnapshot(host_id=host.id, ok=False)
+        return HostProbeSnapshot(host_id=host.id, ok=False,
+                                 error=host_key_diagnostic(host, result.stderr, result.error))
     return parse_probe_response(host, result.stdout)

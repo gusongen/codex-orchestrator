@@ -135,8 +135,8 @@ class AntigravityPluginTests(TempDirTestCase):
         ):
             self.assertEqual(stat.S_IMODE(shim.stat().st_mode), 0o755, shim)
 
-    def test_dispatch_telemetry_exemption_and_schema_preflight(self):
-        self.assertFalse(context_telemetry._is_remote_tool_call(
+    def test_dispatch_remote_telemetry_and_schema_preflight(self):
+        self.assertTrue(context_telemetry._is_remote_tool_call(
             "run_command",
             {"CommandLine": f'"{SCRIPTS / "remote_dispatch.sh"}" status --run-dir /tmp/r1'},
         ))

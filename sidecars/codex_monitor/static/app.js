@@ -15,10 +15,21 @@ if (boot.searchParams.has("token")) {
 
 const $ = (id) => document.getElementById(id);
 const R = window.CodexMonitorRender;
-const { el, terminal, unifiedStatus, runName } = R;
+const { el, terminal, unifiedStatus, setDisplayTitle } = R;
 const eventLabels = {
   all: "全部", command: "命令", file: "文件", reasoning: "思考", message: "播报", error: "错误",
 };
+const paletteLabels = {
+  linear: "Linear 精密",
+  atelier: "Atelier 暖羊皮纸",
+  dawn: "Rosé Pine 拂晓",
+  champagne: "香槟黑曜石",
+  rosepine: "Rosé Pine 暮色",
+};
+const paletteStorageKey = "codexMonitor.palette";
+const paletteToggle = $("palette-toggle");
+const paletteMenu = $("palette-menu");
+const paletteOptions = paletteMenu.querySelectorAll("button");
 const eventFilters = new Map();
 const tabButtons = Array.from($("detail-tabs").querySelectorAll("button"));
 const seenRunIds = new Set();
@@ -42,12 +53,26 @@ let budgetRequest;
 let artifactRequest;
 let userPinnedHistory = false;
 let drawerOpen = false;
+let sidebarCollapsed = false;
+try { sidebarCollapsed = localStorage.getItem("codexMonitor.sidebarCollapsed") === "true"; } catch {}
+let palette = "linear";
+try {
+  const stored = localStorage.getItem(paletteStorageKey);
+  if (stored === "warm") {
+    palette = "atelier";
+    localStorage.setItem(paletteStorageKey, palette);
+  } else if (Object.hasOwn(paletteLabels, stored)) {
+    palette = stored;
+  }
+} catch {}
+let diffFoldUnchanged = true;
+try { diffFoldUnchanged = localStorage.getItem("codexMonitor.diffFoldUnchanged") !== "false"; } catch {}
 let statusFilter = "all";
 let eventFilter = "all";
 let activeTab = "stream";
-let order = "asc";
+let order = "desc";
 let replyMode = "rendered";
-let followBottom = true;
+let followLatest = true;
 
 function selectedRun() {
   return runs.find((run) => run.run_id === selectedId);
@@ -96,14 +121,17 @@ function renderRow(run) {
     const button = el("button", "run");
     button.type = "button";
     button.dataset.runId = run.run_id;
-    button.addEventListener("click", () => selectRun(run.run_id, { userInitiated: true }));
+    button.addEventListener("click", () => {
+      selectRun(run.run_id, { userInitiated: true });
+      if (window.matchMedia?.("(width < 720px)").matches) $("switcher-bar").focus({ preventScroll: true });
+    });
     row = { button, clock: el("span", "clock"), budget: el("span", "budget") };
     rows.set(run.run_id, row);
   }
   row.button.setAttribute("aria-pressed", String(run.run_id === selectedId));
   const status = unifiedStatus(run);
-  const title = el("strong", "truncate", runName(run));
-  title.title = runName(run);
+  const title = el("strong", "truncate");
+  setDisplayTitle(title, run);
   const heading = el("span", "run-heading");
   heading.append(R.dot(status), title, R.pill(status.label, status.tone));
   const subtitle = el("span", "run-subtitle");
@@ -120,8 +148,8 @@ function renderRow(run) {
 
 function showRuns() {
   const list = $("runs");
-  const sidebar = $("sidebar");
-  const scrollTop = sidebar.scrollTop;
+  const scroll = list.parentNode;
+  const scrollTop = scroll.scrollTop;
   const focused = document.activeElement;
   const query = $("run-search").value.trim().toLowerCase();
   const filtered = statusFilter !== "all" || Boolean(query);
@@ -172,7 +200,7 @@ function showRuns() {
     fragment.append(el("p", "empty-state", label));
   }
   list.replaceChildren(fragment);
-  sidebar.scrollTop = scrollTop;
+  scroll.scrollTop = scrollTop;
   if (focused && list.contains(focused)) focused.focus({ preventScroll: true });
   const total = runs.length + (nextCursor ? "+" : "") + " 项";
   const count = filtered ? matches.length + " / " + total : total;
@@ -187,19 +215,32 @@ function showLoadMore() {
   button.textContent = moreRequest ? "加载中…" : "加载更多";
 }
 
+function showSidebarState() {
+  const toggle = $("sidebar-toggle");
+  $("workspace").dataset.sidebarCollapsed = String(sidebarCollapsed);
+  toggle.setAttribute("aria-expanded", String(!sidebarCollapsed));
+  const label = sidebarCollapsed ? "展开左侧看板" : "折叠左侧看板";
+  toggle.setAttribute("aria-label", label);
+  toggle.title = label;
+}
+
 function showSwitcher(run = selectedRun()) {
   const open = drawerOpen || !run;
   $("sidebar").dataset.open = String(open);
   $("switcher-bar").setAttribute("aria-expanded", String(open));
-  const title = $("switcher-title");
-  if (run) {
-    const status = unifiedStatus(run);
-    title.replaceChildren(R.dot(status), el("span", "truncate", runName(run)));
-    $("switcher-bar").setAttribute("aria-label", status.label + " · " + runName(run) + " · 任务列表");
-  } else {
-    title.textContent = "任务列表";
-    $("switcher-bar").setAttribute("aria-label", "任务列表");
+  const status = run && unifiedStatus(run);
+  const nodes = [];
+  if (status?.pulsing || status?.tone === "bad") nodes.push(R.dot(status));
+  nodes.push(el("span", "truncate", run ? "任务列表" : "选择任务"));
+  let running = 0;
+  let failed = 0;
+  for (const candidate of runs) {
+    if (!terminal(candidate)) running++;
+    else if (unifiedStatus(candidate).tone === "bad") failed++;
   }
+  if (running) nodes.push(R.pill("运行中 " + running, "live"));
+  if (failed) nodes.push(R.pill("失败 " + failed, "bad"));
+  $("switcher-title").replaceChildren(...nodes);
 }
 
 function showBanner() {
@@ -233,7 +274,7 @@ function updateClocks() {
 }
 
 function showOverview(run) {
-  $("detail-title").textContent = runName(run);
+  setDisplayTitle($("detail-title"), run);
   $("detail-status").replaceChildren(R.statusBadge(unifiedStatus(run)));
   $("overview").replaceChildren(...R.runSettings(run, true));
   updateClocks();
@@ -251,7 +292,7 @@ function setTab(tab, focus = false) {
     $(button.dataset.tab).hidden = !selected;
     if (selected && focus) button.focus({ preventScroll: true });
   }
-  if (tab === "stream" && order === "asc" && followBottom) scrollToBottom();
+  if (tab === "stream" && followLatest) scrollToLatest();
   if (tab === "artifacts" && selectedRun()) updateMetrics(selectedRun());
 }
 
@@ -281,7 +322,7 @@ function showReply(run) {
     $("reply-copy").replaceChildren();
   } else {
     const { text, truncated } = message.event;
-    const body = replyMode === "raw" ? el("pre", "raw-reply", text) : R.renderPrettyJson(text) ?? R.renderMarkdown(text);
+    const body = replyMode === "raw" ? el("pre", "raw-reply", text) : R.renderRichText(text);
     const label = message.final ? "最终回复" : "部分回复";
     const title = el("div", "reply-label", label);
     if (truncated) title.append(R.pill("已截断", "warm"));
@@ -291,7 +332,7 @@ function showReply(run) {
   $("narrations").hidden = !earlier.length;
   $("narrations-title").textContent = "过程播报 (" + earlier.length + ")";
   if (view.narrations.length !== earlier.length || earlier.some((entry, i) => view.narrations[i] !== entry)) {
-    $("narrations-content").replaceChildren(...earlier.map(({ event }) => R.renderNarration(event, false).node));
+    $("narrations-content").replaceChildren(...[...earlier].reverse().map(({ event }) => R.renderNarration(event, false).node));
     view.narrations = earlier;
   }
 }
@@ -319,16 +360,22 @@ function showStreamNote() {
   $("stream-note").hidden = !$("stream-note").textContent;
 }
 
-function nearBottom() {
+function nearLatestEdge() {
   const scroll = $("stream-scroll");
-  return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 48;
+  const distance = order === "desc" ? scroll.scrollTop : scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight;
+  return distance <= 48;
 }
 
-function scrollToBottom() {
+function scrollToLatest() {
   const scroll = $("stream-scroll");
-  scroll.scrollTop = scroll.scrollHeight;
-  followBottom = true;
+  scroll.scrollTop = order === "desc" ? 0 : scroll.scrollHeight;
+  followLatest = true;
   $("jump-bottom").hidden = true;
+}
+
+function syncFollowLatest() {
+  followLatest = nearLatestEdge();
+  $("jump-bottom").hidden = followLatest;
 }
 
 function setEventFilter(filter) {
@@ -336,15 +383,18 @@ function setEventFilter(filter) {
   if (view) {
     for (const { node, category } of view.timeline) node.hidden = filter !== "all" && filter !== category;
     showStreamNote();
-    if (order === "asc" && followBottom && activeTab === "stream") scrollToBottom();
+    if (activeTab === "stream" && followLatest) scrollToLatest();
   }
   showEventFilters();
 }
 
 function applyEvents(run, page) {
   const added = document.createDocumentFragment();
-  const shouldFollow = order === "asc" && activeTab === "stream" && nearBottom();
+  const timelineView = view;
+  const fileChanges = [];
+  const shouldFollow = activeTab === "stream" && nearLatestEdge();
   let metricsChanged = false;
+  let eventFilesChanged = false;
   for (const event of page.events) {
     const key = JSON.stringify([view.turn, event.item_id]);
     switch (event.kind) {
@@ -364,6 +414,19 @@ function applyEvents(run, page) {
         view.active.delete(key);
         metricsChanged = true;
         break;
+      case "file_change_started":
+      case "file_change_completed": {
+        const completed = event.kind === "file_change_completed";
+        for (const { path, kind } of event.changes ?? []) {
+          if (!path) continue;
+          const previous = view.eventFiles.get(path);
+          if (previous?.completed && !completed) continue;
+          if (previous?.completed === completed && previous.kind === kind) continue;
+          view.eventFiles.set(path, { path, kind, completed });
+          eventFilesChanged = true;
+        }
+        break;
+      }
       case "turn_completed":
         if (view.turnMessage) {
           view.turnMessage.final = true;
@@ -394,6 +457,14 @@ function applyEvents(run, page) {
       view.turnMessage = view.latestMessage = narration;
       node = narration.node;
     } else node = R.renderEvent(event);
+    if (category === "file") {
+      for (const details of node.querySelectorAll("details")) {
+        fileChanges.push(details);
+        details.addEventListener("toggle", () => {
+          if (view === timelineView) syncFileChangeDiffs(selectedRun(), [details]);
+        });
+      }
+    }
     node.hidden = eventFilter !== "all" && eventFilter !== category;
     view.counts[category] = (view.counts[category] ?? 0) + 1;
     view.timeline.push({ node, category });
@@ -402,6 +473,10 @@ function applyEvents(run, page) {
   }
   if (order === "asc") $("timeline").append(added);
   else $("timeline").prepend(added);
+  if (fileChanges.length) {
+    view.fileChanges.push(...fileChanges);
+    syncFileChangeDiffs(run, fileChanges);
+  }
   view.incompleteTail = page.incomplete_tail;
   view.streamError = "";
   showStreamNote();
@@ -411,21 +486,24 @@ function applyEvents(run, page) {
   updateBudget(run);
   if (metricsChanged) updateMetrics(run);
   updateClocks();
-  if (shouldFollow) scrollToBottom();
-  else if (order === "asc" && activeTab === "stream") $("jump-bottom").hidden = nearBottom();
+  if (shouldFollow) scrollToLatest();
+  else if (activeTab === "stream") syncFollowLatest();
+  return eventFilesChanged;
 }
 
 function cleanCursor() {
   return { offset: 0, generation: null, count: 0, stamp: null };
 }
 
-function resetView(cursor = cleanCursor()) {
-  view = { cursor, active: new Map(), counts: {}, timeline: [], turn: 0, messages: [],
-    narrations: [], usage: {}, streamError: "", incompleteTail: false };
+function resetView(previousView) {
+  view = { cursor: previousView?.cursor ?? cleanCursor(), active: new Map(), counts: {}, timeline: [], turn: 0, messages: [],
+    narrations: [], usage: {}, eventFiles: new Map(), fileChanges: [], streamError: "", incompleteTail: false,
+    artifacts: previousView?.artifacts, artifactsError: previousView?.artifactsError ?? false,
+    diffIndex: previousView?.diffIndex ?? null, diffPatchText: previousView?.diffPatchText ?? "" };
   for (const id of ["timeline", "active-commands", "reply-content", "reply-copy", "narrations-content"]) $(id).replaceChildren();
   for (const id of ["active-section", "stream-indicator", "reply-indicator", "narrations", "jump-bottom"]) $(id).hidden = true;
   $("narrations").open = false;
-  followBottom = true;
+  followLatest = true;
   showEventFilters();
   showStreamNote();
 }
@@ -489,9 +567,48 @@ function updateMetrics(run) {
   view.artifacts?.updateMetrics(context);
 }
 
+function fileChangeWorkspaceDir(run) {
+  if (run.workspace_dir) return run.workspace_dir;
+  if (!run.workspace_rel || workspaceUris.length !== 1) return null;
+  try {
+    const uri = new URL(workspaceUris[0]);
+    if (uri.protocol !== "file:" || uri.hostname || uri.search || uri.hash) return null;
+    const root = decodeURIComponent(uri.pathname);
+    return run.workspace_rel === "." ? root : root.replace(/\/+$/, "") + "/" + run.workspace_rel;
+  } catch {
+    return null;
+  }
+}
+
+function toggleDiffFoldUnchanged() {
+  diffFoldUnchanged = !diffFoldUnchanged;
+  try { localStorage.setItem("codexMonitor.diffFoldUnchanged", String(diffFoldUnchanged)); } catch {}
+  view.artifacts?.setFoldUnchanged(diffFoldUnchanged);
+  syncFileChangeDiffs(selectedRun());
+}
+
+function diffFoldOptions() {
+  return { foldUnchanged: diffFoldUnchanged, onToggleFoldUnchanged: toggleDiffFoldUnchanged };
+}
+
+function syncFileChangeDiffs(run, items = view.fileChanges) {
+  const cached = artifactCache.get(run.run_id);
+  const patch = cached?.payload?.patch;
+  const text = patch?.text ?? "";
+  if (text !== view.diffPatchText) {
+    view.diffPatchText = text;
+    view.diffIndex = R.buildDiffIndex(text);
+  }
+  const context = { run, patch, diffIndex: view.diffIndex, workspaceDir: fileChangeWorkspaceDir(run),
+    artifactsLoading: !cached && !view.artifactsError, onRequestArtifacts: pollArtifacts, ...diffFoldOptions() };
+  for (const details of items) R.hydrateFileDiff(details, context);
+}
+
 function showArtifacts(run, error = false) {
   const target = $("artifacts-content");
   const cached = artifactCache.get(run.run_id);
+  view.artifactsError = error;
+  syncFileChangeDiffs(run);
   showArtifactBadge(run);
   if (!cached) {
     target.replaceChildren(el("p", "empty-state", error ? "暂时无法读取变更与验证，下次刷新时重试" : "正在读取变更与验证…"));
@@ -501,7 +618,9 @@ function showArtifacts(run, error = false) {
     .filter((details) => details.open && details.dataset.path).map((details) => details.dataset.path));
   const context = metricContext(run);
   view.metricsClock = context.elapsed;
-  view.artifacts = R.renderArtifacts(cached.payload, context, openPaths);
+  view.artifacts = R.renderArtifacts(cached.payload, {
+    ...context, eventFiles: Array.from(view.eventFiles.values()), diffIndex: view.diffIndex, ...diffFoldOptions(),
+  }, openPaths);
   target.replaceChildren(view.artifacts.root);
 }
 
@@ -542,7 +661,126 @@ function scopeParams() {
 }
 
 function get(path, query, signal, extra = {}) {
-  return fetch(`${path}?${query}`, { signal, cache: "no-store", headers: { "X-Sidecar-Token": token, ...extra } });
+  const url = query == null ? path : `${path}?${query}`;
+  return fetch(url, { signal, cache: "no-store", headers: { "X-Sidecar-Token": token, ...extra } });
+}
+
+let gpuRequest = null;
+let gpuETag = null;
+let gpuPayload = null;
+let gpuProbePending = false;
+let lastAutoProbeAt = -Infinity;
+let gpuProbeFollowup;
+const gpuProbeButton = $("gpu-probe-btn");
+
+function updateGpuAge() {
+  const latest = (gpuPayload?.hosts ?? []).reduce((time, host) =>
+    Number.isFinite(host.probed_at) ? Math.max(time, host.probed_at) : time, -Infinity);
+  const age = $("gpu-age");
+  const label = R.formatAge(latest);
+  if (age.textContent !== label) age.textContent = label;
+}
+
+function updateGpuProbeIndicator() {
+  const busy = Boolean(gpuPayload?.probe_in_flight || gpuProbePending);
+  gpuProbeButton.classList.toggle("spinning", busy);
+  gpuProbeButton.setAttribute("aria-busy", String(busy));
+}
+
+function maybeAutoProbe(payload) {
+  const now = Date.now();
+  if (document.hidden || !$("gpu-panel").open || payload.probe_in_flight || gpuProbePending ||
+      now - lastAutoProbeAt < 15000) return;
+  const interval = payload.auto_probe_interval_s || 60;
+  if ((payload.hosts ?? []).some((host) => host.monitor_probe === "auto" && host.endpoint_configured !== false &&
+      (host.last_attempt_at == null || now / 1000 - host.last_attempt_at >= interval))) {
+    lastAutoProbeAt = now;
+    triggerGpuProbe(null, "auto");
+  }
+}
+
+function pollGpu() {
+  if (gpuRequest) return gpuRequest.promise;
+  const controller = new AbortController();
+  const promise = readGpu(controller.signal).finally(() => {
+    if (gpuRequest?.controller === controller) gpuRequest = null;
+  });
+  gpuRequest = { controller, promise };
+  return promise;
+}
+
+async function readGpu(signal) {
+  try {
+    const headers = gpuETag ? { "If-None-Match": gpuETag } : {};
+    const response = await get("/api/gpu", null, signal, headers);
+    if (signal.aborted) return;
+    if (response.status === 304) {
+      if (gpuPayload) maybeAutoProbe(gpuPayload);
+      return;
+    }
+    if (!response.ok) throw new Error("GPU inventory unavailable");
+    const payload = await response.json();
+    if (signal.aborted) return;
+    gpuPayload = payload;
+    gpuETag = response.headers.get("ETag");
+    R.renderGpuSummary($("gpu-summary"), payload.summary);
+    R.syncGpuPanel($("gpu-content"), payload, { onProbeHost: (id) => triggerGpuProbe([id], "manual") });
+    updateGpuAge();
+    updateGpuProbeIndicator();
+    maybeAutoProbe(payload);
+  } catch {
+    if (!signal.aborted && !gpuPayload) $("gpu-content").textContent = "暂时无法读取集群算力";
+  }
+}
+
+async function triggerGpuProbe(hosts, reason) {
+  if (gpuProbePending) return;
+  clearTimeout(gpuProbeFollowup);
+  gpuProbePending = true;
+  updateGpuProbeIndicator();
+  try {
+    const response = await fetch("/api/gpu/probe", {
+      method: "POST",
+      headers: { "X-Sidecar-Token": token, "Content-Type": "application/json" },
+      body: JSON.stringify(hosts ? { hosts, reason } : { reason }),
+    });
+    if (!response.ok) throw new Error("GPU probe unavailable");
+  } catch {
+    gpuProbePending = false;
+    updateGpuProbeIndicator();
+    return;
+  }
+  gpuProbeFollowup = setTimeout(async () => {
+    await pollGpu();
+    gpuProbePending = false;
+    updateGpuProbeIndicator();
+    if (gpuPayload?.probe_in_flight) gpuProbeFollowup = setTimeout(pollGpu, 2500);
+  }, 1500);
+}
+
+let dispatchRequest = null;
+let dispatchETag = null;
+
+async function pollDispatch() {
+  const content = $("dispatch-content");
+  if (!content || dispatchRequest) return;
+  const controller = new AbortController();
+  dispatchRequest = controller;
+  const { signal } = controller;
+  try {
+    const headers = dispatchETag ? { "If-None-Match": dispatchETag } : {};
+    const response = await get("/api/dispatch", scopeParams(), signal, headers);
+    if (response.status === 304 || !response.ok || signal.aborted) return;
+    const payload = await response.json();
+    if (signal.aborted) return;
+    content.replaceChildren(R.renderDispatch(payload));
+    $("dispatch-count").textContent = String(payload.active_count ?? 0);
+    dispatchETag = response.headers.get("ETag");
+  } catch {
+    if (!signal.aborted && !dispatchETag) content.textContent = "暂时无法读取调度状态";
+  } finally {
+    if (dispatchRequest === controller) dispatchRequest = null;
+  }
 }
 
 function eventStamp(run) {
@@ -593,16 +831,16 @@ async function pollDetail() {
   detailRequest = controller;
   try {
     await drain(run, cursor, controller.signal, (page, reset) => {
-      if (reset) {
-        const artifacts = view.artifacts;
-        resetView(cursor);
-        view.artifacts = artifacts;
-      }
+      const current = selectedRun();
+      if (reset) resetView(view);
+      let eventFilesChanged = false;
       if (page) {
         view.stamp = eventStamp(run);
         view.lastOutput = page.idle_s == null ? null : Date.parse(page.as_of) - page.idle_s * 1000;
-        applyEvents(selectedRun(), page);
+        eventFilesChanged = applyEvents(current, page);
       }
+      const cached = artifactCache.get(run.run_id);
+      if ((reset || eventFilesChanged) && cached && !cached.payload?.patch?.text?.trim()) showArtifacts(current);
     });
     if (!controller.signal.aborted) budgets.set(run.run_id, { ...cursor });
   } catch {
@@ -661,6 +899,7 @@ async function fetchRunsPage(cursor, signal, cached) {
 }
 
 function applyPages(nextPages, fromLoadMore = false) {
+  const previous = selectedRun();
   const firstLoad = !pages.length;
   pages = nextPages;
   loadedPages = pages.length;
@@ -687,6 +926,10 @@ function applyPages(nextPages, fromLoadMore = false) {
     showOverview(selected);
     showSwitcher(selected);
     showBanner();
+    if (previous && (terminal(previous) !== terminal(selected) ||
+      previous.workspace_dir !== selected.workspace_dir || previous.workspace_rel !== selected.workspace_rel)) {
+      syncFileChangeDiffs(selected);
+    }
   }
 }
 
@@ -697,6 +940,7 @@ function schedulePoll() {
 async function poll() {
   if (listRequest || moreRequest) return;
   clearTimeout(timer);
+  updateGpuAge();
   const controller = new AbortController();
   listRequest = controller;
   const { signal } = controller;
@@ -706,7 +950,9 @@ async function poll() {
     let changed = false;
     for (let i = 0; i < loadedPages; i++) {
       const cached = pages[i];
-      const page = await fetchRunsPage(cursor, signal, cached?.cursor === cursor ? cached : null);
+      const pendingPage = fetchRunsPage(cursor, signal, cached?.cursor === cursor ? cached : null);
+      if (i === 0) pollGpu();
+      const page = await pendingPage;
       if (signal.aborted) return;
       changed ||= page !== cached;
       nextPages.push(page);
@@ -718,6 +964,7 @@ async function poll() {
     pollDetail();
     pollArtifacts();
     pollBudgets();
+    pollDispatch();
   } catch (error) {
     if (!signal.aborted) setStatus("error", error.message === "访问未授权" ? error.message : "连接中断");
   } finally {
@@ -762,6 +1009,11 @@ function refresh(clear = false) {
   budgetRequest?.abort();
   detailRequest = budgetRequest = null;
   if (clear) {
+    dispatchRequest?.abort();
+    dispatchRequest = null;
+    dispatchETag = null;
+    $("dispatch-content")?.replaceChildren();
+    if ($("dispatch-count")) $("dispatch-count").textContent = "0";
     artifactRequest?.abort();
     moreRequest?.abort();
     artifactRequest = moreRequest = null;
@@ -775,13 +1027,29 @@ function refresh(clear = false) {
     groupOpen.clear();
     rows.clear();
     userPinnedHistory = false;
-    drawerOpen = true;
+    drawerOpen = false;
     selectRun(null);
     showRuns();
     setStatus("waiting", "连接中");
   }
   if (moreRequest) pollDetail();
   else poll();
+}
+
+function showPalette() {
+  document.documentElement.dataset.palette = palette;
+  const label = "配色主题：" + paletteLabels[palette];
+  paletteToggle.dataset.palette = palette;
+  paletteToggle.setAttribute("title", label);
+  paletteToggle.setAttribute("aria-label", label);
+  for (const option of paletteOptions) {
+    option.setAttribute("aria-checked", String(option.dataset.palette === palette));
+  }
+}
+
+function setPaletteMenuOpen(open) {
+  paletteMenu.hidden = !open;
+  paletteToggle.setAttribute("aria-expanded", String(open));
 }
 
 function wireToggle(id, attribute, activate) {
@@ -833,13 +1101,69 @@ for (const [index, button] of tabButtons.entries()) {
 
 $("brand-icon").append(R.icon("terminal"));
 $("search-icon").append(R.icon("search"));
-$("refresh").append(R.icon("refresh"));
-$("refresh").addEventListener("click", () => refresh());
+gpuProbeButton.append(R.icon("refresh"));
+gpuProbeButton.addEventListener("click", (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  triggerGpuProbe(null, "manual");
+});
+const sidebarToggle = $("sidebar-toggle");
+sidebarToggle.append(R.icon("sidebar"));
+sidebarToggle.addEventListener("click", () => {
+  sidebarCollapsed = !sidebarCollapsed;
+  try { localStorage.setItem("codexMonitor.sidebarCollapsed", String(sidebarCollapsed)); } catch {}
+  showSidebarState();
+});
+showSidebarState();
+showPalette();
+paletteToggle.addEventListener("click", () => setPaletteMenuOpen(paletteMenu.hidden));
+for (const option of paletteOptions) {
+  option.addEventListener("click", () => {
+    palette = option.dataset.palette;
+    try { localStorage.setItem(paletteStorageKey, palette); } catch {}
+    showPalette();
+    setPaletteMenuOpen(false);
+    paletteToggle.focus({ preventScroll: true });
+  });
+}
+document.addEventListener("click", (event) => {
+  if (!paletteMenu.hidden && !paletteToggle.parentNode.contains(event.target)) setPaletteMenuOpen(false);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || paletteMenu.hidden) return;
+  event.preventDefault();
+  setPaletteMenuOpen(false);
+  paletteToggle.focus({ preventScroll: true });
+});
+const refreshButton = $("refresh");
+let refreshFeedbackTimer;
+refreshButton.append(R.icon("refresh"));
+refreshButton.addEventListener("click", () => {
+  clearTimeout(refreshFeedbackTimer);
+  refreshButton.dataset.refreshing = "true";
+  refreshFeedbackTimer = setTimeout(() => { delete refreshButton.dataset.refreshing; }, 450);
+  gpuRequest?.controller.abort();
+  gpuRequest = null;
+  gpuETag = null;
+  pollGpu();
+  refresh(false);
+});
 $("load-more").addEventListener("click", loadMore);
 $("run-search").addEventListener("input", showRuns);
 $("switcher-bar").addEventListener("click", () => {
   drawerOpen = !drawerOpen;
   showSwitcher();
+});
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || !drawerOpen || !selectedRun()
+      || window.matchMedia?.("(width < 720px)").matches === false) return;
+  const focused = document.activeElement;
+  if (focused === $("run-search")) return;
+  const focusInDrawer = $("sidebar").contains(focused);
+  drawerOpen = false;
+  showSwitcher();
+  if (focusInDrawer) $("switcher-bar").focus({ preventScroll: true });
+  event.preventDefault();
 });
 $("live-banner").addEventListener("click", () => {
   const run = runs.find((candidate) => !terminal(candidate));
@@ -851,22 +1175,17 @@ $("live-banner").addEventListener("click", () => {
 $("order-toggle").addEventListener("click", () => {
   order = order === "asc" ? "desc" : "asc";
   $("order-toggle").textContent = order === "asc" ? "正序" : "倒序";
+  $("jump-bottom").textContent = order === "desc" ? "回到顶部" : "回到底部";
   if (!view) return;
   const ordered = view.timeline.map(({ node }) => node);
   if (order === "desc") ordered.reverse();
   $("timeline").replaceChildren(...ordered);
-  if (order === "asc") scrollToBottom();
-  else {
-    $("stream-scroll").scrollTop = 0;
-    $("jump-bottom").hidden = true;
-  }
+  scrollToLatest();
 });
 $("stream-scroll").addEventListener("scroll", () => {
-  if (activeTab !== "stream" || order !== "asc") return;
-  followBottom = nearBottom();
-  $("jump-bottom").hidden = followBottom;
+  if (activeTab === "stream") syncFollowLatest();
 });
-$("jump-bottom").addEventListener("click", scrollToBottom);
+$("jump-bottom").addEventListener("click", scrollToLatest);
 document.addEventListener("visibilitychange", () => refresh());
 
 function object(value) {
@@ -876,7 +1195,14 @@ function object(value) {
 function syncThemeScheme() {
   if (typeof getComputedStyle !== "function") return;
   const root = document.documentElement;
-  const background = getComputedStyle(root).backgroundColor;
+  // Sample the host-mapped background through Linear.
+  if (palette !== "linear") root.dataset.palette = "linear";
+  let background;
+  try {
+    background = getComputedStyle(root).backgroundColor;
+  } finally {
+    root.dataset.palette = palette;
+  }
   const match = /^(rgba?\(|color\(srgb\s+)([^()]+)\)$/.exec(background);
   if (!match) return;
   const channels = match[2].trim().split(/\s*[,/]\s*|\s+/);
@@ -913,4 +1239,5 @@ window.addEventListener("message", (event) => {
 
 syncThemeScheme();
 setInterval(updateClocks, 1000);
+setInterval(updateGpuAge, 15000);
 poll();

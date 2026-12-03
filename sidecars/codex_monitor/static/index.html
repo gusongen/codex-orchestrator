@@ -12,6 +12,7 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
+        <button id="sidebar-toggle" class="icon-button sidebar-toggle" type="button" aria-controls="sidebar" aria-expanded="true" aria-label="折叠左侧看板" title="折叠左侧看板"></button>
         <span id="brand-icon" class="brand-icon" aria-hidden="true"></span>
         <h1>Codex Monitor</h1>
         <span id="status" class="connection" data-state="waiting" role="status">连接中</span>
@@ -21,16 +22,48 @@
           <button type="button" data-scope="current" aria-pressed="true">当前范围</button>
           <button type="button" data-scope="all" aria-pressed="false">本机全部</button>
         </div>
+        <div class="palette-picker">
+          <button id="palette-toggle" class="icon-button palette-toggle" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="palette-menu" aria-label="切换配色主题" title="配色主题：Linear 精密">
+            <span class="palette-swatch" aria-hidden="true"></span>
+          </button>
+          <div id="palette-menu" class="palette-menu" role="menu" aria-label="配色主题" hidden>
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="linear" aria-checked="true">
+              <span class="palette-chip" data-swatch="linear" aria-hidden="true"></span>
+              <span class="palette-name">Linear 精密</span>
+              <span class="palette-tag">默认</span>
+            </button>
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="atelier" aria-checked="false">
+              <span class="palette-chip" data-swatch="atelier" aria-hidden="true"></span>
+              <span class="palette-name">Atelier 暖羊皮纸</span>
+              <span class="palette-tag">浅暖</span>
+            </button>
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="dawn" aria-checked="false">
+              <span class="palette-chip" data-swatch="dawn" aria-hidden="true"></span>
+              <span class="palette-name">Rosé Pine 拂晓</span>
+              <span class="palette-tag">浅暖</span>
+            </button>
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="champagne" aria-checked="false">
+              <span class="palette-chip" data-swatch="champagne" aria-hidden="true"></span>
+              <span class="palette-name">香槟黑曜石</span>
+              <span class="palette-tag">暗暖</span>
+            </button>
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="rosepine" aria-checked="false">
+              <span class="palette-chip" data-swatch="rosepine" aria-hidden="true"></span>
+              <span class="palette-name">Rosé Pine 暮色</span>
+              <span class="palette-tag">暗暖</span>
+            </button>
+          </div>
+        </div>
         <button id="refresh" class="icon-button" type="button" aria-label="刷新" title="刷新"></button>
       </div>
     </header>
     <button id="live-banner" type="button" hidden></button>
-    <button id="switcher-bar" type="button" aria-controls="sidebar" aria-expanded="true" aria-describedby="switcher-count">
-      <span id="switcher-title" class="switcher-title">任务列表</span>
+    <button id="switcher-bar" type="button" aria-controls="sidebar" aria-expanded="true" aria-labelledby="switcher-title" aria-describedby="switcher-count">
+      <span id="switcher-title" class="switcher-title">选择任务</span>
       <span id="switcher-count" class="pill">0 项</span>
       <span class="chevron" aria-hidden="true"></span>
     </button>
-    <main class="workspace">
+    <main id="workspace" class="workspace" data-sidebar-collapsed="false">
       <aside id="sidebar" class="sidebar" data-open="true" aria-label="任务列表">
         <div class="sidebar-tools">
           <div class="sidebar-heading">
@@ -46,15 +79,35 @@
             <input id="run-search" type="search" aria-label="搜索任务" placeholder="搜索标题、仓库、模型…" autocomplete="off">
           </label>
         </div>
-        <section id="runs" aria-label="匹配任务"></section>
-        <button id="load-more" class="load-more" type="button" hidden>加载更多</button>
+        <div class="runs-scroll">
+          <div id="infra-stack" class="infra-stack">
+            <details id="gpu-panel" class="infra-panel gpu-panel">
+              <summary class="infra-summary">
+                <span class="infra-title">GPU 算力</span>
+                <span id="gpu-summary" class="gpu-summary"></span>
+                <span id="gpu-age" class="gpu-age"></span>
+                <button id="gpu-probe-btn" class="icon-button gpu-probe-btn" type="button" aria-label="探测集群算力" title="探测集群算力"></button>
+              </summary>
+              <div id="gpu-content" class="gpu-content"></div>
+            </details>
+            <details id="dispatch-panel" class="infra-panel dispatch-panel">
+              <summary class="infra-summary">
+                <span class="infra-title">Dispatch</span>
+                <span id="dispatch-count" class="pill">0</span>
+              </summary>
+              <div id="dispatch-content" class="dispatch-content"></div>
+            </details>
+          </div>
+          <section id="runs" aria-label="匹配任务"></section>
+          <button id="load-more" class="load-more" type="button" hidden>加载更多</button>
+        </div>
       </aside>
       <div id="detail" class="detail-pane" hidden>
         <header class="detail-header">
           <div class="detail-heading">
             <h2 id="detail-title"></h2>
             <span id="detail-status"></span>
-            <span id="detail-clock" class="clock" aria-label="任务耗时"></span>
+            <span id="detail-clock" class="clock" aria-label="任务耗时" title="总经过耗时（含封装与等待）"></span>
           </div>
           <div id="overview" class="metadata"></div>
           <p id="silence" class="muted" hidden></p>
@@ -71,13 +124,13 @@
           </section>
           <div class="stream-toolbar">
             <div id="event-filters" class="event-filters" role="group" aria-label="事件类型"></div>
-            <button id="order-toggle" class="quiet-button" type="button">正序</button>
+            <button id="order-toggle" class="quiet-button" type="button">倒序</button>
           </div>
           <div id="stream-scroll" class="stream-scroll" tabindex="0">
             <p id="stream-note" class="empty-state" role="status"></p>
             <div id="timeline"></div>
           </div>
-          <button id="jump-bottom" class="jump-bottom" type="button" hidden>回到底部</button>
+          <button id="jump-bottom" class="jump-bottom" type="button" hidden>回到顶部</button>
         </section>
         <section id="reply" class="tab-panel scroll-panel" role="tabpanel" aria-labelledby="tab-reply" hidden>
           <div class="reply-toolbar">

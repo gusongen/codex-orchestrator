@@ -21,6 +21,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import unquote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from . import dispatch_view
 from .context_telemetry import (
     ConversationStateError,
     evaluate_context_band,
@@ -457,11 +458,12 @@ def _dispatch_json(path):
 
 def _dispatch_scope(entry, workspaces, conversation_id):
     owner = entry.get("conversation_id")
-    workspace = entry.get("workspace_dir")
     comparisons = []
     if conversation_id and isinstance(owner, str) and owner:
         comparisons.append(owner == conversation_id)
-    if workspaces and isinstance(workspace, str) and workspace:
+    for workspace in (entry.get("workspace_root"), entry.get("workspace_dir")):
+        if not (workspaces and isinstance(workspace, str) and workspace):
+            continue
         try:
             path = Path(workspace).expanduser().resolve()
         except (OSError, RuntimeError, ValueError):
@@ -597,6 +599,18 @@ def collect_dispatch_runs_snapshot(
             controller_pid=pid, controller_alive=alive, terminal=bool(terminal),
             task_counts=counts, hosts=hosts, updated_at=updated,
         )
+        queue_name = summary.get("queue_name", entry.get("queue_name"))
+        if isinstance(queue_name, str):
+            run["queue_name"] = queue_name
+        for key, fields, limit in (
+            ("active_tasks", dispatch_view.ACTIVE_TASK_FIELDS, 8),
+            ("recent_failures", dispatch_view.FAILURE_FIELDS, 4),
+        ):
+            if isinstance(summary.get(key), list):
+                rows = [{field: row[field] for field in fields
+                         if field in row and type(row[field]) in (str, int, float)}
+                        for row in summary[key] if isinstance(row, dict)]
+                run[key] = dispatch_view.compact_tasks(_safe_data(rows, env), fields, limit)
         priority = (not scoped.get(path, (True, False))[1], run["terminal"],
                     -run["updated_at"], run["run_id"], run["run_dir"])
         runs.append((priority, path in explicit, run))

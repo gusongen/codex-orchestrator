@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import io
 import json
 import os
 import signal
@@ -11,7 +12,10 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+from dataclasses import make_dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 try:
@@ -21,12 +25,458 @@ except ImportError:
     from _remote_support import SHIM, use_real_fsync, use_real_process_start
     from test_remote_transport import SimulatedDispatchTestBase
 
+from codex_orch import gpu_inventory
 from codex_orch.remote import controller as controller_module
 from codex_orch.remote.controller import resolve_cluster_path
-from codex_orch.remote.models import ValidationError, load_cluster_config
+from codex_orch.remote.gpu_probe import probe_host
+from codex_orch.remote.models import HostConfig, HostProbeSnapshot, ValidationError, load_cluster_config, resolve_ssh_endpoint
+from codex_orch.remote.ssh_transport import SshResult
 
 
 class ControllerDispatchTests(SimulatedDispatchTestBase):
+    def test_global_run_lookup_and_ps(self):
+        workspace = self.root / "project"
+        workspace.mkdir()
+        self.install_patch(patch.dict(os.environ, {"CODEX_ORCH_DISABLE_DISPATCH_REGISTRY": "0"}))
+        self.config([self.task("train", gpus=2)])
+        self.initialize(workspace=workspace)
+        state = controller_module._load_state(self.run_dir)
+        state.queue_name = "training"
+        controller_module._write_state(self.run_dir, state)
+        self.tick()
+        state = controller_module._load_state(self.run_dir)
+        state.tasks["train"].active_attempt.last_log_line = "token=private-value " + "x" * 240
+        controller_module._write_state(self.run_dir, state)
+        self.controller._summary(self.run_dir, load_cluster_config(self.cluster), state)
+
+        registry = Path(os.environ["PLUGIN_DATA"]) / "dispatch_runs.json"
+        data = json.loads(registry.read_text())
+        entry = data["runs"][str(self.run_dir.resolve())]
+        self.assertEqual(entry["workspace_root"], str(workspace.resolve()))
+        self.assertEqual(entry["queue_name"], "training")
+        for name, terminal, age in (("offline-old", True, 90000), ("other-recent", True, 30)):
+            path = self.root / name
+            path.mkdir()
+            (path / "state.v4.4.json").write_text("{}")
+            data["runs"][str(path)] = {
+                "run_dir": str(path), "run_id": name, "terminal": terminal,
+                "updated_at": self.controller.clock() - age,
+            }
+        registry.write_text(json.dumps(data))
+        controller_module._write_controller_owner(self.run_dir, os.getpid(), lock_backed=False)
+        rows = json.loads(self.cli("ps"))["runs"]
+        self.assertEqual([row["run_id"] for row in rows], ["offline", "other-recent"])
+        self.assertTrue(rows[0]["controller_alive"])
+        task, = rows[0]["active_tasks"]
+        self.assertEqual((task["id"], task["nodes"], task["gpus"]), ("train", 1, 2))
+        self.assertEqual(len(task["last_log_line"]), 200)
+        self.assertNotIn("private-value", task["last_log_line"])
+        self.assertEqual(len(json.loads(self.cli("ps", "--all"))["runs"]), 3)
+        self.assertIn("ACTIVE TASKS", self.cli("ps", "--format", "table"))
+        for selectors in (("--run", "off"), ("--run", "offline"), ("--queue", "training")):
+            self.assertEqual(json.loads(self.cli("status", *selectors))["run_id"], "offline")
+        self.assertEqual(json.loads(self.cli("--run", "off", "status"))["run_id"], "offline")
+        data["runs"][str(self.root / "other-recent")]["terminal"] = False
+        registry.write_text(json.dumps(data))
+        self.assertIn("ambiguous", self.cli("status", "--run", "o", expected=2))
+        self.assertIn("No initialized registered run", self.cli("status", "--run", "missing", expected=2))
+        metadata = controller_module._controller_metadata(self.run_dir)
+        controller_module._write_json(self.run_dir / "controller.meta.json", dict(metadata, process_start="stale"))
+        self.assertFalse(json.loads(self.cli("ps"))["runs"][0]["controller_alive"])
+        (self.run_dir / "summary.json").unlink()
+        self.assertEqual(json.loads(self.cli("ps"))["runs"][0]["active_tasks"][0]["gpus"], 2)
+
+    def test_queue_lookup_uses_deterministic_path_without_registry(self):
+        run_dir = controller_module._queue_directory(controller_module._canonical_workspace(), "daily")
+        self.config([self.task("train")])
+        self.controller.initialize_run(run_dir, self.cluster, self.manifest)
+        self.assertEqual(json.loads(self.cli("status", "--queue", "daily"))["run_dir"], str(run_dir))
+
+    def test_ps_run_selectors_direct_users_to_status(self):
+        for selector, value in (("--run-dir", str(self.run_dir)), ("--run", "offline"), ("--queue", "daily")):
+            with self.subTest(selector=selector), redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(controller_module.main(["ps", selector, value]), 2)
+                self.assertIn("ps lists registered runs", stderr.getvalue())
+                self.assertIn(f"codex-orch dispatch status {selector} ", stderr.getvalue())
+
+        for selector, value in (("--run", self.run_dir), ("--run", "offline"), ("--queue", "daily")):
+            with self.subTest(selector=selector, value=value):
+                result = json.loads(self.cli(selector, value, "ps", expected=2))
+                self.assertEqual(result["exit_code"], 2)
+                self.assertIn("codex-orch dispatch status --run <id-or-prefix>", result["error"])
+                self.assertIn("codex-orch dispatch status --run-dir <dir>", result["error"])
+                self.assertIn(f"codex-orch dispatch status {selector} ", result["error"])
+
+    def test_summary_uses_manifest_workspace_and_keeps_latest_failures(self):
+        workspace = self.manifest.parent / "source"
+        workspace.mkdir()
+        self.config([self.task(f"task-{index}") for index in range(6)],
+                    sync={"mode": "auto", "local_dir": "source", "remote_var": "project_dir"})
+        summary = self.initialize()
+        self.assertEqual(summary["workspace_root"], str(workspace.resolve()))
+        self.tick()
+        state = controller_module._load_state(self.run_dir)
+        for finished, runtime in enumerate(state.tasks.values()):
+            attempt = runtime.active_attempt
+            attempt.finished_at = finished
+            attempt.failure_kind = "exit_nonzero"
+            attempt.last_log_line = "password=private-failure"
+            runtime.state = "failed"
+        self.controller._summary(self.run_dir, load_cluster_config(self.cluster), state)
+        saved = json.loads((self.run_dir / "summary.json").read_text())
+        self.assertEqual(saved["active_tasks"], [])
+        self.assertEqual([row["id"] for row in saved["recent_failures"]],
+                         [f"task-{index}" for index in range(5, 0, -1)])
+        self.assertEqual(saved["recent_failures"][0]["failure_reason"], "exit_nonzero")
+        self.assertNotIn("private-failure", json.dumps(saved))
+
+    def test_inventory_merges_probe_and_attempts_independently_and_deduplicates_pools(self):
+        hosts = {
+            host: {"backend": "batch_cli", "accelerator": "ppu", "work_root": "/batch",
+                   "backend_config": {"config": {"profile": "shared"}}}
+            for host in ("batch", "alias", "down")
+        }
+        hosts["down"]["backend_config"]["config"]["profile"] = "other"
+        self.cluster.write_text(json.dumps({"version": "1", "hosts": hosts}))
+        capacity = {"backend": "batch_cli", "reachable": True, "state": "ready",
+                    "total_gpus": 688, "free_gpus": 40, "probed_at": 200, "last_attempt_at": 200}
+        (self.root / gpu_inventory.CACHE_FILENAME).write_text(json.dumps({
+            "hosts": {host: capacity for host in hosts},
+        }))
+        registry = {}
+        for name, alive, observations in (
+            ("active", True, {
+                "batch": dict(capacity, total_gpus=640, probed_at=100, last_attempt_at=100),
+                "down": dict(capacity, total_gpus=1, probed_at=100, last_attempt_at=220,
+                             reachable=False, state="unreachable", error="password=private"),
+            }),
+            ("stale", False, {
+                "batch": dict(capacity, total_gpus=1, probed_at=250, last_attempt_at=250),
+                "stale-extra": capacity,
+            }),
+        ):
+            run = self.root / name
+            run.mkdir()
+            registry[name] = {"run_dir": str(run)}
+            (run / "summary.json").write_text(json.dumps({
+                "controller_alive": alive, "host_gpu_summary": observations,
+                "active_tasks": [
+                    {"id": host, "state": state, "host": host, "nodes": 2, "gpus": 16, "external_job_id": job}
+                    for host, job, state in (("batch", "one", "running"), ("alias", "one", "submitting"),
+                                             ("batch", "two", "queued"))
+                ],
+            }))
+        (self.root / "dispatch_runs.json").write_text(json.dumps({"runs": registry}))
+
+        inventory = gpu_inventory.build_inventory(self.root, cluster_path=self.cluster)
+        rows = {row["host_id"]: row for row in inventory["hosts"]}
+        self.assertEqual(set(rows), {"batch", "alias", "down"})
+        self.assertEqual((rows["batch"]["source"], rows["batch"]["total_gpus"], rows["batch"]["leased_gpus"],
+                          rows["batch"]["active_managed_jobs"]), ("probe_cache", 688, 32, 1))
+        self.assertEqual((rows["down"]["probed_at"], rows["down"]["last_attempt_at"], rows["down"]["total_gpus"],
+                          rows["down"]["reachable"]), (200, 220, 688, False))
+        totals = inventory["summary"]
+        self.assertEqual(totals["totals_by_accelerator"]["ppu"],
+                         {"total_gpus": 688, "free_gpus": 40, "leased_gpus": 32, "covered_hosts": 1})
+        self.assertEqual((totals["total_gpus"], totals["free_gpus"], totals["leased_gpus"]), (688, 40, 32))
+
+    def test_inventory_worker_filters_targets_and_preserves_capacity_on_failure(self):
+        self.cluster.write_text(json.dumps({"version": "1", "agents_md_path": "config/AGENTS.md", "hosts": {
+            mode: self.host(mode, monitor_probe=mode) for mode in ("auto", "manual", "off")
+        }}))
+        cache_path = self.root / gpu_inventory.CACHE_FILENAME
+        lock_path = self.root / gpu_inventory.PROBE_LOCK_FILENAME
+        checked = []
+
+        def backend(_controller, _run, host, *, workspace):
+            self.assertEqual(workspace, self.root.resolve() / "config")
+            self.assertEqual(host.agents_md_path, str(workspace / "AGENTS.md"))
+            checked.append(host.id)
+            snapshot = (HostProbeSnapshot(host.id, True, gpus=[{"index": 0}]) if len(checked) == 1 else
+                        HostProbeSnapshot(host.id, False, error="token=hidden"))
+            return SimpleNamespace(probe=lambda *args, **kwargs: snapshot)
+
+        options = dict(cluster_path=self.cluster, reason="auto", clock=lambda: 100)
+        with patch.object(controller_module.RemoteController, "_backend", backend), \
+                patch("codex_orch.remote.ssh_transport.SshTransport") as transport:
+            with lock_path.open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(gpu_inventory.probe_cluster_once(self.root, **options)["skipped"], "in_flight")
+            first = gpu_inventory.probe_cluster_once(self.root, **options)
+            self.assertEqual(first["probed_hosts"], 1)
+            self.assertEqual(gpu_inventory.probe_cluster_once(
+                self.root, **dict(options, clock=lambda: 120))["probed_hosts"], 0)
+            second = gpu_inventory.probe_cluster_once(self.root, **dict(options, clock=lambda: 160))
+            self.assertEqual(second["probed_hosts"], 1)
+        self.assertEqual(transport.call_args.kwargs, {
+            "socket_dir": Path(f"/tmp/co-mon-ssh-{os.geteuid()}"), "control_persist": "no",
+        })
+        self.assertEqual(checked, ["auto", "auto"])
+        cached, = json.loads(cache_path.read_text())["hosts"].values()
+        self.assertEqual((cached["probed_at"], cached["last_attempt_at"], cached["total_gpus"],
+                          cached["reachable"]), (100, 160, 1, False))
+        self.assertEqual(cached["error"], "[REDACTED]")
+        self.assertEqual(cache_path.stat().st_mode & 0o777, 0o600)
+
+    def test_overview_probes_inventory_in_parallel_and_merges_leases(self):
+        workspace = self.root / "project"
+        workspace.mkdir()
+        (workspace / "AGENTS.md").write_text("a: ssh alice@compute -p 2200\n")
+        self.install_patch(patch.dict(os.environ, {"CODEX_ORCH_DISABLE_DISPATCH_REGISTRY": "0"}))
+        self.start_run([self.task("train", gpus=1)], {"a": self.host(count=2)})
+        leases = Path(os.environ["PLUGIN_DATA"]) / "dispatch_leases.json"
+        record = {
+            "controller_pid": os.getpid(), "controller_start": controller_module._process_start(os.getpid()),
+            "gpu_ids": [0], "managed_pgids": [200], "external_job_ids": [],
+        }
+        leases.write_text(json.dumps({"hosts": {
+            "a": {str(self.run_dir): record, "stale": dict(record, gpu_ids=[1], controller_start="old")},
+            "batch": {str(self.run_dir): dict(record, gpu_ids=[], external_job_ids=["job-1"])},
+        }}))
+        inventory = self.root / "overview.json"
+        batch = self.host("batch")
+        for key in ("ssh_target", "ssh_port"):
+            batch.pop(key, None)
+        batch.update(backend="batch_cli", backend_config={"adapter_argv": ["fake"]})
+        inventory.write_text(json.dumps({"version": "1", "hosts": {
+            "a": self.host(ssh_target="auto"),
+            "batch": batch,
+            "down": self.host("down"),
+        }}))
+        rendezvous = threading.Barrier(3)
+        requests = {}
+
+        def backend(host, *_args, **_kwargs):
+            def probe(active, **kwargs):
+                requests[host.id] = (active, kwargs)
+                rendezvous.wait(timeout=3)
+                if host.id == "down":
+                    raise OSError("host unavailable")
+                return HostProbeSnapshot(
+                    host.id, True, disk_free_gb=50,
+                    gpus=[{"index": 0}, {"index": 1}], cluster_capacity={"free_pods": 4},
+                )
+            if host.id == "a":
+                self.assertEqual((host.ssh_target, host.ssh_port), ("alice@compute", 2200))
+            return SimpleNamespace(probe=probe)
+
+        with patch.object(controller_module, "backend_for_host", side_effect=backend):
+            result = json.loads(self.cli("overview", "--cluster", inventory, "--workspace", workspace))
+        a, batch, down = result["hosts"]
+        self.assertEqual((a["free_gpus"], a["leased_gpus"], a["active_managed_jobs"]), (1, 1, 1))
+        self.assertEqual((batch["free_pods"], batch["active_managed_jobs"]), (4, 1))
+        self.assertEqual(requests["batch"][1]["all_managed_job_ids"], ["job-1"])
+        self.assertEqual(requests["a"][1]["timeout_s"], 10)
+        self.assertFalse(down["reachable"])
+        self.assertEqual(down["error"], "host unavailable")
+        self.assertEqual(result["runs"][0]["active_tasks"][0]["id"], "train")
+
+    def test_agents_md_endpoint_resolution_and_retry(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        agents = self.root / "AGENTS.md"
+        agents.write_text("Fallback: ssh worker@fallback\n* preferred： SSH -p 2022 worker@first # description\n")
+        host = HostConfig("a", "auto", "/work", agents_md_label=["Preferred", "Fallback"])
+        resolved = resolve_ssh_endpoint(host, workspace)
+        self.assertEqual((resolved.ssh_target, resolved.ssh_port, resolved.raw_ssh_target),
+                         ("worker@first", 2022, "auto"))
+        with self.assertRaisesRegex(ValidationError, r"cannot resolve.*AGENTS\.md"):
+            resolve_ssh_endpoint(HostConfig("missing", "auto", "/work"), workspace)
+        self.config([self.task("work", allowed_hosts=["a"])],
+                    {"a": self.host(ssh_target="auto", agents_md_label=["Preferred", "Fallback"])},
+                    preflight={"cmd": "true"})
+        self.transport.preflight_failures.add("a")
+        with patch.dict(os.environ, {"CODEX_ORCH_AGENTS_MD": str(agents)}):
+            self.assertTrue(self.controller.validate(self.cluster, self.manifest)["ok"])
+            self.assertEqual(self.controller.plan(self.cluster, self.manifest)["eligible_hosts"], {"work": ["a"]})
+            initialized = self.initialize()
+            self.assertEqual(initialized["hosts"]["a"]["state"], "preflight_failed")
+            self.transport.preflight_failures.clear()
+            agents.write_text("Fallback: ssh worker@new\n")
+            self.tick(60)
+            inventory = load_cluster_config(self.run_dir / "cluster.json")
+            self.assertEqual((inventory.hosts["a"].ssh_target, inventory.hosts["a"].ssh_port), ("worker@new", 22))
+            agents.write_text("Preferred: ssh worker@resume -p2209\n")
+            with patch.object(self.controller, "_spawn", return_value=987654):
+                self.assertTrue(self.controller.start_detached(self.run_dir, None, None, resume=True)["ok"])
+            inventory = load_cluster_config(self.run_dir / "cluster.json")
+            self.assertEqual((inventory.hosts["a"].ssh_target, inventory.hosts["a"].ssh_port),
+                             ("worker@resume", 2209))
+            agents.write_text("Unrelated: ssh worker@other\n")
+            with self.assertRaisesRegex(ValidationError, "Preferred"):
+                self.controller.validate(self.cluster, self.manifest)
+
+    def test_host_key_diagnostics_reach_plan_overview_ticks_and_preparation(self):
+        host_id, target, port = "hangzhou-8ppu", "worker@rebuilt.example.invalid", 2209
+        agents = self.root / "AGENTS.md"
+        agents.write_text(f"DSW: ssh {target} -p {port}\n")
+        raw = "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.\n"
+        failed = SshResult(False, 255, "", raw, 0, error=raw.strip())
+
+        def assert_diagnostic(message):
+            self.assertTrue(message.startswith(raw), message)
+            for phrase in (host_id, f"ssh_target={target}", f"ssh_port={port}", "host key fingerprint",
+                           "trusted channel", "known_hosts"):
+                self.assertIn(phrase, message)
+
+        hosts = {host_id: self.host(host_id, ssh_target="auto", agents_md_label=["DSW"],
+                                   vars={"repo_dir": "/shared/eval"})}
+        self.config([self.task("eval")], hosts, preflight={"cmd": "true"},
+                    sync={"mode": "auto", "remote_var": "repo_dir", "local_dir": str(self.root)})
+        with patch.dict(os.environ, {"CODEX_ORCH_AGENTS_MD": str(agents)}):
+            with self.subtest_run("probe", stage="probe"):
+                self.controller.probe_fn = probe_host
+                with patch.object(self.transport, "run_remote", return_value=failed, create=True):
+                    plan = json.loads(self.cli("plan", *self.config_args, "--live-probe"))
+                    assert_diagnostic(plan["host_gpu_summary"][host_id]["error"])
+                    overview = json.loads(self.cli("overview", "--cluster", self.cluster))
+                    assert_diagnostic(overview["hosts"][0]["error"])
+                    self.initialize()
+                    assert_diagnostic(self.tick()["host_gpu_summary"][host_id]["error"])
+            for method in ("sync_directory_tar", "run_preflight"):
+                with self.subtest_run(method, stage=method):
+                    with patch.object(self.transport, method, return_value=failed) as operation:
+                        started = json.loads(self.cli("start", *self.config_args, *self.run_args, "--sync", expected=6))
+                    operation.assert_called_once()
+                    row = started["host_gpu_summary"][host_id]
+                    self.assertEqual(row["state"], "preflight_failed")
+                    assert_diagnostic(row["error"])
+
+    def test_selective_sync_preflight_and_shared_storage(self):
+        hosts = {
+            "a": self.host(vars={"project": "/repo"}, shared_storage_group="shared"),
+            "b": self.host("b", vars={"project": "/repo"}, shared_storage_group="shared"),
+            "unrelated": self.host("unrelated"),
+        }
+        self.transport.preflight_failures.add("unrelated")
+        self.config([self.task("job", allowed_hosts=["a", "b"])], hosts,
+                    preflight={"cmd": "test -d {project}"},
+                    sync={"mode": "auto", "remote_var": "project", "local_dir": str(self.root)})
+        self.initialize(sync=True)
+        self.assertEqual([(kind, host) for kind, host, *_ in self.transport.calls],
+                         [("sync", "a"), ("preflight", "a"), ("preflight", "b")])
+        with self.subtest_run("no-sync-source"):
+            self.config([self.task("job", allowed_hosts=["a"])], hosts, sync={"mode": "auto"})
+            self.initialize(sync=True)
+            self.assertEqual(self.transport.calls, [])
+
+    def test_sibling_ssh_leases_prevent_false_yield_and_are_pruned(self):
+        host = self.host(count=1, external_gpu_policy="yield_gpu", external_grace_ticks=1)
+        first = self.run_dir
+        self.start_run([self.task("owner", 500)], {"a": host}, run_id="first", tick=False)
+        controller_module._write_controller_owner(first, os.getpid(), lock_backed=False)
+        attempt = self.tick()["dispatched"][0]
+        pgid = attempt["pgid"]
+        observed = []
+
+        def probe(transport, config, active, *, managed_pgids=(), sibling_gpu_pgids=None):
+            snapshot = transport.probe(config, active)
+            gpu = snapshot.gpus[0]
+            gpu.memory_used_mb = 4096
+            gpu.utilization_pct = 99
+            if pgid not in managed_pgids:
+                gpu.external_pids = [pgid]
+            observed.append((managed_pgids, sibling_gpu_pgids))
+            return snapshot
+
+        self.controller.probe_fn = probe
+        self.run_dir = self.root / "sibling"
+        self.start_run([self.task("waiting")], {"a": host}, run_id="second", tick=False)
+        result = self.tick()
+        self.assertEqual(observed, [([pgid], {0: [pgid]})])
+        self.assertEqual(result["dispatched"], [])
+        runtime = self.status()["hosts"]["a"]
+        self.assertEqual((runtime["external_gpu_ticks"], runtime["sibling_gpu_ids"]), ({"0": 0}, [0]))
+        self.assertFalse(any("yield" in event["kind"] for event in self.events()))
+        path = Path(os.environ["PLUGIN_DATA"]) / "dispatch_leases.json"
+        registry = json.loads(path.read_text())
+        lease = registry["hosts"]["a"][str(first.resolve())]
+        self.assertEqual((lease["managed_pgids"], lease["gpu_ids"], lease["controller_pid"]),
+                         ([pgid], [0], os.getpid()))
+        lease["controller_start"] = "reused-pid"
+        path.write_text(json.dumps(registry))
+        self.tick()
+        self.assertEqual(json.loads(path.read_text())["hosts"], {})
+
+    def test_foreground_tick_keeps_other_task_leases_during_result_pull(self):
+        self.start_run([self.task("short", 1, pull_to_local=True), self.task("long", 20)],
+                       {"a": self.host(count=2)})
+        path = Path(os.environ["PLUGIN_DATA"]) / "dispatch_leases.json"
+
+        def pull(run_dir, _run_id, _action):
+            cluster, _, state = controller_module._load_run(run_dir)
+            self.controller._summary(run_dir, cluster, state)
+            entry = json.loads(path.read_text())["hosts"]["a"][str(run_dir.resolve())]
+            self.assertEqual(entry["managed_pgids"], [state.tasks["long"].active_attempt.pgid])
+            return {"ok": True}
+
+        with patch.object(self.controller, "_pull_action", side_effect=pull) as transfer:
+            self.tick(1)
+            transfer.assert_called_once()
+        self.assertEqual(json.loads(path.read_text())["hosts"], {})
+
+    def test_submit_isolated_and_idle_queue_accepts_late_tasks(self):
+        self.config([self.task("unused")], {"a": self.host(count=1)})
+        with patch.object(self.controller, "_spawn", return_value=987654):
+            submitted = json.loads(self.cli(
+                "submit", "--cluster", self.cluster, "--host", "a", "--cmd", "true",
+                "--name", "first", "--keep-alive-s", 3,
+            ))
+        self.run_dir = Path(submitted["run_dir"])
+        self.assertEqual(self.run_dir.parent.name, "runs")
+        self.assertRegex(self.run_dir.name, r"^\d{8}-\d{6}-first-[a-f0-9]{4}$")
+        self.tick()
+        self.tick(1)
+        idle_start = self.clock()
+        appended = []
+
+        def sleep(duration):
+            self.clock.advance(duration)
+            if not appended:
+                appended.append(self.controller.submit(host_id="a", cmd="true", name="late", run_dir=self.run_dir))
+
+        self.controller.sleeper = sleep
+        with patch.object(self.controller, "_spawn") as spawn:
+            self.assertEqual(self.controller.run_loop(self.run_dir, poll_interval_s=1), 0)
+            spawn.assert_not_called()
+        self.assertEqual(self.status()["task_counts"], {"completed": 2})
+        self.assertGreaterEqual(self.clock() - idle_start, 4)
+        self.assertFalse(self.status()["controller_alive"])
+        triage = json.loads(self.cli("triage", "--run", submitted["run_id"], "--task", "late", "--format", "json"))
+        self.assertEqual((triage["state"], triage["attempt"]["exit_code"]), ("completed", 0))
+
+    def test_phase_two_snapshots_round_trip_with_strict_v40_records(self):
+        self.config([self.task("job", backend_overrides={"envs": {"A": "b"}}, nodes=1)],
+                    {"a": self.host(agents_md_label="local", shared_storage_group="cluster")},
+                    defaults={"nodes": 1, "backend_overrides": {"image": "train"}}, sync={"mode": "auto"})
+        self.initialize()
+        self.tick()
+        records = {
+            "Host": "ssh_target work_root ssh_port ssh_options max_ssh_concurrency accelerator gpu_ids "
+                    "external_gpu_policy external_grace_ticks yield_preempt_running min_free_mem_mb "
+                    "external_mem_threshold_mb max_gpu_util_pct min_disk_free_gb tags speed_weight mirror_root "
+                    "env setup_cmd vars max_concurrent_cpu_tasks ppu_probe_cmd",
+            "Task": "id cmd priority est_duration_s gpus requires_tags allowed_hosts excluded_hosts depends_on "
+                    "allow_partial_deps host_affinity relay_inputs done_markers pull_to_local pull_excludes "
+                    "pull_max_mb retry_policy timeout_s stall_timeout_s env",
+            "State": "run_id cluster_path manifest_path created_at tasks hosts host_lost_timeout_s",
+            "HostState": "state preflight_ok cordoned cordon_reason draining_for cordoned_gpus gpu_cooldown_until "
+                         "external_gpu_ticks external_host_ticks recent_affinity_keys consecutive_probe_failures "
+                         "last_ok_at first_probe_failure_at next_probe_at disk_full gpus draining_since",
+            "Attempt": "attempt host_id gpu_ids out_dir attempt_dir started_at pgid state finished_at exit_code "
+                       "failure_kind last_activity_at last_log_size last_log_mtime cancel_reason",
+        }
+        strict = {name: make_dataclass(name, fields.split()) for name, fields in records.items()}
+        cluster = json.loads((self.run_dir / "cluster.snapshot.json").read_text())
+        manifest = json.loads((self.run_dir / "manifest.snapshot.json").read_text())
+        state = strict["State"](**json.loads((self.run_dir / "state.json").read_text()))
+        self.assertEqual(strict["Host"](**cluster["hosts"]["a"]).ssh_target, "worker@a.example.invalid")
+        self.assertEqual(strict["Task"](**manifest["tasks"][0]).id, "job")
+        self.assertNotIn("sync", manifest)
+        self.assertNotIn("defaults", {key: value for key, value in manifest.items() if value})
+        self.assertEqual(strict["HostState"](**state.hosts["a"]).state, "ready")
+        self.assertIsNotNone(strict["Attempt"](**state.tasks["job"]["attempts"][0]).pgid)
+
     def test_controller_resumes_legacy_state_files_in_order(self):
         self.start_run([self.task("job", 20, allowed_hosts=["a"])])
         current = self.run_dir / "state.v4.4.json"
@@ -337,7 +787,7 @@ class ControllerDispatchTests(SimulatedDispatchTestBase):
         isolated = self.root / "isolated" / "codex-orchestrator"
         with patch.dict(os.environ, {"PLUGIN_DATA": str(isolated), "CODEX_ORCH_DISABLE_DISPATCH_REGISTRY": "1"}):
             self.tick()
-        self.assertFalse(isolated.exists())
+        self.assertFalse((isolated / "dispatch_runs.json").exists())
         self.assertEqual(json.loads(registry.read_text())["runs"], entries)
 
         now = time.time()
@@ -544,6 +994,85 @@ class ControllerDispatchTests(SimulatedDispatchTestBase):
         static_makespan = max(static_end(durations[:12], 1), static_end(durations[12:], 2))
         self.assertEqual(static_makespan, 8)
 
+    def _short_eval_matrix(self, *, duration=1):
+        hosts = {
+            "hangzhou": self.host("hangzhou", count=2, accelerator="ppu", tags=["online-serving"]),
+        }
+        eligible = ["hangzhou-8ppu", "hangzhou-8ppu-b"]
+        defaults = {"gpus": 1, "requires_tags": ["8ppu", "dsw"], "allowed_hosts": eligible}
+        variables = {"python": "/env/bin/python", "repo_dir": "/shared/eval"}
+        for host_id in eligible:
+            hosts[host_id] = self.host(host_id, accelerator="ppu", tags=defaults["requires_tags"], vars=variables)
+        tasks = [self.task(f"eval-{index:02}", duration) for index in range(16)]
+        self.config(tasks, hosts, defaults=defaults, preflight={
+            "cmd": "{python} -B -c 'import torch' && test -d {repo_dir}", "timeout_s": 30,
+        })
+        return eligible
+
+    def _fail_short_eval_preflight(self, *host_ids):
+        run_preflight = self.transport.run_preflight
+
+        def preflight(host, command, *, timeout_s):
+            result = run_preflight(host, command, timeout_s=timeout_s)
+            if not result.ok:
+                stderr = "ModuleNotFoundError: No module named 'torch'"
+                return SshResult(False, 1, "", stderr, 0, error=stderr)
+            return result
+
+        self.transport.preflight_failures.update(host_ids)
+        self.install_patch(patch.object(self.transport, "run_preflight", side_effect=preflight))
+
+    def test_short_eval_matrix_isolates_serving_host_and_drains_on_healthy_host(self):
+        healthy, failed = self._short_eval_matrix()
+        self._fail_short_eval_preflight(failed)
+        with (
+            patch.object(self.controller, "_prepare_host", wraps=self.controller._prepare_host) as prepare,
+            patch.object(self.controller, "_spawn", return_value=987654),
+        ):
+            plan = json.loads(self.cli("plan", *self.config_args, "--live-probe"))
+            self.assertEqual(set(plan["host_gpu_summary"]), {healthy, failed})
+            self.assertEqual(list(plan["eligible_hosts"].values()), [[healthy, failed]] * 16)
+            started = json.loads(self.cli("start", *self.config_args, *self.run_args))
+            self.assertEqual([row["host_id"] for row in started["dispatched"]], [healthy] * 8)
+            self.assertEqual(started["host_gpu_summary"][failed]["state"], "preflight_failed")
+            self.assertIn("ModuleNotFoundError", started["host_gpu_summary"][failed]["error"])
+            self.assertEqual([row["host_id"] for row in self.tick(2)["dispatched"]], [healthy] * 8)
+            done = self.tick(2)
+            self.assertTrue(done["terminal"])
+            self.assertEqual(done["task_counts"], {"completed": 16})
+        self.assertEqual([call.args[1].id for call in prepare.call_args_list], [healthy, failed])
+        for kind, host_index, expected in (
+            ("probe", 1, {healthy, failed}), ("preflight", 1, {healthy, failed}), ("launch", 2, {healthy}),
+        ):
+            self.assertEqual({call[host_index] for call in self.transport.calls if call[0] == kind}, expected)
+
+    def test_short_eval_matrix_recovered_host_takes_pending_work(self):
+        healthy, recovering = self._short_eval_matrix(duration=90)
+        self._fail_short_eval_preflight(recovering)
+        with patch.object(self.controller, "_spawn", return_value=987654):
+            started = json.loads(self.cli("start", *self.config_args, *self.run_args))
+        self.assertEqual([row["host_id"] for row in started["dispatched"]], [healthy] * 8)
+        self.assertEqual(started["host_gpu_summary"][recovering]["state"], "preflight_failed")
+        self.transport.preflight_failures.remove(recovering)
+        self.assertEqual(self.tick(59)["dispatched"], [])
+        retried = self.tick(1)
+        self.assertEqual(retried["host_gpu_summary"][recovering]["state"], "ready")
+        self.assertEqual([row["host_id"] for row in retried["dispatched"]], [recovering] * 8)
+        self.assertEqual(self.tick(180)["task_counts"], {"completed": 16})
+
+    def test_short_eval_matrix_fails_closed_when_all_eligible_hosts_fail_preflight(self):
+        eligible = self._short_eval_matrix()
+        self._fail_short_eval_preflight(*eligible)
+        with patch.object(self.controller, "_spawn") as spawn:
+            started = json.loads(self.cli("start", *self.config_args, *self.run_args, expected=6))
+        self.assertEqual(started["exit_code"], 6)
+        self.assertIs(started["ok"], False)
+        self.assertIsNone(started["controller_pid"])
+        spawn.assert_not_called()
+        self.assertEqual(started["dispatched"], [])
+        self.assertEqual([(kind, host) for kind, host, *_ in self.transport.calls],
+                         [("preflight", host) for host in eligible])
+
     def test_dag_failure_isolation_and_dependency_affinity(self):
         self.transport.failures["fail", 1] = "nonfinite"
         self.start_run([
@@ -728,7 +1257,7 @@ class ControllerDispatchTests(SimulatedDispatchTestBase):
         self.config([self.task("job", 5)])
         with patch.object(controller_module.subprocess, "Popen") as popen:
             popen.return_value.pid = os.getpid()
-            receipt = self.controller.start_detached(self.run_dir, self.cluster, self.manifest)
+            receipt = self.controller.start_detached(self.run_dir, self.cluster, self.manifest, workspace=Path.cwd())
             self.assertEqual(receipt["dispatched"][0]["task_id"], "job")
             invocation = popen.call_args
             self.assertIn("-I", invocation.args[0])

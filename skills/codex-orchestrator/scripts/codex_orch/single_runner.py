@@ -1483,7 +1483,8 @@ def announce(summary, failure_line, preview, schema_error, event_errors, stderr_
         print(env.redact_secrets("".join(stderr_tail)), end="")
 
 
-def summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error, *, tracker):
+def summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error, *,
+              tracker, observation_patch=None):
     opts = run.options
     status, exit_code = result
     thread_id, telemetry, progress, event_errors = event_telemetry(attempt.file("events.jsonl"))
@@ -1536,6 +1537,8 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
             }
     if proof is not None:
         summary.update(proof.metadata)
+    elif observation_patch is not None:
+        summary["patch"] = observation_patch
     if status != "ok":
         summary["partial_progress"] = progress
         summary["failure_summary"] = describe_failure(summary)
@@ -1583,6 +1586,22 @@ def execute_attempt(run, pending_signal):
         tracker.finish("error", 1)
 
 
+_OBSERVATION_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+
+
+def _skipped_observation(reason):
+    return {"basis": "pre_run_tree", "capture_status": "skipped", "reason": reason}
+
+
+def _bounded_reason(exc):
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "Git observation deadline exceeded"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"Git exited with status {exc.returncode}"
+    reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+    return " ".join(env.redact_secrets(reason).split())[:256] or type(exc).__name__
+
+
 def run_attempt(run, attempt, tracker, pending_signal):
     proof = ProofOfWork(run, attempt) if run.host else None
     opts = run.options
@@ -1601,6 +1620,28 @@ def run_attempt(run, attempt, tracker, pending_signal):
             else:
                 result = "verification_failed", 6
             error = str(exc)
+
+    obs_repo = pre_tree = exclude_rel = observation_patch = None
+    if proof is None and run.is_git and (
+        opts.mode == "implement" or (opts.mode == "resume" and opts.sandbox_desc == "workspace-write")
+    ):
+        try:
+            if pending_signal():
+                observation_patch = _skipped_observation("cancelled")
+            else:
+                obs_repo = verify.resolve_git_toplevel(target)
+                if obs_repo is None:
+                    observation_patch = _skipped_observation("Git worktree root unavailable")
+                else:
+                    out = run.out.resolve()
+                    if out == obs_repo:
+                        observation_patch = _skipped_observation("out_dir is repository root")
+                    else:
+                        if out.is_relative_to(obs_repo):
+                            exclude_rel = out.relative_to(obs_repo).as_posix()
+                        pre_tree = verify.snapshot_observation_tree(obs_repo, exclude_rel=exclude_rel)
+        except _OBSERVATION_ERRORS as exc:
+            observation_patch = _skipped_observation(_bounded_reason(exc))
 
     last_message = b""
     structured_valid = structured_error = None
@@ -1628,6 +1669,18 @@ def run_attempt(run, attempt, tracker, pending_signal):
                     result = "verification_failed", 6
                 error = str(exc)
 
+    if pre_tree is not None:
+        if pending_signal() or meta["cancelled"]:
+            observation_patch = _skipped_observation("cancelled")
+        else:
+            try:
+                observation_patch = verify.export_observation_patch(
+                    obs_repo, pre_tree, attempt.file("changes.patch"),
+                    exclude_rel=exclude_rel, partial=result[1] != 0,
+                )
+            except _OBSERVATION_ERRORS as exc:
+                observation_patch = _skipped_observation(_bounded_reason(exc))
+
     signum = meta["signal"] if meta["cancelled"] else pending_signal()
     if signum is not None:
         meta.update(cancelled=True, signal=signum, failure_category="cancelled")
@@ -1637,7 +1690,8 @@ def run_attempt(run, attempt, tracker, pending_signal):
         if status != result[0]:
             result = status, 6
     write_json(attempt.file("supervisor_meta.json"), meta)
-    return summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error, tracker=tracker)
+    return summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error,
+                     tracker=tracker, observation_patch=observation_patch)
 
 
 def main(argv=None):

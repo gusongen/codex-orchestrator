@@ -31,6 +31,11 @@
         "est_duration_s": {
           "type": "integer"
         },
+        "nodes": {"type": "integer", "description": "Number of nodes or pods (at least one)."},
+        "backend_overrides": {
+          "type": "object",
+          "properties": {"envs": {"type": "object"}}
+        },
         "gpus": {
           "type": "integer"
         },
@@ -144,18 +149,14 @@
     },
     "sync": {
       "type": "object",
-      "required": [
-        "local_dir",
-        "remote_var"
-      ],
       "additionalProperties": false,
       "properties": {
         "local_dir": {
-          "type": "string",
+          "type": ["string", "null"],
           "description": "The source directory to synchronize."
         },
         "remote_var": {
-          "type": "string",
+          "type": ["string", "null"],
           "description": "The host variable that identifies the synchronization destination."
         },
         "excludes": {
@@ -168,7 +169,8 @@
         "mode": {
           "type": "string",
           "enum": [
-            "tar_ssh"
+            "tar_ssh",
+            "auto"
           ]
         }
       }
@@ -219,6 +221,15 @@
           },
           "est_duration_s": {
             "type": "integer"
+          },
+          "nodes": {"type": "integer", "description": "Number of nodes or pods (at least one)."},
+          "backend_overrides": {
+            "type": "object",
+            "properties": {"envs": {"type": "object"}}
+          },
+          "explicit_fields": {
+            "type": "array",
+            "items": {"enum": ["nodes", "gpus", "priority", "timeout_s"]}
           },
           "gpus": {
             "type": "integer"

@@ -132,13 +132,20 @@ For self-hosted changes, invoke the installed runner with `implement --dir "<plu
 
 ## Remote Multi-Server GPU Master Scheduler (remote_dispatch.sh)
 
-For `validate`, `plan`, and a fresh `start`, inventory resolution is `--cluster`, then `CODEX_ORCH_CLUSTER_CONFIG`, then `~/.config/codex-orchestrator/clusters.json`. Keep inventory outside the plugin. `start --resume` uses the saved run configuration.
+For `validate`, `plan`, `overview`, and a fresh `start`, inventory resolution is `--cluster`, then `CODEX_ORCH_CLUSTER_CONFIG`, then `~/.config/codex-orchestrator/clusters.json`. Keep inventory outside the plugin. `start --resume` uses the saved run configuration. For SSH hosts, set `ssh_target: "auto"` to resolve the endpoint from `AGENTS.md` in the workspace or an ancestor. Use `--workspace <dir>` when launching or probing from outside the project.
+
+Per-run commands accept one of `--run-dir <dir>`, `--run <id-or-prefix>`, or `--queue <name>`. An exact run ID takes precedence over a prefix. Active runs take precedence among otherwise matching entries. Queue lookup checks the workspace's deterministic queue path and can also resolve a registered queue by name.
 
 | Subcommand | Behavior |
 | --- | --- |
 | `validate` | Checks the inventory, manifest, DAG, and placeholder compatibility. |
 | `plan [--live-probe]` | Reports eligibility and execution order. The flag adds live GPU and disk observations. |
 | `start [--sync] [--caffeinate]` | Dispatches Wave 1, prints a receipt, and detaches the controller when work remains. Use `start --resume --run-dir <dir>` to restart the controller. |
+| `submit --host <id> --cmd <command>` | Queues a single task. Use `--cmd-file <path>` to provide the command from a file. |
+| `adopt --host <id> --name <task> --job-id <id>` | Tracks an existing `batch_cli` job. |
+| `triage --task <id>` | Reads task events and the log tail. Set `--max-events` and `--max-lines` to bound the output. |
+| `ps [--all] [--format table\|json]` | Lists registered active runs and runs updated in the last 24 hours. `--all` includes older runs. |
+| `overview [--cluster <path>] [--workspace <dir>] [--format table\|json]` | Probes inventory hosts in parallel and reports GPU or pod capacity, active leases, and active runs. |
 | `run` | Runs the controller loop in the foreground for an existing run. |
 | `tick` | Executes one scheduling cycle for an existing run. Use `--force-probe` to request a fresh probe. |
 | `status [--format table]` | Reads the local summary by default. `--refresh` runs a scheduling tick with a forced probe before reading the summary. |
@@ -153,6 +160,8 @@ For `validate`, `plan`, and a fresh `start`, inventory resolution is `--cluster`
 | `receipt --task <id> [--artifact <REL>...]` | Emits task evidence with `codex-rsi` v2 transfer-manifest interop. |
 | `pull [--task <id>] [--dest <dir>]` | Pulls lightweight results, defaulting to `<run_dir>/results/<task_id>/`. |
 | `stop [--kill-remote]` | Stops the controller. The flag stops active remote attempts and marks confirmed kills `cancelled`. |
+
+`submit` and `adopt` accept `--queue <name>` and `--keep-alive-s <seconds>` for reusable workspace queues and idle controller retention. Use `--nodes` for the number of nodes and `--gpus` for GPUs per node. Manifest tasks use `nodes` and `gpus` for the same resource request and can set `backend_overrides` to customize the host adapter configuration for that task.
 
 Use `--manifest` for `validate`, `plan`, and fresh `start`. Pass `--run-dir` to `start` and every command that operates on an existing run. Manifest tasks support `{inputs_dir}` alongside `{dep.<id>.out_dir}`, `stall_timeout_s`, multi-GPU `draining_for` reservation, and resumable SHA256-verified cross-host `relay_inputs` (capped by `max_bytes`). Active runs are registered in `$PLUGIN_DATA/dispatch_runs.json` and auto-included in `handoff.sh create` Section 9 (`dispatch_runs`, or pass `--dispatch-run-dir <dir>`). Exit codes are `0` for successful CLI completion, `1` for an operational error, `2` for invalid arguments or configuration, `6` for startup without a healthy host or task progress, and `128+sig` when the controller loop is interrupted by a handled signal. Check the receipt or status for individual task outcomes.
 

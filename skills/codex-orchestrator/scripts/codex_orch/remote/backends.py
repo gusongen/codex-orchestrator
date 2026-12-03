@@ -16,6 +16,7 @@ from typing import Any, Callable, Protocol, Sequence, runtime_checkable
 from ..env import build_child_env, redact_secrets
 from .gpu_probe import probe_host
 from .models import AttemptProbeStatus, GpuSlotSnapshot, HostConfig, HostProbeSnapshot, TaskSpec, ValidationError
+from .models import merge_backend_config
 from .ssh_transport import DEFAULT_RELAY_MAX_BYTES, RelayError, SshResult, SshTransport
 
 
@@ -88,6 +89,8 @@ class SshHostBackend:
     kind = "ssh_host"
 
     def __init__(self, host: HostConfig, transport: SshTransport, *, probe_fn: Callable = probe_host):
+        if host.ssh_target == "auto":
+            raise ValidationError(f"Resolve the AGENTS.md SSH endpoint for host {host.id!r} before using SSH.")
         self.host = host
         self.transport = transport
         self.probe_fn = probe_fn
@@ -169,10 +172,11 @@ class SshHostBackend:
 class BatchCliBackend:
     kind = "batch_cli"
 
-    def __init__(self, host: HostConfig):
+    def __init__(self, host: HostConfig, *, workspace_dir=None):
         if host.backend != self.kind:
             raise ValidationError("BatchCliBackend requires backend='batch_cli'.")
         self.host = host
+        self.workspace_dir = workspace_dir
 
     @property
     def capabilities(self) -> BackendCapabilities:
@@ -191,11 +195,19 @@ class BatchCliBackend:
         timeout = settings.get("timeout_s", 60.0 if relay_timeout is None else relay_timeout)
         if call_timeout is not None:
             timeout = min(timeout, call_timeout)
+        config = dict(fields.pop("config", settings.get("config", {})))
+        if host.agents_md_path and "agents_file" not in config:
+            agents_file = Path(host.agents_md_path).expanduser()
+            if not agents_file.is_absolute():
+                agents_file = (Path(self.workspace_dir or Path.cwd()).expanduser() / agents_file).resolve()
+            config["agents_file"] = str(agents_file)
         payload = {
             "protocol_version": "1", "action": action, "host_id": host.id,
             "work_root": host.work_root, "accelerator": host.accelerator,
             "gpu_ids": host.gpu_ids, "env": host.env, "vars": host.vars,
-            "setup_cmd": host.setup_cmd, "config": settings.get("config", {}), **fields,
+            "setup_cmd": host.setup_cmd, "config": config, **fields,
+            "max_concurrent_jobs": settings.get("max_concurrent_jobs", 1),
+            "workspace_dir": str(self.workspace_dir) if self.workspace_dir is not None else None,
         }
         started = time.monotonic()
 
@@ -240,16 +252,20 @@ class BatchCliBackend:
         timeout = self.host.backend_config.get("timeout_s", 60.0) if timeout_s is None else timeout_s
         return self._invoke("preflight", call_timeout=timeout, rendered_cmd=rendered_cmd, timeout_s=timeout)[0]
 
-    def probe(self, active_attempts, *, timeout_s=None, marker_checks=()):
+    def probe(self, active_attempts, *, timeout_s=None, marker_checks=(), all_managed_job_ids=None):
         timeout = self.host.backend_config.get("timeout_s", 60.0) if timeout_s is None else timeout_s
         result, reply = self._invoke(
             "probe", call_timeout=timeout, active_attempts=list(active_attempts),
             marker_checks=list(marker_checks), timeout_s=timeout,
+            all_managed_job_ids=list(all_managed_job_ids or ()),
         )
         disk = reply.get("disk_free_gb")
         mount_error = reply.get("mount_error")
         warning = reply.get("warning")
         try:
+            capacity = reply.get("cluster_capacity")
+            if capacity is not None and not isinstance(capacity, dict):
+                raise ValueError
             if disk is not None and (type(disk) not in (int, float) or not math.isfinite(disk) or disk < 0):
                 raise ValueError
             gpus = reply.get("gpus")
@@ -259,7 +275,7 @@ class BatchCliBackend:
                     indices = ()
                 elif indices is None:
                     indices = range(self.host.backend_config.get("max_concurrent_jobs", 1))
-                gpus = [GpuSlotSnapshot(index) for index in indices]
+                gpus = [GpuSlotSnapshot(index, utilization_pct=None) for index in indices]
             else:
                 gpus = self._parse_slots(gpus)
             attempts = self._parse_attempts(reply.get("attempts", {}))
@@ -272,6 +288,7 @@ class BatchCliBackend:
             self.host.id, result.ok, disk, gpus, attempts, existing,
             redact_secrets(mount_error) if isinstance(mount_error, str) else None,
             redact_secrets(warning) if isinstance(warning, str) else None, result.error,
+            cluster_capacity=capacity,
         )
 
     @staticmethod
@@ -281,8 +298,13 @@ class BatchCliBackend:
         slots = [GpuSlotSnapshot.from_dict(slot) for slot in data]
         for slot in slots:
             if any(type(value) is not int or value < 0 for value in (
-                slot.index, slot.memory_total_mb, slot.memory_used_mb, slot.utilization_pct,
+                slot.index, slot.memory_total_mb, slot.memory_used_mb,
             )):
+                raise ValueError
+            utilization = slot.utilization_pct
+            if utilization is not None and (
+                type(utilization) not in (int, float) or not math.isfinite(utilization) or utilization < 0
+            ):
                 raise ValueError
             if (type(slot.external_busy) is not bool or not isinstance(slot.external_pids, list)
                     or any(type(pid) is not int for pid in slot.external_pids)):
@@ -327,25 +349,50 @@ class BatchCliBackend:
             )
         return attempts
 
-    def launch(self, *, task, run_id, out_dir, attempt_dir, gpu_ids, rendered_cmd,
-               attempt=None, submission_key=None):
+    def _submit(self, *, task, run_id, out_dir, attempt_dir, gpu_ids, rendered_cmd,
+                attempt=None, submission_key=None, server_dry_run=False):
         optional = {}
         if attempt is not None:
             optional["attempt"] = attempt
         if submission_key is not None:
             optional["submission_key"] = submission_key
-        result, reply = self._invoke(
-            "submit", task_id=task.id, task_name=task.name, run_id=run_id, out_dir=out_dir,
+        if server_dry_run:
+            optional["server_dry_run"] = True
+        config = merge_backend_config(self.host.backend_config.get("config", {}), task.backend_overrides)
+        if server_dry_run:
+            config["server_dry_run"] = True
+        return self._invoke(
+            "server_dry_run" if server_dry_run else "submit",
+            task_id=task.id, task_name=task.name, run_id=run_id, out_dir=out_dir,
             attempt_dir=attempt_dir, gpus=task.gpus, gpu_ids=list(gpu_ids), rendered_cmd=rendered_cmd,
             task_env=task.env, done_markers=task.done_markers, timeout_s=task.timeout_s,
+            nodes=task.nodes, priority=task.priority, config=config,
+            backend_overrides=task.backend_overrides, explicit_fields=list(task.explicit_fields),
             allow_shell_errors=task.allow_shell_errors, **optional,
         )
+
+    def launch(self, **kwargs):
+        result, reply = self._submit(**kwargs)
         if not result.ok:
             return False, None, result.error
         job_id = reply.get("job_id")
         if not isinstance(job_id, str) or not job_id.strip():
             return False, None, "batch_cli submit requires a non-empty job_id"
         return True, job_id, None
+
+    def server_dry_run(self, **kwargs):
+        result, reply = self._submit(server_dry_run=True, **kwargs)
+        return {**reply, "ok": result.ok, **({"error": result.error} if result.error else {})}
+
+    def triage(self, host, external_job_id, max_events=30, max_lines=120):
+        if host.id != self.host.id:
+            raise ValidationError("Triage host does not match the adapter host")
+        timeout = self.host.backend_config.get("timeout_s", 60.0)
+        result, reply = self._invoke("triage", job_id=external_job_id,
+                                     max_events=max_events, max_lines=max_lines, timeout_s=timeout)
+        if result.exit_code == 2 or result.unsupported:
+            return {"ok": False, "unsupported": True}
+        return {**reply, "ok": result.ok, **({"error": result.error} if result.error else {})}
 
     def lookup_submission(self, *, task_id, attempt, attempt_dir, submission_key, timeout_s=30.0):
         result, reply = self._invoke(
@@ -429,9 +476,10 @@ class BatchCliBackend:
 BatchCliBackendStub = BatchCliBackend
 
 
-def backend_for_host(host: HostConfig, transport: SshTransport | None, *, probe_fn=probe_host) -> ExecutionBackend:
+def backend_for_host(host: HostConfig, transport: SshTransport | None, *,
+                     probe_fn=probe_host, workspace_dir=None) -> ExecutionBackend:
     if host.backend == "batch_cli":
-        return BatchCliBackend(host)
+        return BatchCliBackend(host, workspace_dir=workspace_dir)
     if transport is None:
         raise ValidationError("The ssh_host backend requires an SSH transport.")
     return SshHostBackend(host, transport, probe_fn=probe_fn)

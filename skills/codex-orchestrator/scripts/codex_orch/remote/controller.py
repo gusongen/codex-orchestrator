@@ -11,12 +11,14 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
@@ -25,18 +27,21 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Sequence
 
+from .. import dispatch_view
 from ..env import ensure_private_dir, plugin_data_dir, redact_secrets
 from ..process_identity import read_process_start
 from .backends import backend_for_host, cache_adapter_relay
 from .gpu_probe import probe_host
 from .models import (
-    TERMINAL_TASK_STATES, VALID_ID_RE, ClusterConfig, DispatchManifest, HostConfig, HostProbeSnapshot,
-    RunState, TaskRuntime, TaskSpec, ValidationError, host_matches_task_static,
+    TERMINAL_TASK_STATES, VALID_ID_RE, VALID_SSH_TARGET_RE, ClusterConfig, DispatchManifest, HostConfig,
+    HostProbeSnapshot, HostRuntime, RetryPolicy, RunState, SyncConfig, TaskAttempt, TaskRuntime, TaskSpec, ValidationError,
+    host_matches_task_static,
     load_and_merge_additional_tasks, load_cluster_config, load_dispatch_manifest, render_task_command,
-    validate_manifest_against_cluster,
+    resolve_ssh_endpoint, validate_manifest_against_cluster,
 )
 from .scheduler import (
     DispatchAssignment, PreemptAction, PullAction, SchedulerEvent, _downstream_counts, _finish_failure,
+    _new_assignment,
     _start_gpu_cooldown, advance_dag_states,
     build_summary, compute_free_gpus, init_run_state, is_run_terminal,
     mark_dispatch_launch_failed, mark_dispatch_started, mark_dispatch_submitting, plan_dispatches,
@@ -44,12 +49,16 @@ from .scheduler import (
     reconcile_host_probe,
     mark_relay_failed, mark_task_relaying, needs_cross_host_relay,
 )
-from .ssh_transport import RelayError, SshTransport, compute_file_sha256
+from .ssh_transport import RelayError, SshTransport, compute_file_sha256, host_key_diagnostic
 
 
 _STATE_FILES = ("state.v4.4.json", "state.v4.2.json", "state.v4.1.json", "state.json")
 _WATCHDOG_REASONS = ("timeout", "stall_timeout")
 _OWNERSHIP_FIELDS = ("workspace_dir", "conversation_id")
+_RUN_COMMANDS = {
+    "run", "tick", "status", "logs", "triage", "wait", "stop", "cancel", "requeue",
+    "pull", "add-tasks", "cordon", "uncordon", "host-set", "receipt",
+}
 
 
 def resolve_cluster_path(explicit: str | None) -> Path:
@@ -183,6 +192,8 @@ def _update_dispatch_registry(run_dir: Path, summary: dict[str, Any]) -> None:
             )}
             runs[resolved].update({key: value for key, value in ownership.items() if value})
             runs[resolved].update(run_dir=resolved, updated_at=now)
+            runs[resolved].update(workspace_root=summary.get("workspace_root"),
+                                  queue_name=summary.get("queue_name"))
             active = {key: entry for key, entry in runs.items() if entry.get("terminal") is not True}
             terminal = sorted(
                 ((key, entry) for key, entry in runs.items() if entry.get("terminal") is True),
@@ -197,7 +208,7 @@ def _pid(run_dir: Path) -> int | None:
     try:
         pid = int((run_dir / "controller.pid").read_text(encoding="ascii"))
         return pid if pid > 1 else None
-    except (FileNotFoundError, ValueError):
+    except (OSError, ValueError):
         return None
 
 
@@ -210,6 +221,8 @@ def _alive(pid: int | None) -> bool:
         return False
     except PermissionError:
         return True
+    except (OSError, OverflowError):
+        return False
     return True
 
 
@@ -217,12 +230,99 @@ def _process_start(pid: int) -> str:
     return read_process_start(pid) or ""
 
 
-def _controller_metadata(run_dir: Path) -> dict:
+def _live_dispatch_leases(path: Path) -> dict:
     try:
-        data = _read_json(run_dir / "controller.meta.json")
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        data = _read_json(path).get("hosts", {})
+    except (OSError, ValueError, AttributeError, RecursionError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    identities = {}
+    live = {}
+    for host_id, entries in data.items():
+        if not isinstance(entries, dict):
+            continue
+        for run_path, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            pid = entry.get("controller_pid")
+            if type(pid) is not int or pid <= 1:
+                continue
+            if pid not in identities:
+                identities[pid] = _process_start(pid) if _alive(pid) else None
+            if identities[pid] is not None and identities[pid] == entry.get("controller_start"):
+                live.setdefault(host_id, {})[run_path] = entry
+    return live
+
+
+def _update_dispatch_leases(run_dir: Path, state: RunState, pid: int | None) -> None:
+    directory = ensure_private_dir(plugin_data_dir())
+    path = directory / "dispatch_leases.json"
+    run_path = str(run_dir.resolve())
+    with _locked(directory, "dispatch_leases.lock"):
+        hosts = _live_dispatch_leases(path)
+        for entries in hosts.values():
+            entries.pop(run_path, None)
+        if pid is not None and (start := _process_start(pid)):
+            owner = dict(controller_pid=pid, controller_start=start, updated_at=time.time(),
+                         run_id=state.run_id, run_dir=run_path)
+            attempts = {}
+            for runtime in state.tasks.values():
+                attempt = runtime.leased_attempt
+                if attempt is not None:
+                    attempts.setdefault(attempt.host_id, []).append(attempt)
+            for host_id, active in attempts.items():
+                hosts.setdefault(host_id, {})[run_path] = {
+                    **owner, "managed_pgids": sorted({item.pgid for item in active if item.pgid}),
+                    "gpu_ids": sorted({gpu for item in active for gpu in item.gpu_ids}),
+                    "external_job_ids": sorted({item.external_job_id for item in active if item.external_job_id}),
+                }
+        _write_json(path, {"version": "1", "hosts": {hid: entries for hid, entries in hosts.items() if entries}})
+
+
+def _sibling_leases(run_dir: Path | None) -> dict:
+    directory = ensure_private_dir(plugin_data_dir())
+    path = directory / "dispatch_leases.json"
+    run_path = str(run_dir.resolve()) if run_dir is not None else None
+    with _locked(directory, "dispatch_leases.lock"):
+        return {host_id: [entry for key, entry in entries.items() if key != run_path]
+                for host_id, entries in _live_dispatch_leases(path).items()}
+
+
+def _controller_metadata(run_dir: Path) -> dict:
+    return _run_settings(run_dir, "controller.meta.json")
+
+
+def _run_settings(run_dir: Path, name: str) -> dict:
+    try:
+        data = _read_json(run_dir / name)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _workspace_for_run(run_dir: Path, state: RunState) -> Path:
+    workspace = state.workspace_root or _controller_metadata(run_dir).get("workspace_dir")
+    return Path(workspace) if workspace else Path.cwd()
+
+
+def _canonical_workspace(workspace=None, local_dir=None, manifest_path=None, *, cwd=None):
+    if workspace is not None:
+        return Path(workspace).expanduser().resolve()
+    if local_dir and manifest_path:
+        local = Path(local_dir).expanduser()
+        return (Path(manifest_path).expanduser().absolute().parent / local).resolve()
+    cwd = Path(cwd).expanduser() if cwd else Path.cwd()
+    try:
+        root = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"], cwd=cwd, stderr=subprocess.DEVNULL,
+            text=True, timeout=2,
+        ).rstrip("\n")
+        if root:
+            return Path(root).resolve()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass
+    return cwd.resolve()
 
 
 def _run_ownership(local_dir: Path | None) -> dict:
@@ -287,6 +387,8 @@ def _load_run(run_dir: Path) -> tuple[ClusterConfig, DispatchManifest, RunState]
     manifest = DispatchManifest.from_dict(_read_current(run_dir, "manifest.json", "manifest.snapshot.json"))
     state = _load_state(run_dir)
     tasks = {task.id: task for task in manifest.tasks}
+    for task_id in state.tasks.keys() - tasks.keys():
+        del state.tasks[task_id]
     missing = tasks.keys() - state.tasks.keys()
     if missing:
         for task_id in sorted(missing):
@@ -312,8 +414,10 @@ def _load_state(run_dir: Path) -> RunState:
 def _write_cluster(run_dir: Path, cluster: ClusterConfig) -> None:
     data = cluster.to_dict()
     _write_json(run_dir / "cluster.json", data)
+    data.pop("agents_md_path", None)
     for host in data["hosts"].values():
-        for key in ("backend", "backend_config", "yield_max_busy_gpus", "gpu_cooldown_s", "max_drain_wait_s"):
+        for key in ("backend", "backend_config", "yield_max_busy_gpus", "gpu_cooldown_s", "max_drain_wait_s",
+                    "agents_md_label", "agents_md_path", "shared_storage_group", "raw_ssh_target", "monitor_probe"):
             host.pop(key, None)
         if not host["ssh_target"]:
             host["ssh_target"] = "batch-backend.invalid"
@@ -326,8 +430,14 @@ def _manifest_records(manifest: DispatchManifest):
     data = manifest.to_dict()
     yield "manifest.json", deepcopy(data)
     for task in [*data["tasks"], data.get("defaults", {})]:
-        for key in ("allow_shell_errors", "log_stall_grace_s", "max_drain_wait_s"):
+        for key in ("allow_shell_errors", "log_stall_grace_s", "max_drain_wait_s",
+                    "nodes", "backend_overrides", "explicit_fields"):
             task.pop(key, None)
+    if data.get("sync", {}).get("mode") == "auto":
+        if data["sync"]["local_dir"]:
+            data["sync"]["mode"] = "tar_ssh"
+        else:
+            del data["sync"]
     yield "manifest.snapshot.json", data
 
 
@@ -338,9 +448,15 @@ def _write_manifest(run_dir: Path, manifest: DispatchManifest) -> None:
 def _state_records(state: RunState):
     data = state.to_dict()
     yield _STATE_FILES[0], deepcopy(data)
+    for key in ("keep_alive_s", "queue_name", "workspace_root"):
+        data.pop(key, None)
     for host in data["hosts"].values():
-        for key in ("mount_error", "next_preflight_at", "preflight_failures", "preflight_error"):
+        for key in ("mount_error", "next_preflight_at", "preflight_failures", "preflight_error",
+                    "cluster_capacity", "sibling_gpu_ids"):
             host.pop(key, None)
+        for gpu in host["gpus"]:
+            if gpu["utilization_pct"] is None:
+                gpu["utilization_pct"] = 0
     for task in data["tasks"].values():
         for attempt in task["attempts"]:
             for key in ("last_log_line", "last_log_change_at", "external_job_id", "job_state", "submission_key",
@@ -394,16 +510,106 @@ def _preflight_command(manifest: DispatchManifest, host: HostConfig, run_id: str
     )
 
 
-def _configuration(cluster_path: Path, manifest_path: Path):
+def _eligible_host_ids(cluster, manifest, state=None):
+    eligible = {host.id for host in cluster.hosts.values()
+                if any(host_matches_task_static(host, task)[0] for task in manifest.tasks)}
+    if state is not None:
+        sources = {relay.from_task for task in manifest.tasks for relay in task.relay_inputs}
+        eligible.update(state.tasks[task_id].completed_host for task_id in sources
+                        if state.tasks[task_id].completed_host in cluster.hosts)
+        eligible.update(runtime.leased_attempt.host_id for runtime in state.tasks.values()
+                        if runtime.leased_attempt is not None)
+    return eligible
+
+
+def _resolve_endpoints(cluster, manifest, workspace=None, state=None):
+    for host_id in _eligible_host_ids(cluster, manifest, state):
+        cluster.hosts[host_id] = resolve_ssh_endpoint(cluster.hosts[host_id], workspace)
+
+
+def _safe_run_component(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("_.-")[:80] or "task"
+
+
+def _queue_directory(workspace: Path, name: str) -> Path:
+    digest = hashlib.sha256(str(workspace).encode()).hexdigest()[:8]
+    return plugin_data_dir() / "queues" / f"{digest}-{_safe_run_component(name)}"
+
+
+def _locate_run(run_dir=None, run=None, queue=None):
+    if sum(value is not None for value in (run_dir, run, queue)) != 1:
+        raise ValidationError("Specify one of --run-dir, --run or --queue.")
+    if run_dir is not None:
+        return _existing_run(run_dir)
+    data = plugin_data_dir()
+    if queue is not None:
+        for workspace in dict.fromkeys((_canonical_workspace(), Path.cwd().resolve())):
+            direct = _queue_directory(workspace, queue)
+            if not direct.is_symlink() and any((direct / name).is_file() for name in _STATE_FILES):
+                return _existing_run(direct)
+    candidates = {}
+    for path, entry in dispatch_view.registry_entries(data):
+        run_id = entry.get("run_id")
+        if run is not None:
+            if not run or not isinstance(run_id, str) or not run_id.startswith(run):
+                continue
+        elif entry.get("queue_name") != queue:
+            continue
+        if path.is_symlink() or not any((path / name).is_file() for name in _STATE_FILES):
+            continue
+        candidates[path] = (run is not None and run_id == run, entry.get("terminal") is not True)
+    if candidates:
+        best = max(candidates.values())
+        matches = sorted(path for path, priority in candidates.items() if priority == best)
+        if len(matches) == 1:
+            return _existing_run(matches[0])
+        selector = f"--run {run!r}" if run is not None else f"--queue {queue!r}"
+        raise ValidationError(f"{selector} is ambiguous. Specify --run-dir.")
+    if run is not None:
+        if VALID_ID_RE.fullmatch(run):
+            direct = data / "runs" / run
+            if not direct.is_symlink() and any((direct / name).is_file() for name in _STATE_FILES):
+                return _existing_run(direct)
+        raise ValidationError(f"No initialized registered run matches --run {run!r}.")
+    raise ValidationError(f"No initialized run matches --queue {queue!r}.")
+
+
+def _configuration(cluster_path: Path, manifest_path: Path, workspace=None):
     cluster = load_cluster_config(Path(cluster_path).expanduser())
     manifest = load_dispatch_manifest(Path(manifest_path).expanduser())
     warnings = validate_manifest_against_cluster(manifest, cluster)
+    local_dir = manifest.sync.local_dir if manifest.sync else None
+    _resolve_endpoints(cluster, manifest, _canonical_workspace(workspace, local_dir, manifest_path))
     if manifest.preflight is not None:
         if manifest.preflight.timeout_s <= 0:
             raise ValidationError("The preflight timeout must be positive.")
-        for host in cluster.hosts.values():
-            _preflight_command(manifest, host, manifest.run_id or "validation")
+        for host_id in sorted(_eligible_host_ids(cluster, manifest)):
+            _preflight_command(manifest, cluster.hosts[host_id], manifest.run_id or "validation")
     return cluster, manifest, warnings
+
+
+def _dispatch_snapshot(run_dir, entry):
+    summary = dispatch_view.read_object(run_dir / "summary.json")
+    state = next((value for name in _STATE_FILES
+                  if (value := dispatch_view.read_object(run_dir / name))), {})
+    tasks = dispatch_view.object_fields(state.get("tasks", summary.get("tasks")))
+    if "task_counts" not in summary and tasks:
+        counts = Counter(task["state"] for task in tasks.values()
+                         if isinstance(task, dict) and isinstance(task.get("state"), str))
+        summary.update(task_counts=dict(counts), terminal=not (counts.keys() - TERMINAL_TASK_STATES))
+    if "active_tasks" not in summary and tasks:
+        manifest = _run_settings(run_dir, "manifest.json") or _run_settings(run_dir, "manifest.snapshot.json")
+        active, failures = dispatch_view.task_details(tasks, manifest.get("tasks") or [])
+        summary.update(active_tasks=active, recent_failures=failures)
+    snapshot = dispatch_view.run_details(run_dir, {**state, **entry}, summary)
+    pid = _pid(run_dir)
+    metadata = _controller_metadata(run_dir)
+    start = metadata.get("process_start")
+    snapshot["controller_alive"] = bool(
+        pid is not None and metadata.get("pid") == pid and start and _alive(pid)
+        and _process_start(pid) == start and _controller_alive(run_dir, pid)
+    )
+    return snapshot
 
 
 def _validation_receipt(cluster, manifest, warnings):
@@ -416,7 +622,11 @@ def _poll_interval(value: float) -> None:
         raise ValidationError("The poll interval must be finite and positive.")
 
 
-def _error(result) -> str:
+def _error(result, *, host: HostConfig | None = None) -> str:
+    if host is not None:
+        diagnostic = host_key_diagnostic(host, result.stderr, result.error)
+        if diagnostic:
+            return diagnostic
     return redact_secrets((result.error or result.stderr or f"Exit status {result.exit_code}")[:2048])
 
 
@@ -482,6 +692,7 @@ class RemoteController:
         self.sleeper = time.sleep if sleeper is None else sleeper
         self.probe_fn = probe_host if probe_fn is None else probe_fn
         self._interrupted = False
+        self._ticking = set()
 
     @property
     def transport(self) -> SshTransport:
@@ -501,9 +712,13 @@ class RemoteController:
                 self._run_transports[run_path] = SshTransport(socket_dir=socket_dir)
             return self._run_transports[run_path]
 
-    def _backend(self, run_dir, host):
+    def _backend(self, run_dir, host, *, workspace=None):
+        if host.backend == "ssh_host" and host.ssh_target == "auto":
+            host = resolve_ssh_endpoint(host, workspace)
         transport = self._transport_for(run_dir) if host.backend == "ssh_host" else None
-        return backend_for_host(host, transport, probe_fn=self.probe_fn)
+        if host.backend == "batch_cli" and workspace is None:
+            workspace = _controller_metadata(run_dir).get("workspace_dir") if run_dir else Path.cwd()
+        return backend_for_host(host, transport, probe_fn=self.probe_fn, workspace_dir=workspace)
 
     def validate(self, cluster_path: Path, manifest_path: Path) -> dict[str, Any]:
         return _validation_receipt(*_configuration(cluster_path, manifest_path))
@@ -518,13 +733,14 @@ class RemoteController:
         }
         result["execution_order"] = _task_order(manifest)
         if live_probe:
-            snapshots = self._probe(cluster, {host_id: [] for host_id in cluster.hosts})
+            snapshots = self._probe(cluster, {host_id: [] for host_id in _eligible_host_ids(cluster, manifest)})
             result["host_gpu_summary"] = {snapshot.host_id: snapshot.to_dict() for snapshot in snapshots}
         return result
 
     def _probe(self, cluster, attempts, *, run_dir=None, marker_checks=None) -> list[HostProbeSnapshot]:
         if not attempts:
             return []
+        siblings = _sibling_leases(run_dir)
         accepts_checks = False
         if marker_checks is not None:
             try:
@@ -533,13 +749,33 @@ class RemoteController:
                 pass
             else:
                 accepts_checks = True
+
         def observe(host_id, active):
             backend = self._backend(run_dir, cluster.hosts[host_id])
             checks = (
                 {"marker_checks": marker_checks.get(host_id, ())}
                 if marker_checks is not None and (accepts_checks or backend.capabilities.supports_marker_checks) else {}
             )
-            return backend.probe(active, **checks)
+            entries = siblings.get(host_id, ())
+            if backend.kind == "batch_cli":
+                jobs = {entry["external_job_id"] for entry in active if entry.get("external_job_id")}
+                jobs.update(job for entry in entries for job in entry["external_job_ids"])
+                return backend.probe(active, all_managed_job_ids=sorted(jobs), **checks)
+            pgids = sorted({pgid for entry in entries for pgid in entry["managed_pgids"]})
+            leased_gpus = sorted({gpu for entry in entries for gpu in entry["gpu_ids"]})
+            if pgids:
+                gpu_pgids = {gpu: sorted({pgid for entry in entries if gpu in entry["gpu_ids"]
+                                          for pgid in entry["managed_pgids"]}) for gpu in leased_gpus}
+                for key, value in (("managed_pgids", pgids), ("sibling_gpu_pgids", gpu_pgids)):
+                    try:
+                        inspect.signature(self.probe_fn).bind(None, None, [], **{key: value})
+                    except (TypeError, ValueError):
+                        pass
+                    else:
+                        checks[key] = value
+            snapshot = backend.probe(active, **checks)
+            snapshot.sibling_gpu_ids = leased_gpus
+            return snapshot
 
         with ThreadPoolExecutor(max_workers=min(16, len(attempts))) as pool:
             futures = [pool.submit(observe, host_id, active) for host_id, active in sorted(attempts.items())]
@@ -555,9 +791,13 @@ class RemoteController:
         if pulled is not None:
             pulled_tasks.update(pulled)
         observed = previous.get("host_gpu_summary", {})
+        now = self.clock()
+        manifest = _run_settings(run_dir, "manifest.json") or _run_settings(run_dir, "manifest.snapshot.json")
+        active, failures = dispatch_view.task_details(summary["tasks"], manifest.get("tasks") or [])
         for snapshot in probes:
             host = observed.setdefault(snapshot.host_id, {})
             host["ok"] = snapshot.ok
+            host["last_attempt_at"] = now
             for key in ("error", "warning"):
                 value = getattr(snapshot, key)
                 if value:
@@ -565,7 +805,9 @@ class RemoteController:
                 else:
                     host.pop(key, None)
             if snapshot.ok:
+                host["probed_at"] = now
                 host["disk_free_gb"] = snapshot.disk_free_gb
+                host["cluster_capacity"] = snapshot.cluster_capacity
         probed_hosts = {snapshot.host_id for snapshot in probes}
         hosts = {}
         for host_id, runtime in state.hosts.items():
@@ -573,21 +815,49 @@ class RemoteController:
                       for gpu in attempt.gpu_ids}
             hosts[host_id] = {
                 **observed.get(host_id, {}), "state": runtime.state, "preflight_ok": runtime.preflight_ok,
+                "backend": cluster.hosts[host_id].backend, "accelerator": cluster.hosts[host_id].accelerator,
                 "draining_for": runtime.draining_for, "mount_error": runtime.mount_error,
                 "gpus": [gpu.to_dict() for gpu in runtime.gpus], "leased_gpu_ids": sorted(leased),
+                "sibling_gpu_ids": runtime.sibling_gpu_ids,
                 "free_gpu_ids": (
-                    compute_free_gpus(cluster.hosts[host_id], runtime, leased, self.clock())
+                    compute_free_gpus(cluster.hosts[host_id], runtime, leased, now)
                     if runtime.state == "ready" and not runtime.consecutive_probe_failures else []
                 ),
             }
+            host = hosts[host_id]
+            host.setdefault("probed_at", None)
+            host.setdefault("last_attempt_at", None)
+            if host["backend"] == "batch_cli":
+                physical_leases, _ = dispatch_view.managed_batch_load(task for task in active if task["host"] == host_id)
+                host.update(dispatch_view.batch_capacity(host.get("cluster_capacity"), physical_leases))
+            else:
+                known = bool(runtime.gpus) or host["probed_at"] is not None
+                free = host["free_gpu_ids"]
+                host.update(
+                    total_gpus=len(runtime.gpus) if known else None,
+                    free_gpus=len(free) if known else None,
+                    leased_gpus=len(leased) if known else None,
+                    external_busy_gpus=len({gpu.index for gpu in runtime.gpus} - set(free) - leased) if known else None,
+                )
             if runtime.preflight_error:
                 hosts[host_id]["error"] = runtime.preflight_error
             elif host_id not in probed_hosts and observed.get(host_id, {}).get("preflight_ok") is False:
                 hosts[host_id].pop("error", None)
         pid = _pid(run_dir)
-        summary.update(updated_at=self.clock(), controller_pid=pid, controller_alive=_controller_alive(run_dir, pid),
-                       pulled_tasks=pulled_tasks, host_gpu_summary=hosts, run_dir=str(run_dir))
+        for task in summary["tasks"].values():
+            for attempt in task["attempts"]:
+                attempt["last_log_line"] = dispatch_view.safe_text(attempt["last_log_line"])
+        workspace = state.workspace_root or _canonical_workspace(
+            local_dir=dispatch_view.object_fields(manifest.get("sync")).get("local_dir"),
+            manifest_path=state.manifest_path, cwd=_controller_metadata(run_dir).get("workspace_dir"),
+        )
+        summary.update(updated_at=now, controller_pid=pid, controller_alive=_controller_alive(run_dir, pid),
+                       pulled_tasks=pulled_tasks, host_gpu_summary=hosts, run_dir=str(run_dir),
+                       workspace_root=str(workspace), queue_name=state.queue_name, keep_alive_s=state.keep_alive_s,
+                       active_tasks=active, recent_failures=failures)
         _write_json(run_dir / "summary.json", summary)
+        lease_pid = pid if summary["controller_alive"] else (os.getpid() if run_dir in self._ticking else None)
+        _update_dispatch_leases(run_dir, state, lease_pid)
         _update_dispatch_registry(run_dir, summary)
         return summary
 
@@ -596,24 +866,34 @@ class RemoteController:
         _append_events(run_dir, events)
         return self._summary(run_dir, cluster, state, probes=probes)
 
-    def _prepare_run(self, run_dir, cluster_path, manifest_path, sync):
-        cluster, manifest, _ = _configuration(cluster_path, manifest_path)
+    def _prepare_run(self, run_dir, cluster_path, manifest_path, sync, *, workspace=None):
+        cluster, manifest, _ = _configuration(cluster_path, manifest_path, workspace)
+        local_dir = self._sync_source(manifest, manifest_path) if sync else None
+        directory = ensure_private_dir(Path(run_dir).expanduser().absolute())
+        return directory, cluster, manifest, local_dir
+
+    @staticmethod
+    def _sync_source(manifest, manifest_path):
         local_dir = None
-        if sync and manifest.sync is not None:
+        if manifest.sync is not None and manifest.sync.local_dir:
             local_dir = Path(manifest.sync.local_dir).expanduser()
             if not local_dir.is_absolute():
                 local_dir = Path(manifest_path).expanduser().absolute().parent / local_dir
             if not local_dir.is_dir():
                 raise ValidationError(f"Synchronization source is not a directory: {local_dir}")
-        directory = ensure_private_dir(Path(run_dir).expanduser().absolute())
-        return directory, cluster, manifest, local_dir
+        return local_dir
 
-    def _prepare_host(self, run_dir, host, manifest, run_id, runtime, local_dir, skip_preflight):
-        backend = self._backend(run_dir, host)
-        error = None
+    def _prepare_host(self, run_dir, host, manifest, run_id, runtime, local_dir, skip_preflight, *,
+                      synced_groups, workspace=None, endpoint_error=None):
+        error = endpoint_error
+        group = host.shared_storage_group if manifest.sync is not None and manifest.sync.mode == "auto" else None
         try:
-            if local_dir is not None:
+            if error is None:
+                backend = self._backend(run_dir, host, workspace=workspace)
+            if error is None and local_dir is not None and (group is None or group not in synced_groups):
                 remote_dir = host.vars.get(manifest.sync.remote_var)
+                if manifest.sync.remote_var == "submit_workspace" and not remote_dir:
+                    remote_dir = f"{host.work_root.rstrip('/')}/{run_id}/workspace"
                 if not remote_dir or not remote_dir.startswith("/") or ".." in Path(remote_dir).parts:
                     error = f"Invalid synchronization destination variable {manifest.sync.remote_var!r}"
                 else:
@@ -621,7 +901,9 @@ class RemoteController:
                         local_dir=local_dir, remote_dir=remote_dir, excludes=manifest.sync.excludes,
                     )
                     if not result.ok:
-                        error = _error(result)
+                        error = _error(result, host=host)
+                    elif group:
+                        synced_groups.add(group)
             if error is None:
                 if manifest.preflight is not None and not skip_preflight:
                     result = backend.preflight(_preflight_command(manifest, host, run_id),
@@ -631,9 +913,9 @@ class RemoteController:
                 else:
                     result = None
                 if result is not None and not result.ok:
-                    error = _error(result)
+                    error = _error(result, host=host)
         except (OSError, ValueError, RuntimeError) as exc:
-            error = redact_secrets(str(exc))
+            error = host_key_diagnostic(host, str(exc)) or redact_secrets(str(exc))
 
         now = self.clock()
         failed_before = runtime.state == "preflight_failed"
@@ -654,59 +936,95 @@ class RemoteController:
 
     def _retry_preflight(self, run_dir, cluster, manifest, state, *, force=False, host_id=None):
         now = self.clock()
+        settings = _run_settings(run_dir, "preflight.json")
+        eligible = _eligible_host_ids(cluster, manifest, state)
+        prepared = set(settings.get("prepared_host_ids", eligible))
         due = [
             (cluster.hosts[hid], runtime) for hid, runtime in state.hosts.items()
-            if runtime.state == "preflight_failed"
-            and (cluster.hosts[hid].backend != "batch_cli" or cluster.hosts[hid].backend_config.get("adapter_argv"))
+            if hid in eligible and (hid not in prepared or (
+                runtime.state == "preflight_failed"
+                and (cluster.hosts[hid].backend != "batch_cli" or cluster.hosts[hid].backend_config.get("adapter_argv"))
+            ))
             and (host_id is None or hid == host_id)
             and (force or runtime.next_preflight_at is None or now >= runtime.next_preflight_at)
         ]
         if not due:
             return []
-        try:
-            settings = _read_json(run_dir / "preflight.json")
-        except FileNotFoundError:
-            settings = {}
         local_dir = Path(settings["local_dir"]) if settings.get("local_dir") else None
+        workspace = _workspace_for_run(run_dir, state)
+        groups = set(settings.get("synced_groups", ()))
         events = []
+        changed = False
         for host, runtime in due:
-            events.extend(self._prepare_host(run_dir, host, manifest, state.run_id, runtime,
-                                             local_dir, settings.get("skip_preflight", False)))
+            try:
+                resolved = resolve_ssh_endpoint(host, workspace)
+            except ValidationError as exc:
+                resolved, error = host, str(exc)
+            else:
+                error = None
+                if resolved != host:
+                    cluster.hosts[host.id] = resolved
+                    changed = True
+            events.extend(self._prepare_host(
+                run_dir, resolved, manifest, state.run_id, runtime, local_dir,
+                settings.get("skip_preflight", False), synced_groups=groups, workspace=workspace, endpoint_error=error,
+            ))
+            if host.id not in prepared and runtime.preflight_ok:
+                events.append(SchedulerEvent(now, "host_preflight_ready", host_id=host.id))
+            prepared.add(host.id)
+        settings.update(prepared_host_ids=sorted(prepared), synced_groups=sorted(groups))
+        _write_json(run_dir / "preflight.json", settings)
+        if changed:
+            _write_cluster(run_dir, cluster)
         return events
 
-    def _initialize(self, run_dir, cluster, manifest, cluster_path, manifest_path, local_dir, skip_preflight):
+    def _initialize(self, run_dir, cluster, manifest, cluster_path, manifest_path, local_dir, skip_preflight, *,
+                    workspace=None, queue_name=None, keep_alive_s=0, adopted=None):
         with _locked(run_dir):
             if _controller_alive(run_dir, _pid(run_dir)):
                 raise ValidationError("A controller is already running.")
             if any((run_dir / name).exists() for name in _STATE_FILES):
                 raise ValidationError(f"Run already initialized at {run_dir}. Use --resume.")
         now = self.clock()
-        state = init_run_state(cluster, manifest, cluster_path=str(cluster_path),
-                               manifest_path=str(manifest_path), now=now)
+        state = init_run_state(cluster, manifest, cluster_path=str(Path(cluster_path).expanduser().resolve()),
+                               manifest_path=str(Path(manifest_path).expanduser().resolve()), now=now)
+        workspace = _canonical_workspace(workspace, manifest.sync.local_dir if manifest.sync else None, manifest_path)
+        state.workspace_root = str(workspace)
+        state.queue_name = queue_name
+        state.keep_alive_s = keep_alive_s
         events = [SchedulerEvent(now, "run_initialized")]
-        for host_id, host in sorted(cluster.hosts.items()):
-            events.extend(self._prepare_host(run_dir, host, manifest, state.run_id, state.hosts[host_id],
-                                             local_dir, skip_preflight))
+        eligible = _eligible_host_ids(cluster, manifest)
+        groups = set()
+        if adopted is not None:
+            events.append(self._register_adoption(cluster, manifest, state, *adopted))
+        else:
+            for host_id in sorted(eligible):
+                events.extend(self._prepare_host(
+                    run_dir, cluster.hosts[host_id], manifest, state.run_id, state.hosts[host_id],
+                    local_dir, skip_preflight, synced_groups=groups, workspace=workspace,
+                ))
         events.extend(advance_dag_states(state, {task.id: task for task in manifest.tasks}, self.clock()))
         with _locked(run_dir):
             (run_dir / "stop.flag").unlink(missing_ok=True)
             (run_dir / "controller.pid").unlink(missing_ok=True)
-            _write_json(run_dir / "controller.meta.json", _run_ownership(local_dir))
+            _write_json(run_dir / "controller.meta.json", _run_ownership(workspace))
             _write_cluster(run_dir, cluster)
             _write_json(run_dir / "preflight.json", {
                 "local_dir": str(local_dir) if local_dir is not None else None, "skip_preflight": skip_preflight,
+                "prepared_host_ids": sorted(eligible), "synced_groups": sorted(groups),
             })
             _write_manifest(run_dir, manifest)
             return self._persist(run_dir, cluster, state, events)
 
     def initialize_run(
         self, run_dir: Path, cluster_path: Path, manifest_path: Path, *,
-        sync: bool = False, skip_preflight: bool = False,
+        sync: bool = False, skip_preflight: bool = False, workspace=None,
     ) -> dict[str, Any]:
-        run_dir, cluster, manifest, local_dir = self._prepare_run(run_dir, cluster_path, manifest_path, sync)
+        run_dir, cluster, manifest, local_dir = self._prepare_run(
+            run_dir, cluster_path, manifest_path, sync, workspace=workspace)
         with _locked(run_dir, "dispatch.lock"):
             return self._initialize(run_dir, cluster, manifest, cluster_path, manifest_path, local_dir,
-                                    skip_preflight)
+                                    skip_preflight, workspace=workspace)
 
     def _kill(self, run_dir, cluster, actions):
         events, failed = [], set()
@@ -816,6 +1134,7 @@ class RemoteController:
                     recovered.append(SchedulerEvent(now, "relay_interrupted", task_id))
             if recovered:
                 self._persist(run_dir, cluster, state, recovered)
+            eligible = _eligible_host_ids(cluster, manifest, state)
             requests = {
                 host_id: [
                     {"task_id": task_id, "attempt": attempt.attempt, "pgid": attempt.pgid,
@@ -825,7 +1144,7 @@ class RemoteController:
                     for task_id, _, attempt in _attempts_on(state, host_id)
                 ]
                 for host_id, runtime in state.hosts.items()
-                if runtime.preflight_ok
+                if host_id in eligible and runtime.preflight_ok
                 and (force_probe or runtime.next_probe_at <= now)
             }
             marker_checks = {}
@@ -1068,19 +1387,38 @@ class RemoteController:
         with _locked(run_dir, "dispatch.lock"):
             return self._tick_receipt(run_dir, force_probe, sync_pulls, pull_executor)
 
-    def _tick_receipt(self, run_dir, force_probe, sync_pulls, pull_executor, *, retry_preflight_now=False):
-        receipt, pulls = self._run_tick(
-            run_dir, force_probe=force_probe, retry_preflight_now=retry_preflight_now,
-        )
-        receipt["pulled"] = []
-        for action in pulls:
-            if not action.mirror_root and not action.pull_to_local:
-                continue
-            if sync_pulls or pull_executor is None:
-                receipt["pulled"].append(self._pull_action(run_dir, receipt["run_id"], action))
-            else:
-                pull_executor.submit(self._pull_action, run_dir, receipt["run_id"], action)
-        return {**receipt, "host_gpu_summary": self.status(run_dir)["host_gpu_summary"]}
+    def _tick_receipt(self, run_dir, force_probe, sync_pulls, pull_executor, *, retry_preflight_now=False,
+                      retain_leases=False):
+        with _locked(run_dir):
+            cluster, manifest, state = _load_run(run_dir)
+            eligible = _eligible_host_ids(cluster, manifest, state)
+        directory = ensure_private_dir(plugin_data_dir())
+        self._ticking.add(run_dir)
+        completed = False
+        try:
+            with ExitStack() as stack:
+                # A sibling must see the PGID published by launch before it probes the same host.
+                for host_id in sorted(eligible):
+                    lock_id = hashlib.sha256(host_id.encode()).hexdigest()
+                    stack.enter_context(_locked(directory, f"dispatch-host-{lock_id}.lock"))
+                receipt, pulls = self._run_tick(
+                    run_dir, force_probe=force_probe, retry_preflight_now=retry_preflight_now,
+                )
+            receipt["pulled"] = []
+            for action in pulls:
+                if not action.mirror_root and not action.pull_to_local:
+                    continue
+                if sync_pulls or pull_executor is None:
+                    receipt["pulled"].append(self._pull_action(run_dir, receipt["run_id"], action))
+                else:
+                    pull_executor.submit(self._pull_action, run_dir, receipt["run_id"], action)
+            result = {**receipt, "host_gpu_summary": self.status(run_dir)["host_gpu_summary"]}
+            completed = True
+            return result
+        finally:
+            self._ticking.discard(run_dir)
+            if (not retain_leases or not completed) and not _controller_alive(run_dir, _pid(run_dir)):
+                _update_dispatch_leases(run_dir, state, None)
 
     def _stage_transfer(self, run_dir, backend, run_id, action, dest):
         directory = run_dir.resolve()
@@ -1288,29 +1626,134 @@ class RemoteController:
                     "controller_alive": alive, "exit_code": code}
 
     def host_set(self, run_dir: Path, host_id: str, *, ssh_target: str,
-                 ssh_port: int | None = None) -> dict[str, Any]:
+                 ssh_port: int | None = None, persist: bool = False, cluster: str | None = None) -> dict[str, Any]:
         directory = _existing_run(run_dir)
         with _locked(directory, "dispatch.lock"), _locked(directory):
-            cluster, _, state = _load_run(directory)
-            host = cluster.hosts.get(host_id)
+            inventory, _, state = _load_run(directory)
+            host = inventory.hosts.get(host_id)
             if host is None:
                 raise ValidationError(f"Unknown host: {host_id}")
-            backend = self._backend(directory, host)
-            if not backend.capabilities.supports_ssh_target:
-                raise ValidationError(f"Host {host_id!r} does not use SSH.")
-            updated = replace(host, ssh_target=ssh_target, ssh_port=host.ssh_port if ssh_port is None else ssh_port)
-            backend.close()
-            cluster.hosts[host_id] = updated
-            _write_cluster(directory, cluster)
+            if not VALID_SSH_TARGET_RE.fullmatch(ssh_target) or ssh_target.startswith("-"):
+                raise ValidationError(f"Invalid SSH target: {ssh_target!r}")
+            if host.backend == "batch_cli":
+                if ssh_target == "auto":
+                    raise ValidationError("A batch gateway requires a concrete SSH target")
+                config = host.backend_config.get("config", {})
+                port = config.get("gateway_ssh_port", 22) if ssh_port is None else ssh_port
+                if type(port) is not int or not 1 <= port <= 65535:
+                    raise ValidationError("Gateway SSH port must be between 1 and 65535")
+                endpoint = {"gateway_ssh_target": ssh_target, "gateway_ssh_port": port}
+                updated = replace(host, backend_config={**host.backend_config, "config": {**config, **endpoint}})
+            else:
+                port = host.ssh_port if ssh_port is None else ssh_port
+                updated = replace(host, ssh_target=ssh_target, ssh_port=port, raw_ssh_target=None)
+                updated = resolve_ssh_endpoint(updated, _workspace_for_run(directory, state))
+                if host.ssh_target != "auto":
+                    self._backend(directory, host).close()
+            path = None
+            if persist:
+                source_path = cluster if cluster is not None else state.cluster_path
+                if cluster is None:
+                    source_path = _workspace_for_run(directory, state) / Path(source_path).expanduser()
+                path = resolve_cluster_path(source_path).resolve()
+                with _locked(path.parent, f".{path.name}.lock"):
+                    source = load_cluster_config(path)
+                    original = source.hosts.get(host_id)
+                    if original is None or original.backend != host.backend:
+                        raise ValidationError(f"Host {host_id!r} has no matching backend in {path}")
+                    data = _read_json(path)
+                    entry = data["hosts"][host_id]
+                    if host.backend == "batch_cli":
+                        entry.setdefault("backend_config", {}).setdefault("config", {}).update(endpoint)
+                    else:
+                        entry.update(ssh_target=ssh_target, ssh_port=updated.ssh_port)
+                        entry.pop("raw_ssh_target", None)
+                    _write_json(path, data)
+            inventory.hosts[host_id] = updated
+            _write_cluster(directory, inventory)
             now = self.clock()
             runtime = state.hosts[host_id]
             if runtime.state == "preflight_failed":
                 runtime.next_preflight_at = now
             runtime.next_probe_at = now
-            details = {"ssh_target": updated.ssh_target, "ssh_port": updated.ssh_port}
-            self._persist(directory, cluster, state, [SchedulerEvent(now, "host_updated", host_id=host_id,
-                                                                    details=details)])
+            details = {"ssh_target": ssh_target if host.backend == "batch_cli" else updated.ssh_target,
+                       "ssh_port": port if host.backend == "batch_cli" else updated.ssh_port}
+            if path is not None:
+                details["cluster_path"] = str(path)
+            self._persist(directory, inventory, state, [SchedulerEvent(now, "host_updated", host_id=host_id,
+                                                                      details=details)])
             return {"ok": True, "action": "host_set", "host_id": host_id, **details}
+
+    def ps(self, *, all_runs=False):
+        cutoff = self.clock() - 86400
+        runs = [_dispatch_snapshot(path, entry)
+                for path, entry in dispatch_view.registry_entries(plugin_data_dir())]
+        runs = [run for run in runs if all_runs or not run["terminal"] or run["updated_at"] >= cutoff]
+        runs.sort(key=lambda run: (run["terminal"], -run["updated_at"], run["run_id"], run["run_dir"]))
+        return {"runs": runs}
+
+    def overview(self, *, cluster=None, workspace=None):
+        inventory = load_cluster_config(resolve_cluster_path(cluster))
+        workspace = _canonical_workspace(workspace)
+        leases = _live_dispatch_leases(plugin_data_dir() / "dispatch_leases.json")
+        runs = [run for run in self.ps()["runs"] if not run["terminal"]]
+        tasks_by_host = {}
+        for run in runs:
+            for task in run["active_tasks"]:
+                tasks_by_host.setdefault(task["host"], []).append(dict(task, run_dir=run["run_dir"]))
+
+        def observe(host_id, host):
+            entries = dispatch_view.lease_details({host_id: leases.get(host_id)})
+            records = entries.get(redact_secrets(host_id), {}).values()
+            gpu_ids = {gpu for entry in records for gpu in entry["gpu_ids"]}
+            pgids = {pid for entry in records for pid in entry["managed_pgids"]}
+            jobs = {job for entry in records for job in entry["external_job_ids"]}
+            tasks = tasks_by_host.get(host_id, ())
+            confirmed = [task for task in tasks if task["state"] in ("running", "submitting")]
+            jobs.update(task["external_job_id"] for task in confirmed if task["external_job_id"])
+            is_batch = host.backend == "batch_cli"
+            leased, _ = dispatch_view.managed_batch_load(confirmed) if is_batch else (len(gpu_ids), None)
+            now = self.clock()
+            result = dict(host_id=host_id, backend=host.backend, accelerator=host.accelerator,
+                          reachable=False, free_gpus=None, free_pods=None, leased_gpus=leased,
+                          active_managed_jobs=(len(jobs) + sum(not task["external_job_id"] for task in confirmed)
+                                               if is_batch else max(len(pgids), len(tasks))),
+                          disk_free_gb=None, warning=None, error=None, total_gpus=None, total_pods=None,
+                          pod_gpu=None, node_gpu_histogram=None, external_busy_gpus=None,
+                          probed_at=None, last_attempt_at=now)
+            try:
+                backend = self._backend(None, host, workspace=workspace)
+                checks = ({"all_managed_job_ids": sorted(job for job in jobs if "[REDACTED]" not in job)}
+                          if host.backend == "batch_cli" else {})
+                if host.backend == "ssh_host" and pgids:
+                    checks["managed_pgids"] = sorted(pgids)
+                    checks["sibling_gpu_pgids"] = {
+                        gpu: sorted({pid for entry in records
+                                     if gpu in entry["gpu_ids"] for pid in entry["managed_pgids"]})
+                        for gpu in gpu_ids
+                    }
+                snapshot = backend.probe([], timeout_s=10.0, **checks)
+                result.update(reachable=snapshot.ok, disk_free_gb=dispatch_view.number(snapshot.disk_free_gb),
+                              warning=dispatch_view.safe_text(snapshot.warning),
+                              error=dispatch_view.safe_text(snapshot.error))
+                if snapshot.ok:
+                    result["probed_at"] = now
+                    if is_batch:
+                        capacity = dispatch_view.batch_capacity(snapshot.cluster_capacity, leased)
+                        capacity.pop("active_managed_jobs")
+                        result.update(capacity)
+                    else:
+                        free = compute_free_gpus(host, HostRuntime(gpus=snapshot.gpus), gpu_ids, now)
+                        result.update(total_gpus=len(snapshot.gpus), free_gpus=len(free),
+                                      external_busy_gpus=len({gpu.index for gpu in snapshot.gpus} - set(free) - gpu_ids))
+            except (OSError, ValueError, RuntimeError, TypeError, subprocess.SubprocessError) as exc:
+                result["error"] = dispatch_view.safe_text(str(exc))
+            return _redact(result)
+
+        with ThreadPoolExecutor(max_workers=min(16, max(1, len(inventory.hosts)))) as pool:
+            futures = [pool.submit(observe, host_id, host) for host_id, host in sorted(inventory.hosts.items())]
+            hosts = [future.result() for future in futures]
+        return {"hosts": hosts, "runs": runs}
 
     def status(self, run_dir: Path, *, refresh: bool = False) -> dict[str, Any]:
         run_dir = _existing_run(run_dir)
@@ -1348,7 +1791,8 @@ class RemoteController:
             nonlocal lease_fd
             try:
                 for host in cluster.hosts.values():
-                    self._backend(run_dir, host).close()
+                    if host.backend != "ssh_host" or host.ssh_target != "auto":
+                        self._backend(run_dir, host).close()
             finally:
                 try:
                     if _pid(run_dir) == pid:
@@ -1366,10 +1810,13 @@ class RemoteController:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 previous[sig] = signal.signal(sig, on_signal)
             with _locked(run_dir, "dispatch.lock"), _locked(run_dir):
-                cluster, _, state = _load_run(run_dir)
+                cluster, manifest, state = _load_run(run_dir)
                 owner = _pid(run_dir)
                 if _controller_alive(run_dir, owner) and not (detached and owner in (pid, os.getppid())):
                     raise ValidationError("A controller is already running.")
+                if not detached:
+                    _resolve_endpoints(cluster, manifest, _workspace_for_run(run_dir, state), state)
+                    _write_cluster(run_dir, cluster)
                 fd = os.open(run_dir / "controller.lock", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
                 try:
                     os.fchmod(fd, 0o600)
@@ -1386,6 +1833,7 @@ class RemoteController:
                 _write_controller_owner(run_dir, pid, lock_backed=True)
                 self._summary(run_dir, cluster, state)
             ticks = 0
+            idle_since = None
 
             def can_continue():
                 return not stopping() and (max_ticks is None or ticks < max_ticks)
@@ -1393,6 +1841,8 @@ class RemoteController:
             while True:
                 with ThreadPoolExecutor(max_workers=4) as pool:
                     terminal = is_run_terminal(state)
+                    if not terminal:
+                        idle_since = None
                     while not terminal and can_continue():
                         terminal = self.run_tick(run_dir, sync_pulls=False, pull_executor=pool)["terminal"]
                         ticks += 1
@@ -1408,8 +1858,21 @@ class RemoteController:
                     cluster, _, state = _load_run(run_dir)
                     if can_continue() and not is_run_terminal(state):
                         continue
-                    release_controller(cluster, state)
-                    break
+                    if can_continue() and state.keep_alive_s:
+                        now = self.clock()
+                        if idle_since is None:
+                            idle_since = now
+                        remaining = idle_since + state.keep_alive_s - now
+                        if remaining > 0:
+                            idle_sleep = min(remaining, poll_interval_s, 0.5)
+                        else:
+                            idle_sleep = None
+                    else:
+                        idle_sleep = None
+                    if idle_sleep is None:
+                        release_controller(cluster, state)
+                        break
+                self.sleeper(idle_sleep)
         finally:
             try:
                 if lease_fd is not None:
@@ -1429,13 +1892,14 @@ class RemoteController:
     def start_detached(
         self, run_dir: Path, cluster_path: Path | None, manifest_path: Path | None, *,
         poll_interval_s: float = 20.0, caffeinate: bool = False, sync: bool = False,
-        resume: bool = False,
+        resume: bool = False, workspace=None,
     ) -> dict[str, Any]:
         return self._start(run_dir, cluster_path, manifest_path, poll_interval_s=poll_interval_s,
-                           caffeinate=caffeinate, sync=sync, resume=resume, skip_preflight=False)
+                           caffeinate=caffeinate, sync=sync, resume=resume, skip_preflight=False,
+                           workspace=workspace)
 
     def _start(self, run_dir, cluster_path, manifest_path, *, poll_interval_s, caffeinate,
-               sync, resume, skip_preflight):
+               sync, resume, skip_preflight, workspace=None):
         _poll_interval(poll_interval_s)
         if resume:
             run_dir = _existing_run(run_dir)
@@ -1443,21 +1907,24 @@ class RemoteController:
             if manifest_path is None:
                 raise ValidationError("--manifest is required for a fresh start.")
             cluster_path = cluster_path if cluster_path is not None else resolve_cluster_path(None)
-            run_dir, cluster, manifest, local_dir = self._prepare_run(run_dir, cluster_path, manifest_path, sync)
+            run_dir, cluster, manifest, local_dir = self._prepare_run(
+                run_dir, cluster_path, manifest_path, sync, workspace=workspace)
         with _locked(run_dir, "dispatch.lock"):
             if resume:
                 with _locked(run_dir):
                     if _controller_alive(run_dir, _pid(run_dir)):
                         raise ValidationError("A controller is already running.")
-                    cluster, _, _ = _load_run(run_dir)
+                    cluster, manifest, state = _load_run(run_dir)
+                    _resolve_endpoints(cluster, manifest, _workspace_for_run(run_dir, state), state)
+                    _write_cluster(run_dir, cluster)
                     (run_dir / "stop.flag").unlink(missing_ok=True)
                     (run_dir / "controller.pid").unlink(missing_ok=True)
             else:
                 self._initialize(run_dir, cluster, manifest, cluster_path, manifest_path,
-                                 local_dir, skip_preflight)
+                                 local_dir, skip_preflight, workspace=workspace)
             _write_json(run_dir / "controller.json",
                         {"poll_interval_s": float(poll_interval_s), "caffeinate": bool(caffeinate)})
-            tick = self._tick_receipt(run_dir, True, True, None, retry_preflight_now=resume)
+            tick = self._tick_receipt(run_dir, True, True, None, retry_preflight_now=resume, retain_leases=True)
             hosts = tick["host_gpu_summary"]
             with _locked(run_dir):
                 state = _load_state(run_dir)
@@ -1473,13 +1940,19 @@ class RemoteController:
                 errors = [f"{host_id}: {host['error']}" for host_id, host in hosts.items() if host.get("error")]
                 return {**tick, **({"error": "; ".join(errors)} if errors else {}), "ok": False, "exit_code": 6,
                         "run_dir": str(run_dir), "controller_pid": pid}
-            if not tick["terminal"]:
+            if not tick["terminal"] or state.keep_alive_s:
                 with _locked(run_dir):
                     if not (run_dir / "stop.flag").exists():
-                        pid = self._spawn(run_dir, poll_interval_s, caffeinate)
+                        try:
+                            pid = self._spawn(run_dir, poll_interval_s, caffeinate)
+                        except OSError:
+                            _update_dispatch_leases(run_dir, state, None)
+                            raise
                         _write_controller_owner(run_dir, pid, lock_backed=False)
                         cluster, _, state = _load_run(run_dir)
                         self._summary(run_dir, cluster, state)
+            if pid is None:
+                _update_dispatch_leases(run_dir, state, None)
             return {"ok": True, "run_id": tick["run_id"], "run_dir": str(run_dir),
                     "controller_pid": pid, "dispatched": tick["dispatched"],
                     "task_counts": tick["task_counts"], "host_gpu_summary": hosts}
@@ -1501,6 +1974,245 @@ class RemoteController:
             process = subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
                                        stdout=log, stderr=subprocess.STDOUT)
         return process.pid
+
+    def _resume_added_tasks(self, run_dir, cluster, state, *, caffeinate=False):
+        settings = _run_settings(run_dir, "controller.json")
+        interval = settings.get("poll_interval_s", 20.0)
+        if type(interval) not in (float, int) or not 0 < interval <= sys.float_info.max:
+            interval = 20.0
+        try:
+            (run_dir / "stop.flag").unlink(missing_ok=True)
+            pid = self._spawn(run_dir, float(interval), caffeinate or settings.get("caffeinate") is True)
+        except OSError as exc:
+            return {"warning": f"Tasks were added, but the controller could not restart: {exc}"}
+        _write_controller_owner(run_dir, pid, lock_backed=False)
+        return self._summary(run_dir, cluster, state)
+
+    @staticmethod
+    def _register_adoption(cluster, manifest, state, task_id, job_id, now):
+        task = next(task for task in manifest.tasks if task.id == task_id)
+        host = cluster.hosts[task.allowed_hosts[0]]
+        if host.backend != "batch_cli":
+            raise ValidationError("Adopt requires a batch_cli host.")
+        if any(attempt.external_job_id == job_id and attempt.host_id == host.id
+               for runtime in state.tasks.values() for attempt in runtime.attempts):
+            raise ValidationError(f"External job {job_id!r} is already registered on host {host.id!r}.")
+        runtime = state.tasks[task_id]
+        assignment = _new_assignment(task, runtime, host, [], state.run_id)
+        runtime.state = "running"
+        runtime.attempts.append(TaskAttempt(
+            1, host.id, [], assignment.out_dir, assignment.attempt_dir,
+            now, external_job_id=job_id, job_state="running", last_activity_at=now,
+        ))
+        return SchedulerEvent(now, "task_adopted", task_id, host.id, {"external_job_id": job_id})
+
+    def _enqueue_lightweight(self, task, *, queue, run_dir, cluster, workspace, keep_alive_s,
+                             sync=False, caffeinate=False, dry_run=False, job_id=None):
+        if keep_alive_s is not None and (type(keep_alive_s) is not int or keep_alive_s < 0):
+            raise ValidationError("--keep-alive-s must be a nonnegative integer.")
+        ws = _canonical_workspace(workspace)
+        if not ws.is_dir():
+            raise ValidationError(f"Workspace is not a directory: {ws}")
+        if queue is not None and not queue.strip():
+            raise ValidationError("Queue name must be non-empty.")
+        if run_dir is None:
+            if queue is None:
+                stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.clock()))
+                run_dir = plugin_data_dir() / "runs" / f"{stamp}-{_safe_run_component(task.id)}-{secrets.token_hex(2)}"
+            else:
+                run_dir = _queue_directory(ws, queue)
+                if workspace is None and not run_dir.exists():
+                    previous = _queue_directory(Path.cwd().resolve(), queue)
+                    if any((previous / name).is_file() for name in _STATE_FILES):
+                        run_dir = previous
+        run_dir = Path(run_dir).expanduser().absolute()
+        if run_dir.is_symlink():
+            raise ValidationError(f"Run directory is a symlink: {run_dir}")
+        action = "adopt" if job_id is not None else "submit"
+        host_id = task.allowed_hosts[0]
+
+        def configuration():
+            if not any((run_dir / name).is_file() for name in _STATE_FILES):
+                path = resolve_cluster_path(cluster).resolve()
+                inventory = load_cluster_config(path)
+                return inventory, None, None, path, ws
+            inventory, manifest, state = _load_run(run_dir)
+            active_ws = _workspace_for_run(run_dir, state)
+            if queue is not None and state.queue_name not in (None, queue):
+                raise ValidationError(f"Run directory belongs to queue {state.queue_name!r}.")
+            if workspace is not None and active_ws != ws:
+                raise ValidationError(f"Run directory belongs to workspace {active_ws}.")
+            return inventory, manifest, state, Path(state.cluster_path), active_ws
+
+        def task_manifest(inventory, manifest, active_ws):
+            if host_id not in inventory.hosts:
+                raise ValidationError(f"Unknown host: {host_id}")
+            if manifest is None:
+                run_id = run_dir.name if VALID_ID_RE.fullmatch(run_dir.name) else _safe_run_component(run_dir.name)
+                combined = DispatchManifest((task,), run_id=run_id)
+            else:
+                combined = replace(manifest, tasks=(*manifest.tasks, task))
+            if sync:
+                excluded = []
+                for directory in (run_dir, plugin_data_dir().absolute()):
+                    if directory != active_ws and directory.is_relative_to(active_ws):
+                        excluded.append(directory.relative_to(active_ws).as_posix())
+                combined.sync = SyncConfig(str(active_ws), "submit_workspace", excludes=excluded, mode="auto")
+            validate_manifest_against_cluster(combined, inventory)
+            return combined
+
+        if dry_run:
+            with _locked(run_dir) if any((run_dir / name).is_file() for name in _STATE_FILES) else nullcontext():
+                inventory, manifest, state, _, active_ws = configuration()
+                combined = task_manifest(inventory, manifest, active_ws)
+            host = inventory.hosts[host_id]
+            if host.backend != "batch_cli":
+                raise ValidationError("--server-dry-run requires a batch_cli host.")
+            run_id = state.run_id if state is not None else combined.run_id
+            root = f"{host.work_root.rstrip('/')}/{run_id}"
+            assignment = _new_assignment(task, TaskRuntime(), host, [], run_id)
+            options = dict(run_id=run_id, out_dir=assignment.out_dir, attempt_dir=assignment.attempt_dir, gpu_ids=[])
+            dep_dirs = {dep: state.tasks[dep].completed_out_dir for dep in task.depends_on
+                        if state is not None and state.tasks[dep].completed_out_dir is not None}
+            cmd = render_task_command(task, host, dep_out_dirs=dep_dirs,
+                                      inputs_dir=f"{root}/inputs/{task.id}", **options)
+            reply = self._backend(None, host, workspace=active_ws).server_dry_run(
+                task=task, rendered_cmd=cmd, **options,
+            )
+            return _redact({**reply, "action": action, "task_id": task.id, "host_id": host_id,
+                            "server_dry_run": True})
+
+        ensure_private_dir(run_dir)
+        with _locked(run_dir, "dispatch.lock"):
+            with _locked(run_dir):
+                inventory, manifest, state, path, active_ws = configuration()
+                combined = task_manifest(inventory, manifest, active_ws)
+                adopted = (task.id, job_id, self.clock()) if job_id is not None else None
+                if state is None:
+                    _resolve_endpoints(inventory, combined, active_ws)
+                else:
+                    summary = self._append_lightweight(
+                        run_dir, inventory, manifest, combined, state, task, adopted,
+                        queue, active_ws, keep_alive_s, sync,
+                    )
+            if state is None:
+                summary = self._initialize(
+                    run_dir, inventory, combined, path, run_dir / "manifest.json",
+                    active_ws if sync else None, False, workspace=active_ws,
+                    queue_name=queue, keep_alive_s=keep_alive_s or 0, adopted=adopted,
+                )
+            with _locked(run_dir):
+                state = _load_state(run_dir)
+                if not summary["controller_alive"]:
+                    summary.update(self._resume_added_tasks(run_dir, inventory, state, caffeinate=caffeinate))
+        receipt = {"ok": "warning" not in summary, "action": action, "run_id": state.run_id,
+                   "run_dir": str(run_dir), "queue_name": state.queue_name, "task_id": task.id,
+                   "host_id": host_id, "state": state.tasks[task.id].state,
+                   "controller_pid": summary.get("controller_pid")}
+        if job_id is not None:
+            receipt["external_job_id"] = job_id
+        if "warning" in summary:
+            receipt["error"] = summary["warning"]
+        return receipt
+
+    def _append_lightweight(self, run_dir, inventory, manifest, combined, state, task, adopted,
+                            queue, workspace, keep_alive_s, sync):
+        if not _controller_alive(run_dir, _pid(run_dir)):
+            _resolve_endpoints(inventory, combined, workspace, state)
+        state.tasks[task.id] = TaskRuntime()
+        now = self.clock()
+        events = [SchedulerEvent(now, "tasks_added", details={"task_ids": [task.id]})]
+        if adopted is not None:
+            events.append(self._register_adoption(inventory, combined, state, *adopted))
+        if keep_alive_s is not None:
+            state.keep_alive_s = keep_alive_s
+        state.queue_name = state.queue_name or queue
+        state.workspace_root = str(workspace)
+        events.extend(advance_dag_states(state, {spec.id: spec for spec in combined.tasks}, now))
+        if sync:
+            settings = _run_settings(run_dir, "preflight.json")
+            prepared = set(settings.get("prepared_host_ids", _eligible_host_ids(inventory, manifest, state)))
+            settings.update(local_dir=str(workspace), prepared_host_ids=sorted(prepared - set(task.allowed_hosts)))
+            _write_json(run_dir / "preflight.json", settings)
+        _write_cluster(run_dir, inventory)
+        manifests, states = list(_manifest_records(combined)), list(_state_records(state))
+        # Publish the synthetic attempt before the manifest can make an adopted task dispatchable.
+        _write_json_files(run_dir, [*states, *manifests] if adopted is not None else [*manifests, *states])
+        _append_events(run_dir, events)
+        return self._summary(run_dir, inventory, state)
+
+    def submit(self, *, host_id, cmd=None, cmd_file=None, name=None, nodes=None, gpus=None,
+               from_job=None, priority=None, max_minutes=None, image=None, env=(), depends_on=(),
+               done_marker=(), queue=None, keep_alive_s=None, run_dir=None, cluster=None, workspace=None,
+               server_dry_run=False, with_all_mounts=False, sync=False, caffeinate=False):
+        if (cmd is None) == (cmd_file is None):
+            raise ValidationError("Specify either --cmd or --cmd-file.")
+        command = cmd if cmd is not None else Path(cmd_file).expanduser().read_text(encoding="utf-8")
+        if not command.strip():
+            raise ValidationError("Submit command must be non-empty.")
+        if max_minutes is not None and max_minutes < 1:
+            raise ValidationError("--max-minutes must be positive.")
+        task_env = {}
+        for entry in env:
+            key, delimiter, value = entry.partition("=")
+            if not delimiter or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise ValidationError("--env requires KEY=VAL with a valid environment variable name.")
+            task_env[key] = value
+        overrides = {key: value for key, value in (
+            ("from_job", from_job), ("max_minutes", max_minutes), ("image", image),
+            ("envs", task_env or None), ("with_all_mounts", True if with_all_mounts else None),
+        ) if value is not None}
+        explicit = tuple(key for key, value in (
+            ("nodes", nodes), ("gpus", gpus), ("priority", priority), ("timeout_s", max_minutes),
+        ) if value is not None)
+        task = TaskSpec(
+            name if name is not None else f"task-{secrets.token_hex(4)}", command, name=name,
+            allowed_hosts=(host_id,), nodes=1 if nodes is None else nodes, gpus=1 if gpus is None else gpus,
+            priority=0 if priority is None else priority, timeout_s=max_minutes * 60 if max_minutes else None,
+            env=task_env, depends_on=depends_on, done_markers=done_marker, backend_overrides=overrides,
+            explicit_fields=explicit,
+        )
+        return self._enqueue_lightweight(task, queue=queue, run_dir=run_dir, cluster=cluster, workspace=workspace,
+                                         keep_alive_s=keep_alive_s, sync=sync, caffeinate=caffeinate,
+                                         dry_run=server_dry_run)
+
+    def adopt(self, *, host_id, job_id, name=None, nodes=None, gpus=None, queue=None, run_dir=None,
+              cluster=None, workspace=None, keep_alive_s=None):
+        if not job_id.strip():
+            raise ValidationError("--job-id must be non-empty.")
+        task = TaskSpec(
+            name if name is not None else f"adopt-{_safe_run_component(job_id)}", "true", name=name,
+            allowed_hosts=(host_id,), nodes=1 if nodes is None else nodes, gpus=1 if gpus is None else gpus,
+            retry_policy=RetryPolicy(max_infra_retries=0, max_preempt_retries=0),
+            explicit_fields=tuple(key for key, value in (("nodes", nodes), ("gpus", gpus)) if value is not None),
+        )
+        return self._enqueue_lightweight(task, queue=queue, run_dir=run_dir, cluster=cluster, workspace=workspace,
+                                         keep_alive_s=keep_alive_s, job_id=job_id)
+
+    def triage(self, *, run_dir=None, run=None, queue=None, task_id, max_events=30, max_lines=120):
+        if max_events < 0 or max_lines < 0:
+            raise ValidationError("Triage limits must be nonnegative.")
+        run_dir = _locate_run(run_dir, run, queue)
+        with _locked(run_dir):
+            cluster, _, state = _load_run(run_dir)
+            runtime = state.tasks.get(task_id)
+            if runtime is None:
+                raise ValidationError(f"Unknown task: {task_id}")
+            attempt = runtime.attempts[-1] if runtime.attempts else None
+        host_id = attempt.host_id if attempt is not None else None
+        result = {"ok": True, "action": "triage", "run_id": state.run_id, "task_id": task_id,
+                  "state": runtime.state, "attempt": attempt.to_dict() if attempt else None,
+                  "host_id": host_id, "host_status": state.hosts[host_id].to_dict() if host_id else None}
+        if attempt is not None and attempt.external_job_id and cluster.hosts[host_id].backend == "batch_cli":
+            host = cluster.hosts[host_id]
+            reply = self._backend(run_dir, host).triage(host, attempt.external_job_id, max_events, max_lines)
+            if not reply.get("unsupported"):
+                result["adapter"] = reply
+                result["ok"] = reply["ok"]
+                if reply.get("error"):
+                    result["error"] = reply["error"]
+        result["log_tail"] = self.logs(run_dir, task_id, lines=max_lines)["log_tail"] if max_lines else ""
+        return _redact(result)
 
     def _cordon(self, run_dir, host_id, gpu, cordoned, preempt, reason):
         run_dir = _existing_run(run_dir)
@@ -1609,25 +2321,9 @@ class RemoteController:
             result = {"ok": True, "action": "add_tasks", "added_tasks": added}
             if not summary["controller_alive"]:
                 if auto_resume and not is_run_terminal(state):
-                    try:
-                        settings = _read_json(run_dir / "controller.json")
-                    except (OSError, ValueError):
-                        settings = {}
-                    if not isinstance(settings, dict):
-                        settings = {}
-                    poll_interval_s = settings.get("poll_interval_s", 20.0)
-                    if (type(poll_interval_s) not in (float, int)
-                            or not 0 < poll_interval_s <= sys.float_info.max):
-                        poll_interval_s = 20.0
-                    caffeinate = settings.get("caffeinate") is True
-                    try:
-                        (run_dir / "stop.flag").unlink(missing_ok=True)
-                        pid = self._spawn(run_dir, float(poll_interval_s), caffeinate)
-                    except OSError as exc:
-                        result["warning"] = f"Tasks were added, but the controller could not restart: {exc}"
-                    else:
-                        _write_controller_owner(run_dir, pid, lock_backed=False)
-                        summary = self._summary(run_dir, cluster, state)
+                    _resolve_endpoints(cluster, combined, _workspace_for_run(run_dir, state), state)
+                    _write_cluster(run_dir, cluster)
+                    summary.update(self._resume_added_tasks(run_dir, cluster, state))
                 else:
                     result["hint"] = "The controller is stopped. Use start --resume to dispatch ready tasks."
             return {**summary, **result}
@@ -1759,19 +2455,30 @@ class _ArgumentParser(argparse.ArgumentParser):
 def _parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(prog="remote_dispatch.sh")
     parser.add_argument("--format", choices=("json", "table"), default="json")
+    selectors = parser.add_mutually_exclusive_group()
+    selectors.add_argument("--run", dest="global_run")
+    selectors.add_argument("--queue", dest="global_queue")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("validate", "plan", "start", "run", "tick", "status", "cordon", "uncordon",
-                 "requeue", "cancel", "add-tasks", "pull", "stop", "logs", "wait", "host-set", "receipt"):
+                 "requeue", "cancel", "add-tasks", "pull", "stop", "logs", "wait", "host-set", "receipt",
+                 "submit", "adopt", "triage", "ps", "overview"):
         command = commands.add_parser(name)
-        command.add_argument("--format", choices=("json", "text") if name == "logs" else ("json", "table"),
+        command.add_argument("--format", choices=("json", "text") if name in ("logs", "triage") else ("json", "table"),
                              default=argparse.SUPPRESS)
-        if name == "logs":
+        if name in ("logs", "triage"):
             command.set_defaults(format="text")
         if name in ("validate", "plan", "start"):
             command.add_argument("--cluster")
             command.add_argument("--manifest", type=Path, required=name != "start")
-        if name not in ("validate", "plan"):
+        if name == "start":
             command.add_argument("--run-dir", type=Path, required=True)
+        if name in _RUN_COMMANDS:
+            target = command.add_mutually_exclusive_group()
+            target.add_argument("--run-dir", type=Path)
+            target.add_argument("--run")
+            target.add_argument("--queue")
+        if name in ("start", "overview"):
+            command.add_argument("--workspace", type=Path)
         if name in ("start", "run"):
             command.add_argument("--poll-interval-s", "--poll-interval", type=float, default=20.0)
         if name == "plan":
@@ -1816,11 +2523,44 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--host", dest="host_id", required=True)
             command.add_argument("--ssh-target", required=True)
             command.add_argument("--ssh-port", type=int)
+            command.add_argument("--persist", action="store_true")
+            command.add_argument("--cluster")
         elif name == "stop":
             command.add_argument("--kill-remote", action="store_true")
         elif name == "add-tasks":
             command.add_argument("--tasks", dest="tasks_path", type=Path, required=True)
             command.add_argument("--auto-resume", action="store_true")
+        elif name in ("submit", "adopt"):
+            command.add_argument("--host", dest="host_id", required=True)
+            command.add_argument("--name", required=name == "adopt")
+            for flag in ("nodes", "gpus", "keep-alive-s"):
+                command.add_argument(f"--{flag}", type=int)
+            for flag in ("queue", "cluster"):
+                command.add_argument(f"--{flag}")
+            for flag in ("run-dir", "workspace"):
+                command.add_argument(f"--{flag}", type=Path)
+            if name == "adopt":
+                command.add_argument("--job-id", required=True)
+            else:
+                source = command.add_mutually_exclusive_group(required=True)
+                source.add_argument("--cmd")
+                source.add_argument("--cmd-file", type=Path)
+                for flag in ("from-job", "image"):
+                    command.add_argument(f"--{flag}")
+                for flag in ("priority", "max-minutes"):
+                    command.add_argument(f"--{flag}", type=int)
+                for flag in ("env", "depends-on", "done-marker"):
+                    command.add_argument(f"--{flag}", action="append", default=[])
+                for flag in ("server-dry-run", "with-all-mounts", "sync", "caffeinate"):
+                    command.add_argument(f"--{flag}", action="store_true")
+        elif name == "triage":
+            command.add_argument("--task", dest="task_id", required=True)
+            command.add_argument("--max-events", type=int, default=30)
+            command.add_argument("--max-lines", type=int, default=120)
+        elif name == "ps":
+            command.add_argument("--all", dest="all_runs", action="store_true")
+        elif name == "overview":
+            command.add_argument("--cluster")
     return parser
 
 
@@ -1841,13 +2581,35 @@ def _emit(result: dict[str, Any], output_format: str) -> None:
         result["truncated"] = True
         encoded = json.dumps(result, separators=(",", ":"))
     if output_format == "text":
-        if result.get("ok"):
+        if result.get("action") == "triage":
+            details = {key: value for key, value in result.items() if key != "log_tail"}
+            print(json.dumps(details, ensure_ascii=False, indent=2))
+            if result.get("log_tail"):
+                print(result["log_tail"], end="")
+        elif result.get("ok"):
             print(result["log_tail"], end="")
         else:
             print(result["error"], file=sys.stderr)
         return
     if output_format == "json":
         print(encoded)
+        return
+
+    if "runs" in result:
+        if "hosts" in result:
+            fields = ("host_id", "backend", "accelerator", "reachable", "free_gpus", "free_pods",
+                      "leased_gpus", "active_managed_jobs", "disk_free_gb", "warning", "error")
+            _table("HOSTS", tuple(field.upper() for field in fields),
+                   [tuple(host[field] for field in fields) for host in result["hosts"]])
+        runs = result["runs"]
+        _table("DISPATCH RUNS", ("RUN", "QUEUE", "CONTROLLER", "TERMINAL", "COUNTS", "HOSTS", "UPDATED", "RUN DIR"),
+               [(run["run_id"], run["queue_name"], run["controller_alive"], run["terminal"],
+                 ", ".join(f"{state}={count}" for state, count in sorted(run["task_counts"].items())),
+                 ", ".join(run["hosts"]), run["updated_at"], run["run_dir"]) for run in runs])
+        active = [(run["run_id"], task["id"], task["host"], task["state"], task["nodes"], task["gpus"],
+                   task["external_job_id"]) for run in runs for task in run["active_tasks"]]
+        if active:
+            _table("ACTIVE TASKS", ("RUN", "TASK", "HOST", "STATE", "NODES", "GPUS", "EXTERNAL JOB"), active)
         return
 
     hosts = result.get("host_gpu_summary")
@@ -1901,15 +2663,45 @@ def _emit(result: dict[str, Any], output_format: str) -> None:
         _table("TASKS", ("TASK_ID", "STATE", "HOST", "GPUS", "ATTEMPTS", "EXIT", "FAILURE", "ELAPSED", "LAST_LOG"), rows)
 
 
+_PS_SELECTOR_ERROR = (
+    "ps lists registered runs. For a single run, use codex-orch dispatch status --run <id-or-prefix> "
+    "or codex-orch dispatch status --queue <name>. For a directory path, use "
+    "codex-orch dispatch status --run-dir <dir>."
+)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
     try:
-        args = vars(_parser().parse_args(argv))
+        parsed, unknown = parser.parse_known_args(argv)
+        if unknown:
+            if parsed.command == "ps" and any(
+                arg.split("=", 1)[0] in {"--run-dir", "--run", "--queue"} for arg in unknown
+            ):
+                parser.error(_PS_SELECTOR_ERROR)
+            parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     except SystemExit as exc:
         return int(exc.code)
+    args = vars(parsed)
     command = args.pop("command")
     output_format = args.pop("format")
     controller = RemoteController()
     try:
+        global_run, global_queue = args.pop("global_run"), args.pop("global_queue")
+        if command in _RUN_COMMANDS:
+            run, queue = args.pop("run"), args.pop("queue")
+            if (global_run is not None or global_queue is not None) and (
+                run is not None or queue is not None or args["run_dir"] is not None
+            ):
+                raise ValidationError("Specify one of --run-dir, --run or --queue.")
+            args["run_dir"] = _locate_run(
+                args["run_dir"], run if global_run is None else global_run,
+                queue if global_queue is None else global_queue,
+            )
+        elif global_run is not None or global_queue is not None:
+            if command == "ps":
+                raise ValidationError(_PS_SELECTOR_ERROR)
+            raise ValidationError("--run and --queue before a subcommand require a per-run command.")
         if command in ("validate", "plan", "start"):
             cluster = args.pop("cluster")
             args["cluster_path"] = None if args.get("resume") else resolve_cluster_path(cluster)

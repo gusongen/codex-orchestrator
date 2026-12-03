@@ -24,6 +24,7 @@ from codex_orch.remote import backends
 from codex_orch.remote.backends import BatchCliBackend, ExecutionBackend, SshHostBackend, backend_for_host
 from codex_orch.remote.models import (
     ConfigError, HostConfig, RelayInput, TaskSpec, ValidationError, load_cluster_config, render_task_command,
+    resolve_ssh_endpoint,
 )
 from codex_orch.remote.scheduler import (
     has_active_tasks, is_terminal, mark_dispatch_started, mark_relay_failed, mark_task_relaying,
@@ -45,7 +46,9 @@ class BatchBackendTests(SimulatedDispatchTestBase):
         "mirror": "remote_out_dir remote_mirror_dir excludes",
         "relay_pull": "remote_src_path local_cache_path max_bytes",
         "relay_push": "local_cache_path remote_dst_path stage_dst_path",
+        "triage": "job_id max_events max_lines",
     }
+    FIELDS["server_dry_run"] = FIELDS["submit"]
 
     def setUp(self):
         super().setUp()
@@ -68,6 +71,11 @@ class BatchBackendTests(SimulatedDispatchTestBase):
             reply.update(disk_free_gb=500, attempts=attempts, existing_done_tasks=[])
         elif action == "submit":
             reply["job_id"] = "job/" + request["task_id"]
+        elif action == "server_dry_run":
+            reply["accepted"] = True
+        elif action == "triage":
+            code = controls.get("triage_exit", 0)
+            reply["events"] = ["Scheduled"]
         elif action == "lookup":
             code = controls.get("lookup_exit", 0)
             if "lookup_found" in controls:
@@ -88,6 +96,172 @@ class BatchBackendTests(SimulatedDispatchTestBase):
         self.adapter.controls.clear()
         self.adapter.requests.clear()
         return self.adapter.host_config(**options)
+
+    def test_adopt_submit_dependency_triage_and_batch_gateway_persistence(self):
+        self.adapter.CONFIG = {**self.adapter.CONFIG, "gateway_ssh_port": 2022}
+        self.install_patch(patch.dict(os.environ, {"CODEX_ORCH_DISABLE_DISPATCH_REGISTRY": "0"}))
+        host = self.batch_host()
+        self.config([self.task("unused")], {"batch": host})
+        queue_args = ("--queue", "training", "--workspace", self.root, "--cluster", self.cluster)
+        with patch.object(self.controller, "_spawn", return_value=os.getpid()) as spawn:
+            adopted = json.loads(self.cli("adopt", "--host", "batch", "--job-id", "job/main", "--name", "main",
+                                          "--nodes", 4, "--gpus", 16, *queue_args))
+            self.assertEqual((adopted["state"], adopted["external_job_id"]), ("running", "job/main"))
+            self.run_dir = Path(adopted["run_dir"])
+            command_file = self.root / "run.sh"
+            command_file.write_text("printf '%s' {dep.main.out_dir}\n")
+            downstream = json.loads(self.cli(
+                "submit", "--host", "batch", "--cmd-file", command_file, "--name", "after", "--depends-on", "main",
+                "--gpus", 0, *queue_args,
+            ))
+            self.assertEqual(downstream["state"], "pending")
+            spawn.assert_called_once()
+        self.assertEqual(self.adapter.calls("submit"), [])
+        triage = json.loads(self.cli("triage", "--run-dir", self.run_dir, "--task", "main", "--max-events", 4,
+                                     "--max-lines", 9, "--format", "json"))
+        self.assertEqual(triage["adapter"]["events"], ["Scheduled"])
+        self.assertEqual((self.adapter.calls("triage")[0]["max_events"], self.adapter.calls("triage")[0]["max_lines"]),
+                         (4, 9))
+        self.adapter.controls.update(main="running", triage_exit=2)
+        self.tick()
+        fallback = json.loads(self.cli("triage", "--queue", "training", "--task", "main", "--format", "json"))
+        self.assertEqual(fallback["log_tail"], "iteration 1\n")
+        self.assertEqual(fallback["attempt"]["external_job_id"], "job/main")
+        self.assertEqual(self.adapter.calls("probe")[-1]["all_managed_job_ids"], ["job/main"])
+        self.adapter.controls["main"] = "succeeded"
+        self.assertEqual(self.tick()["dispatched"][0]["external_job_id"], "job/after")
+        self.assertEqual(self.adapter.calls("submit")[0]["workspace_dir"], str(self.root.resolve()))
+        receipt = json.loads(self.cli("host-set", *self.run_args, "--host", "batch", "--ssh-target", "worker@gateway",
+                                      "--persist", "--cluster", self.cluster))
+        self.assertEqual(receipt["ssh_port"], 2022)
+        for path in (self.cluster, self.run_dir / "cluster.json"):
+            updated = json.loads(path.read_text())["hosts"]["batch"]["backend_config"]["config"]
+            self.assertEqual(updated["gateway_ssh_target"], "worker@gateway")
+            self.assertEqual(updated["gateway_ssh_port"], 2022)
+            self.assertEqual(updated["opaque"], self.adapter.CONFIG["opaque"])
+
+    def test_submit_server_dry_run_is_single_shot(self):
+        self.config([self.task("unused")], {"batch": self.batch_host()})
+        result = json.loads(self.cli(
+            "submit", "--host", "batch", "--cmd", "echo {num_gpus}", "--cluster", self.cluster,
+            "--run-dir", self.run_dir, "--server-dry-run", "--nodes", 4, "--gpus", 16, "--from-job", "old",
+            "--priority", 7, "--max-minutes", 10, "--image", "trainer", "--env", "X=a=b", "--with-all-mounts",
+        ))
+        self.assertTrue(result["accepted"])
+        self.assertFalse(self.run_dir.exists())
+        self.assertEqual([item["action"] for item in self.adapter.requests], ["server_dry_run"])
+        request = self.adapter.requests[0]
+        self.assertEqual((request["rendered_cmd"], request["nodes"], request["gpus"], request["priority"],
+                          request["timeout_s"]), ("echo 16", 4, 16, 7, 600))
+        self.assertEqual(request["explicit_fields"], ["nodes", "gpus", "priority", "timeout_s"])
+        self.assertEqual(request["backend_overrides"], {"from_job": "old", "max_minutes": 10, "image": "trainer",
+                                                       "envs": {"X": "a=b"}, "with_all_mounts": True})
+
+    def test_batch_physical_capacity_preserves_virtual_slots(self):
+        self.install_patch(patch.dict(os.environ, {"CODEX_ORCH_DISABLE_DISPATCH_REGISTRY": "0"}))
+        host = self.batch_host()
+        host["backend_config"].update(max_concurrent_jobs=4, max_pods_per_job=2)
+        original = self.adapter.respond
+
+        def response(action, request, controls):
+            code, reply = original(action, request, controls)
+            if action == "probe":
+                reply["cluster_capacity"] = {
+                    "total_gpus": 688, "free_pods": 2, "total_pods": 43, "pod_gpu": 16,
+                    "node_gpu_histogram": {"16": 2, "8": 1}, "active_managed_jobs": 1,
+                }
+            return code, reply
+
+        self.adapter.respond = response
+        self.start_run([self.task("train", nodes=2, gpus=16)], {"batch": host})
+        self.adapter.controls["train"] = "running"
+        receipt = self.tick(30)
+        batch = receipt["host_gpu_summary"]["batch"]
+        self.assertEqual(len(batch["gpus"]), 4)
+        self.assertEqual((batch["total_gpus"], batch["free_gpus"], batch["leased_gpus"],
+                          batch["external_busy_gpus"]), (688, 40, 32, 616))
+        self.assertEqual((batch["free_pods"], batch["total_pods"], batch["pod_gpu"]), (2, 43, 16))
+        self.assertEqual(batch["last_attempt_at"], batch["probed_at"])
+        overview, = self.controller.overview(cluster=str(self.cluster))["hosts"]
+        self.assertEqual((overview["total_gpus"], overview["free_gpus"], overview["leased_gpus"],
+                          overview["external_busy_gpus"]), (688, 40, 32, 616))
+
+    def test_cluster_inherits_agents_path_and_validates_probe_mode(self):
+        agents_file = self.root / "workspace" / "instructions" / "AGENTS.md"
+        agents_file.parent.mkdir(parents=True)
+        agents_file.write_text("a: ssh operator@compute -p 2200\n")
+        workspace = agents_file.parents[1]
+        hosts = {
+            "a": self.host(ssh_target="auto", monitor_probe="manual"),
+            "batch": self.batch_host(monitor_probe="off"),
+            "override": self.host("override", agents_md_path="/override/AGENTS.md"),
+        }
+        path = "instructions/AGENTS.md"
+        record = {"version": "1", "hosts": hosts, "agents_md_path": path}
+        self.cluster.write_text(json.dumps(record))
+        cluster = load_cluster_config(self.cluster)
+        a, batch, override = cluster.hosts.values()
+        self.assertEqual([a.agents_md_path, batch.agents_md_path, override.agents_md_path],
+                         [path, path, "/override/AGENTS.md"])
+        self.assertEqual([a.monitor_probe, batch.monitor_probe, override.monitor_probe], ["manual", "off", "auto"])
+        endpoint = resolve_ssh_endpoint(a, workspace)
+        self.assertEqual((endpoint.ssh_target, endpoint.ssh_port), ("operator@compute", 2200))
+        with patch.object(backends.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, b'{"ok":true}', b"")) as adapter:
+            BatchCliBackend(batch, workspace_dir=workspace).probe([])
+            config = json.loads(adapter.call_args.kwargs["input"])["config"]
+            self.assertEqual(config["agents_file"], str(agents_file.resolve()))
+            batch.backend_config["config"]["agents_file"] = "/explicit/AGENTS.md"
+            BatchCliBackend(batch, workspace_dir=workspace).probe([])
+            config = json.loads(adapter.call_args.kwargs["input"])["config"]
+            self.assertEqual(config["agents_file"], "/explicit/AGENTS.md")
+        with self.assertRaisesRegex(ValidationError, "monitor_probe"):
+            HostConfig("invalid", "operator@compute", "/work", monitor_probe="never")
+        for path in ("", "bad\0path", 42):
+            self.cluster.write_text(json.dumps(dict(record, agents_md_path=path)))
+            with self.assertRaises(ValidationError):
+                load_cluster_config(self.cluster)
+
+    def test_batch_launch_merges_overrides_and_parses_reported_capacity(self):
+        self.adapter.CONFIG = {**self.adapter.CONFIG, "envs": {"HOST": "available", "COMMON": "host"}}
+        host = self.batch_host(gpu_ids=[0, 1])
+        host["backend_config"]["max_pods_per_job"] = 4
+        original = self.adapter.respond
+
+        def response(action, request, controls):
+            code, reply = original(action, request, controls)
+            if action == "probe":
+                reply.update(cluster_capacity={"free_pods": 4}, gpus=[{"index": 0, "utilization_pct": None}])
+            return code, reply
+
+        self.adapter.respond = response
+        self.start_run(
+            [self.task("distributed", nodes=4, backend_overrides={"envs": {"TASK": "active", "COMMON": "task"}})],
+            {"batch": host}, tick=False, defaults={"priority": 6, "gpus": 16,
+                "backend_overrides": {"image": "train", "envs": {"DEFAULT": "set", "COMMON": "default"}}},
+        )
+        receipt = self.tick()
+        self.assertEqual(receipt["host_gpu_summary"]["batch"]["cluster_capacity"], {"free_pods": 4})
+        self.assertIsNone(receipt["host_gpu_summary"]["batch"]["gpus"][0]["utilization_pct"])
+        request = self.adapter.calls("submit")[0]
+        self.assertEqual((request["nodes"], request["gpus"], request["priority"]), (4, 16, 6))
+        self.assertEqual(request["explicit_fields"], ["nodes", "gpus", "priority"])
+        self.assertEqual(request["config"]["envs"],
+                         {"HOST": "available", "DEFAULT": "set", "TASK": "active", "COMMON": "task"})
+        self.assertEqual(request["config"]["image"], "train")
+        self.assertEqual(request["max_concurrent_jobs"], 2)
+
+    def test_batch_probe_forwards_sibling_external_job_ids(self):
+        self.config([self.task("one")], {"batch": self.batch_host()})
+        with patch.object(self.controller, "_spawn", return_value=os.getpid()):
+            self.controller.adopt(host_id="batch", job_id="job/one", name="one",
+                                  run_dir=self.run_dir, cluster=str(self.cluster))
+        with patch.object(self, "run_dir", self.root / "other"):
+            self.initialize()
+            self.tick()
+        request = self.adapter.calls("probe")[-1]
+        self.assertEqual(request["active_attempts"], [])
+        self.assertEqual(request["all_managed_job_ids"], ["job/one"])
 
     def test_batch_backend_without_adapter_fails_preflight_cleanly(self):
         self.config([self.task("job")], {"batch": {
@@ -160,7 +334,8 @@ class BatchBackendTests(SimulatedDispatchTestBase):
                     "submission_key", "cancel_requested_at", "last_kill_at", "kill_attempts"}
         self.assertEqual(set(attempt) - set(legacy["tasks"]["job"]["attempts"][0]), stripped)
         self.assertEqual(set(current["hosts"]["batch"]) - set(legacy["hosts"]["batch"]),
-                         {"mount_error", "next_preflight_at", "preflight_failures", "preflight_error"})
+                         {"mount_error", "next_preflight_at", "preflight_failures", "preflight_error",
+                          "cluster_capacity", "sibling_gpu_ids"})
 
     def test_batch_recovers_persisted_submission_before_probing(self):
         self.start_run([self.task("job")], {"batch": self.batch_host()}, tick=False)

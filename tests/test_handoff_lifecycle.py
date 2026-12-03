@@ -22,6 +22,48 @@ except ImportError:
 
 
 class HandoffLifecycleTests(HandoffFixture):
+    def test_dispatch_snapshot_uses_workspace_root_across_hops(self):
+        directory = Path(self.environ["PLUGIN_DATA"])
+        directory.mkdir(exist_ok=True)
+        run_dir = self.root / "dispatch"
+        run_dir.mkdir()
+        nested = self.workspace / "experiments"
+        nested.mkdir()
+        entries = {
+            str(run_dir): {"run_dir": str(run_dir), "run_id": "training",
+                           "workspace_dir": str(self.root / "launch-cwd"), "workspace_root": str(self.workspace),
+                           "conversation_id": "previous-conversation", "terminal": False},
+        }
+        other = self.root / "foreign"
+        other.mkdir()
+        entries[str(other)] = {"run_dir": str(other), "workspace_root": str(self.root / "workspace-other")}
+        (other / "summary.json").write_text('{"run_id": "foreign"}')
+        (directory / "dispatch_runs.json").write_text(json.dumps({"runs": entries}))
+        (run_dir / "summary.json").write_text(json.dumps({
+            "queue_name": "daily",
+            "active_tasks": [
+                {"id": f"run-{index}", "state": "running", "host": "batch", "nodes": 2, "gpus": 8,
+                 "external_job_id": "remote-1", "last_log_line": "Bearer abcdefghijk " + "x" * 220,
+                 "command": "unneeded"} for index in range(9)
+            ],
+            "recent_failures": [
+                {"id": f"failed-{index}", "host": "batch", "failure_reason": "password=private",
+                 "last_log_line": "worker exited"} for index in range(5)
+            ],
+        }))
+        for conversation in ("second-conversation", "third-conversation"):
+            result = handoff.collect_dispatch_runs_snapshot(
+                environ=self.environ, workspaces=[nested], conversation_id=conversation)
+            run, = result
+            self.assertEqual((run["run_id"], run["queue_name"]), ("training", "daily"))
+            self.assertEqual((len(run["active_tasks"]), len(run["recent_failures"])), (8, 4))
+            task = run["active_tasks"][0]
+            self.assertEqual((task["nodes"], task["gpus"], task["external_job_id"]), (2, 8, "remote-1"))
+            self.assertEqual(len(task["last_log_line"]), 200)
+            self.assertNotIn("command", task)
+            self.assertNotIn("abcdefghijk", json.dumps(run))
+            self.assertEqual(run["recent_failures"][0]["failure_reason"], "[REDACTED]")
+
     def test_state_strict_reads_preserve_corruption(self):
         options = {"environ": self.environ, "strict": True}
         self.assertEqual(telemetry.load_conversation_state(self.cid, create=False, **options), {})

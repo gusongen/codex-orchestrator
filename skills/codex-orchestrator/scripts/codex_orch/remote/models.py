@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import shlex
 import sys
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
@@ -36,6 +38,7 @@ _BUILTINS = frozenset({
 })
 _TEMPLATE_TOKEN = re.compile(r"\{\{|\}\}|\{([A-Za-z0-9_.-]+)\}")
 _REFERENCES = Path(__file__).parent.parent.parent.parent / "references"
+_EXPLICIT_TASK_FIELDS = ("nodes", "gpus", "priority", "timeout_s")
 
 
 def _validate_id(value: str, label: str) -> None:
@@ -131,13 +134,21 @@ class HostConfig(_JsonRecord):
     yield_max_busy_gpus: int | None = None
     gpu_cooldown_s: int = 120
     max_drain_wait_s: int | None = 900
+    agents_md_label: str | tuple[str, ...] | None = None
+    agents_md_path: str | None = None
+    shared_storage_group: str | None = None
+    raw_ssh_target: str | None = None
+    monitor_probe: str = "auto"
 
     def __post_init__(self) -> None:
         _validate_id(self.id, "host ID")
+        if self.monitor_probe not in ("auto", "manual", "off"):
+            raise ValidationError(f"Invalid monitor_probe: {self.monitor_probe!r}")
         if self.backend not in ("ssh_host", "batch_cli"):
             raise ValidationError(f"Invalid execution backend: {self.backend!r}")
         if not isinstance(self.backend_config, dict):
             raise ValidationError("backend_config must be an object")
+        self.backend_config = dict(self.backend_config)
         if self.backend == "batch_cli":
             config = self.backend_config
             if "adapter_argv" in config:
@@ -150,8 +161,9 @@ class HostConfig(_JsonRecord):
                 timeout = config["timeout_s"]
                 if type(timeout) not in (int, float) or not 0 < timeout <= sys.float_info.max:
                     raise ValidationError("backend_config.timeout_s must be a positive finite number")
-            if "max_concurrent_jobs" in config:
-                _integer(config["max_concurrent_jobs"], "backend_config.max_concurrent_jobs", 1)
+            for key in ("max_concurrent_jobs", "max_pods_per_job"):
+                if key in config:
+                    config[key] = _integer(config[key], f"backend_config.{key}", 1)
             if "config" in config and not isinstance(config["config"], dict):
                 raise ValidationError("backend_config.config must be an object")
             if "env" in config:
@@ -164,6 +176,17 @@ class HostConfig(_JsonRecord):
             if (not isinstance(self.ssh_target, str) or not VALID_SSH_TARGET_RE.fullmatch(self.ssh_target)
                     or self.ssh_target.startswith("-")):
                 raise ValidationError(f"Invalid SSH target: {self.ssh_target!r}")
+        if self.backend == "ssh_host" and self.ssh_target == "auto":
+            self.raw_ssh_target = "auto"
+        labels = self.agents_md_label
+        if labels is not None:
+            if not isinstance(labels, (str, tuple, list)):
+                raise ValidationError("agents_md_label must be a string or an array of strings")
+            labels = (labels,) if isinstance(labels, str) else tuple(labels)
+            if not labels or any(not isinstance(label, str) or not label.strip() for label in labels):
+                raise ValidationError("agents_md_label requires non-empty labels")
+            if not isinstance(self.agents_md_label, str):
+                self.agents_md_label = labels
         self.gpu_cooldown_s = _integer(self.gpu_cooldown_s, "gpu_cooldown_s", 0)
         for name in ("yield_max_busy_gpus", "max_drain_wait_s"):
             value = getattr(self, name)
@@ -198,10 +221,58 @@ class HostConfig(_JsonRecord):
         return self.id
 
 
+def resolve_ssh_endpoint(host: HostConfig, workspace_dir: Path | None = None) -> HostConfig:
+    if host.backend != "ssh_host" or host.raw_ssh_target != "auto":
+        return host
+    workspace = (workspace_dir or Path.cwd()).expanduser().resolve()
+    configured = host.agents_md_path or os.environ.get("CODEX_ORCH_AGENTS_MD")
+    if configured:
+        path = workspace / Path(configured).expanduser()
+    else:
+        candidates = (directory / "AGENTS.md" for directory in (workspace, *workspace.parents))
+        path = next((candidate for candidate in candidates if candidate.is_file()), workspace / "AGENTS.md")
+    labels = host.agents_md_label or (host.id,)
+    if isinstance(labels, str):
+        labels = (labels,)
+    hint = (f"Host {host.id!r} cannot resolve ssh_target='auto' in {path}. "
+            f"Add an SSH entry for one of {list(labels)!r}, set agents_md_path, or configure ssh_target explicitly.")
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for label in labels:
+            pattern = re.compile(rf"^\s*(?:[-*]\s+)?{re.escape(label)}\s*[:：]\s*ssh\s+(.+)$", re.I)
+            for line in lines:
+                match = pattern.match(line)
+                if match is not None:
+                    target, port = _parse_ssh_endpoint(match[1])
+                    return replace(host, ssh_target=target, ssh_port=port)
+    except (OSError, ValueError) as exc:
+        raise ValidationError(f"{hint} {exc}") from exc
+    raise ValidationError(hint)
+
+
+def _parse_ssh_endpoint(command: str) -> tuple[str, int]:
+    words = iter(shlex.split(command, comments=True))
+    target, port = "", 22
+    for word in words:
+        if word.startswith("-p"):
+            port = _integer(int(word[2:] or next(words, "")), "SSH port", 1, 65535)
+        elif word.startswith("-") and len(word) >= 2 and word[1] in "BbcDEeFIiJLlmOoQRSWw":
+            if len(word) == 2:
+                next(words, None)
+        elif not word.startswith("-"):
+            if target:
+                break
+            target = word
+    if target.lower() == "auto" or not VALID_SSH_TARGET_RE.fullmatch(target):
+        raise ValidationError(f"Invalid SSH destination {target!r}")
+    return target, port
+
+
 @dataclass
 class ClusterConfig(_JsonRecord):
     hosts: dict[str, HostConfig]
     version: str = "1"
+    agents_md_path: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ClusterConfig:
@@ -221,6 +292,14 @@ class ClusterConfig(_JsonRecord):
     def __post_init__(self) -> None:
         if self.version != "1":
             raise ValidationError(f"Unsupported cluster inventory version: {self.version!r}")
+        path = self.agents_md_path
+        if path is not None:
+            if not isinstance(path, str) or not path or "\0" in path:
+                raise ValidationError("agents_md_path must be a non-empty path without NUL")
+            self.hosts = {
+                host_id: replace(host, agents_md_path=path) if host.agents_md_path is None else host
+                for host_id, host in self.hosts.items()
+            }
         for host_id, host in self.hosts.items():
             if host_id != host.id:
                 raise ValidationError(f"Inventory host key {host_id!r} differs from {host.id!r}")
@@ -228,6 +307,7 @@ class ClusterConfig(_JsonRecord):
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
+            **({"agents_md_path": self.agents_md_path} if self.agents_md_path is not None else {}),
             "hosts": {
                 host_id: {key: value for key, value in host.to_dict().items() if key != "id"}
                 for host_id, host in self.hosts.items()
@@ -281,13 +361,19 @@ class RelayInput(_JsonRecord):
 
 @dataclass
 class SyncConfig(_JsonRecord):
-    local_dir: str
-    remote_var: str
+    local_dir: str | None = None
+    remote_var: str | None = None
     excludes: tuple[str, ...] = ()
     mode: str = "tar_ssh"
 
     def __post_init__(self) -> None:
         self.excludes = tuple(self.excludes)
+        if self.mode not in ("auto", "tar_ssh"):
+            raise ValidationError(f"Unsupported sync mode: {self.mode!r}")
+        if self.mode == "tar_ssh" and not self.local_dir:
+            raise ValidationError("tar_ssh sync requires local_dir")
+        if self.local_dir and not self.remote_var:
+            raise ValidationError("Sync with local_dir requires remote_var")
 
 
 @dataclass
@@ -323,10 +409,20 @@ class TaskSpec(_JsonRecord):
     env: dict[str, str] = field(default_factory=dict)
     manifest_index: int = 0
     allow_shell_errors: bool = False
+    nodes: int = 1
+    backend_overrides: dict[str, Any] = field(default_factory=dict)
+    explicit_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_id(self.id, "task ID")
         self.gpus = _integer(self.gpus, "gpus", 0)
+        self.nodes = _integer(self.nodes, "nodes", 1)
+        self.backend_overrides = merge_backend_config({}, self.backend_overrides)
+        if isinstance(self.explicit_fields, str) or any(
+            item not in _EXPLICIT_TASK_FIELDS for item in self.explicit_fields
+        ):
+            raise ValidationError("Invalid task explicit_fields")
+        self.explicit_fields = tuple(dict.fromkeys(self.explicit_fields))
         if type(self.allow_shell_errors) is not bool:
             raise ConfigError("allow_shell_errors must be a boolean")
         for name in ("timeout_s", "stall_timeout_s", "log_stall_grace_s", "max_drain_wait_s"):
@@ -365,11 +461,29 @@ class TaskSpec(_JsonRecord):
         return data
 
 
+def merge_backend_config(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(base, dict) or not isinstance(overrides, dict):
+        raise ValidationError("Backend configuration and overrides must be objects")
+    merged = {**base, **overrides}
+    if "envs" in overrides:
+        if not isinstance(base.get("envs", {}), dict) or not isinstance(overrides["envs"], dict):
+            raise ValidationError("Backend envs must be an object")
+        merged["envs"] = {**base.get("envs", {}), **overrides["envs"]}
+    return merged
+
+
 def _merged_task(defaults: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
     merged = {**defaults, **task}
     for name in ("env", "retry_policy"):
         if name in defaults and name in task:
             merged[name] = {**defaults[name], **task[name]}
+    if "backend_overrides" in defaults or "backend_overrides" in task:
+        merged["backend_overrides"] = merge_backend_config(
+            defaults.get("backend_overrides", {}), task.get("backend_overrides", {}),
+        )
+    if "explicit_fields" not in task:
+        explicit = set(defaults.get("explicit_fields", defaults.keys())) | task.keys()
+        merged["explicit_fields"] = [name for name in _EXPLICIT_TASK_FIELDS if name in explicit]
     return merged
 
 
@@ -419,6 +533,8 @@ class DispatchManifest(_JsonRecord):
             raise ValidationError(f"Unsupported dispatch manifest version: {self.version!r}")
         if self.run_id is not None:
             _validate_id(self.run_id, "run ID")
+        if "nodes" in self.defaults:
+            _integer(self.defaults["nodes"], "defaults.nodes", 1)
         _validate_dag(self.tasks)
 
     @classmethod
@@ -456,7 +572,7 @@ class GpuSlotSnapshot(_JsonRecord):
     index: int
     memory_total_mb: int = 0
     memory_used_mb: int = 0
-    utilization_pct: int = 0
+    utilization_pct: float | None = 0
     external_pids: list[int] = field(default_factory=list)
     external_busy: bool = False
 
@@ -486,6 +602,8 @@ class HostProbeSnapshot(_JsonRecord):
     mount_error: str | None = None
     warning: str | None = None
     error: str | None = None
+    cluster_capacity: dict[str, Any] | None = None
+    sibling_gpu_ids: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.gpus = _gpu_snapshots(self.gpus)
@@ -580,6 +698,8 @@ class HostRuntime(_JsonRecord):
     preflight_failures: int = 0
     preflight_error: str | None = None
     mount_error: str | None = None
+    cluster_capacity: dict[str, Any] | None = None
+    sibling_gpu_ids: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.gpus = _gpu_snapshots(self.gpus)
@@ -597,9 +717,13 @@ class RunState(_JsonRecord):
     tasks: dict[str, TaskRuntime] = field(default_factory=dict)
     hosts: dict[str, HostRuntime] = field(default_factory=dict)
     host_lost_timeout_s: float = 600
+    keep_alive_s: int = 0
+    queue_name: str | None = None
+    workspace_root: str | None = None
 
     def __post_init__(self) -> None:
         _validate_id(self.run_id, "run ID")
+        self.keep_alive_s = _integer(self.keep_alive_s, "keep_alive_s", 0)
         self.tasks = {
             key: value if isinstance(value, TaskRuntime) else TaskRuntime.from_dict(value)
             for key, value in self.tasks.items()
@@ -633,11 +757,17 @@ def _read_json(path: str | Path) -> Any:
 
 
 def _read_validated(
-    path: str | Path, schema_path: Path, *, merge_defaults: bool = False,
+    path: str | Path, schema_path: Path, *, merge_defaults: bool = False, cluster_inventory: bool = False,
 ) -> dict[str, Any]:
     schema, error = preflight_schema(schema_path)
     if error:
         raise ValidationError(error)
+    if cluster_inventory:
+        # The bundled v1 schema predates the optional monitor fields.
+        schema["properties"]["agents_md_path"] = {"type": ["string", "null"]}
+        schema["properties"]["hosts"]["additionalProperties"]["properties"]["monitor_probe"] = {
+            "type": "string", "enum": ["auto", "manual", "off"],
+        }
     data = _read_json(path)
     if not isinstance(data, dict) or not matches_schema(data, schema):
         raise ValidationError(f"{path} does not match JSON Schema {schema_path.name}")
@@ -649,8 +779,9 @@ def _read_validated(
 
 
 def load_cluster_config(path: str | Path, schema_path: Path | None = None) -> ClusterConfig:
-    schema_path = Path(schema_path) if schema_path is not None else _REFERENCES / "cluster-inventory-schema.json"
-    return ClusterConfig.from_dict(_read_validated(path, schema_path))
+    bundled = _REFERENCES / "cluster-inventory-schema.json"
+    schema_path = Path(schema_path) if schema_path is not None else bundled
+    return ClusterConfig.from_dict(_read_validated(path, schema_path, cluster_inventory=schema_path.resolve() == bundled.resolve()))
 
 
 def load_dispatch_manifest(path: str | Path, schema_path: Path | None = None) -> DispatchManifest:
@@ -690,8 +821,14 @@ def host_matches_task_static(host: HostConfig, task: TaskSpec) -> tuple[bool, st
         return False, "Host is outside allowed_hosts"
     if host.id in task.excluded_hosts:
         return False, "Host is in excluded_hosts"
-    if task.gpus and (host.accelerator == "cpu" or
-                      (host.gpu_ids is not None and len(host.gpu_ids) < task.gpus)):
+    if host.backend == "batch_cli":
+        max_pods = host.backend_config.get("max_pods_per_job")
+        if type(max_pods) is int and task.nodes > max_pods:
+            return False, "Host lacks the requested pod capacity"
+        return True, None
+    if task.nodes != 1:
+        return False, "SSH hosts require exactly one node"
+    if task.gpus and (host.accelerator == "cpu" or (host.gpu_ids and len(host.gpu_ids) < task.gpus)):
         return False, "Host lacks the requested accelerator capacity"
     return True, None
 
@@ -727,7 +864,7 @@ def render_task_command(
         "out_dir": out_dir,
         "attempt_dir": attempt_dir,
         "gpu_ids": ",".join(str(gpu) for gpu in gpu_ids),
-        "num_gpus": str(len(gpu_ids)),
+        "num_gpus": str(task.gpus if host.backend == "batch_cli" else len(gpu_ids)),
         "host_id": host.id,
         "work_root": host.work_root,
     }

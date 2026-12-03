@@ -344,6 +344,18 @@ def _project_summary(record):
         summary["modified_files"] = modified
     elif isinstance(modified, list):
         summary["modified_files"] = _preview_list(modified, 100, 512)
+    patch = record.get("patch")
+    if isinstance(patch, dict):
+        projected = {}
+        for key, limit in (("basis", 64), ("capture_status", 64), ("reason", 256)):
+            if isinstance(patch.get(key), str):
+                projected[key] = _preview(patch[key], limit)[0]
+        for key, value_type in (("custody_verified", bool), ("partial", bool), ("patch_bytes", int)):
+            if type(patch.get(key)) is value_type:
+                projected[key] = patch[key]
+        if isinstance(patch.get("changed_files"), list):
+            projected["changed_files"] = _preview_list(patch["changed_files"], 100, 512)
+        summary["patch"] = projected
     tokens = record.get("tokens")
     if isinstance(tokens, dict):
         summary["tokens"] = {key: tokens[key] for key in ("input", "cached", "uncached_input", "output", "reasoning")

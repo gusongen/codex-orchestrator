@@ -32,10 +32,32 @@ _SSH_ENV_KEYS = frozenset("""
     SSH_AUTH_SOCK SSH_AGENT_PID KRB5CCNAME
 """.split())
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_MUX_ERRORS = ("ControlSocket", "mux_client", "Broken pipe")
+_MUX_ERRORS = (
+    "ControlSocket", "mux_client", "Broken pipe",
+    "Connection closed by", "Connection reset by peer", "kex_exchange_identification",
+)
+_HOST_KEY_ERROR = re.compile(
+    r"REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|"
+    r"^Offending [^\r\n]+ key in |WARNING: POSSIBLE DNS SPOOFING DETECTED",
+    re.MULTILINE,
+)
 _MIB = 1024 * 1024
 _CHUNK_SIZE = 64 * 1024
 DEFAULT_RELAY_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def host_key_diagnostic(host: HostConfig, *messages: str | None) -> str | None:
+    """Append host-specific guidance to the first OpenSSH host-key error."""
+    if host.backend == "ssh_host":
+        for message in messages:
+            if message and _HOST_KEY_ERROR.search(message):
+                return redact_secrets(
+                    f"{message}\nSSH host-key verification failed for inventory host {host.id} "
+                    f"(ssh_target={host.ssh_target}, ssh_port={host.ssh_port}). "
+                    "Verify the instance's host key fingerprint through a trusted channel "
+                    "before updating the corresponding known_hosts record."
+                )
+    return None
 
 
 class RelayError(RuntimeError):

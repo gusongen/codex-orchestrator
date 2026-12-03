@@ -436,6 +436,139 @@ class SingleRunnerTests(CodexTestCase):
 
 
 class SingleRunnerGitTests(CodexGitTestCase):
+    def test_in_place_implement_diff_uses_dirty_tree_as_baseline(self):
+        nested = self.repo / "nested"
+        nested.mkdir()
+        lines = [f"original {number}\n" for number in range(1, 16)]
+        file_a = self.repo / "A.txt"
+        file_a.write_text("".join(lines))
+        self._commit_fixture()
+        lines[0] = "pre-existing staged edit\n"
+        file_a.write_text("".join(lines))
+        self._git(self.repo, "add", "A.txt")
+        lines[0] = "pre-existing unstaged edit\n"
+        file_a.write_text("".join(lines))
+        (self.repo / "B.txt").write_text("untouched dirty file\n")
+        index = self.repo / ".git" / "index"
+        before = index.read_bytes()
+        self._stub_action("""
+            file_a = target.parent / "A.txt"
+            file_a.write_text(file_a.read_text().replace("original 10\\n", "changed 10\\n"))
+            (target.parent / "C.txt").write_text("new file\\n")
+        """)
+
+        self._run_wrapper("run_codex.sh", "implement", "--dir", nested, "--prompt", "Update A.txt and add C.txt.")
+
+        summary = self._read_json(self.out / "summary.json")
+        patch_meta = summary["patch"]
+        self.assertEqual(patch_meta["basis"], "pre_run_tree")
+        self.assertEqual(patch_meta["capture_status"], "complete")
+        self.assertEqual(patch_meta["changed_files"], ["A.txt", "C.txt"])
+        self.assertNotIn("custody_verified", patch_meta)
+        self.assertEqual(index.read_bytes(), before)
+        patch = (self.out / "changes.patch").read_text()
+        self.assertIn("-original 10\n+changed 10\n", patch)
+        self.assertIn("+++ b/C.txt\n", patch)
+        self.assertIn("+new file\n", patch)
+        self.assertNotIn("pre-existing", patch)
+        self.assertNotIn("B.txt", patch)
+        self.assertEqual(Path(summary["attempt_artifacts"]["patch_file"]).read_text(), patch)
+
+    def test_only_writable_resume_observes_changes(self):
+        args = ("resume", "--id", "test-thread", "--dir", self.repo, "--prompt", "Continue.")
+        self._stub_action("(target / 'A.txt').write_text('resumed edit\\n')\n")
+        self._run_wrapper("run_codex.sh", *args, "--sandbox", "workspace-write")
+        first = self._read_json(self.out / "summary.json")
+        self.assertEqual(first["patch"]["changed_files"], ["A.txt"])
+        self.assertIn("+resumed edit\n", (self.out / "changes.patch").read_text())
+
+        self._stub_action("(target / 'A.txt').write_text('read-only stub edit\\n')\n")
+        self._run_wrapper("run_codex.sh", *args, "--sandbox", "read-only")
+        self.assertNotIn("patch", self._read_json(self.out / "summary.json"))
+        self.assertFalse((self.out / "changes.patch").exists())
+        self.assertTrue(Path(first["patch"]["patch_file"]).is_file())
+
+    def test_in_place_observation_supports_unborn_head_with_or_without_index(self):
+        self._stub_action("(target / 'existing.txt').write_text('worker edit\\n')\n")
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                repo = self.temp / f"unborn-{staged}"
+                self._git(self.temp, "init", "-q", repo)
+                (repo / "existing.txt").write_text("pre-run content\n")
+                index = repo / ".git" / "index"
+                if staged:
+                    self._git(repo, "add", "existing.txt")
+                before = index.read_bytes() if staged else None
+                self._run_wrapper("run_codex.sh", "implement", "--dir", repo, "--prompt", "Edit existing.txt.")
+                summary = self._read_json(self.out / "summary.json")
+                self.assertEqual(summary["patch"]["capture_status"], "complete")
+                self.assertEqual(summary["patch"]["changed_files"], ["existing.txt"])
+                self.assertIn("-pre-run content\n+worker edit\n", (self.out / "changes.patch").read_text())
+                self.assertEqual(index.read_bytes() if index.exists() else None, before)
+
+    def test_in_place_observation_excludes_tracked_and_untracked_output_files(self):
+        self.out = self.repo / "runs[1]"
+        self.out.mkdir()
+        (self.out / "tracked.txt").write_text("original artifact\n")
+        self._commit_fixture()
+        (self.out / "tracked.txt").write_text("staged artifact\n")
+        self._git(self.repo, "add", "runs[1]/tracked.txt")
+        (self.out / "tracked.txt").write_text("unstaged artifact\n")
+        self._stub_action("""
+            (target / "runs[1]" / "tracked.txt").write_text("modified tracked artifact\\n")
+            (target / "runs[1]" / "untracked.txt").write_text("new artifact\\n")
+            sibling = target / "runs1"
+            sibling.mkdir()
+            (sibling / "source.txt").write_text("real source\\n")
+        """)
+
+        self._run_wrapper("run_codex.sh", "implement", "--dir", self.repo, "--prompt", "Add source.txt.")
+
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["patch"]["changed_files"], ["runs1/source.txt"])
+        patch = (self.out / "changes.patch").read_text()
+        self.assertIn("+real source\n", patch)
+        self.assertNotIn("runs[1]", patch)
+
+    def test_in_place_observation_skips_oversized_patch_and_removes_previous_alias(self):
+        args = ("implement", "--dir", self.repo, "--prompt", "Update files.")
+        self._stub_action("(target / 'A.txt').write_text('first edit\\n')\n")
+        self._run_wrapper("run_codex.sh", *args)
+        first = self._read_json(self.out / "summary.json")
+        self.assertTrue((self.out / "changes.patch").is_file())
+        self._stub_action("(target / 'big.txt').write_text(('x' * 1023 + '\\n') * 9216)\n")
+
+        self._run_wrapper("run_codex.sh", *args)
+
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual((summary["status"], summary["exit_code"]), ("ok", 0))
+        self.assertEqual(summary["patch"]["capture_status"], "skipped")
+        self.assertEqual(summary["patch"]["reason"], "patch exceeded 8388608 byte limit")
+        self.assertEqual(summary["patch"]["changed_files"], ["big.txt"])
+        self.assertFalse((self.out / "changes.patch").exists())
+        self.assertNotIn("patch_file", summary["attempt_artifacts"])
+        self.assertEqual(list(Path(summary["attempt_dir"]).glob("*changes.patch*")), [])
+        self.assertTrue(Path(first["patch"]["patch_file"]).is_file())
+
+    def test_in_place_observation_preserves_nonzero_exit_and_writes_empty_patch_for_no_change(self):
+        args = ("implement", "--dir", self.repo, "--prompt", "Update A.txt.")
+        self.env["TEST_CODEX_EXIT"] = "17"
+        self._stub_action("(target / 'A.txt').write_text('partial edit\\n')\n")
+        self._run_wrapper("run_codex.sh", *args, exit_code=17)
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual((summary["status"], summary["exit_code"]), ("error", 17))
+        self.assertIs(summary["patch"]["partial"], True)
+        self.assertIn("+partial edit\n", (self.out / "changes.patch").read_text())
+
+        self.env["TEST_CODEX_EXIT"] = "0"
+        self._run_wrapper("run_codex.sh", *args)
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["patch"]["capture_status"], "complete")
+        self.assertEqual(summary["patch"]["patch_bytes"], 0)
+        self.assertEqual(summary["patch"]["changed_files"], [])
+        self.assertNotIn("partial", summary["patch"])
+        self.assertEqual((self.out / "changes.patch").read_bytes(), b"")
+
     def test_run_codex_allows_self_hosting_with_worktree_flag(self):
         # Run from a committed copy so the test creates worktrees only in its own Git repository.
         scripts = self.repo / SCRIPTS.relative_to(ROOT)
@@ -455,6 +588,7 @@ class SingleRunnerGitTests(CodexGitTestCase):
         self.assertIs(summary["worktree"], True)
         self.assertIs(summary["worktree_preserved"], False)
         self.assertIs(summary["patch"]["custody_verified"], True)
+        self.assertEqual(summary["patch"]["basis"], "base_oid")
 
     def test_run_codex_review_image_selects_read_only_exec(self):
         image = self._image()

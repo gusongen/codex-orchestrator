@@ -302,16 +302,21 @@ def _reconcile_attempt(
             attempt.last_log_change_at = attempt.started_at
         if log_changed:
             attempt.last_log_change_at = now
-        utilization = max((gpu.utilization_pct for gpu in host_rt.gpus if gpu.index in attempt.gpu_ids), default=0)
-        if log_changed or utilization > 0:
+        samples = [gpu.utilization_pct for gpu in host_rt.gpus if gpu.index in attempt.gpu_ids]
+        utilization = max((sample for sample in samples if sample is not None), default=None)
+        if utilization is None and not samples and host.backend == "ssh_host":
+            utilization = 0
+        if log_changed or (utilization is not None and utilization > 0):
             attempt.last_activity_at = now
         silent_s = now - attempt.last_log_change_at
         stall_reason = None
         if task.stall_timeout_s is not None:
-            if utilization < 5 and silent_s >= task.stall_timeout_s:
+            if utilization is not None and utilization < 5 and silent_s >= task.stall_timeout_s:
                 stall_reason = "log_and_gpu_idle"
-            elif utilization >= 5 and silent_s >= (task.log_stall_grace_s or 2 * task.stall_timeout_s):
-                stall_reason = "gpu_spin_no_log"
+            elif (utilization is None or utilization >= 5) and silent_s >= (
+                task.log_stall_grace_s or 2 * task.stall_timeout_s
+            ):
+                stall_reason = "log_stall_unknown_gpu_utilization" if utilization is None else "gpu_spin_no_log"
         if task.timeout_s is not None and now - attempt.started_at > task.timeout_s:
             attempt.cancel_reason = "timeout"
             attempt.state = "cancelling"
@@ -374,7 +379,7 @@ def _unreachable(
 def _external_pressure(gpu: GpuSlotSnapshot, host: HostConfig) -> bool:
     return (
         gpu.external_busy or gpu.memory_used_mb > host.external_mem_threshold_mb
-        or gpu.utilization_pct > host.max_gpu_util_pct
+        or (gpu.utilization_pct is not None and gpu.utilization_pct > host.max_gpu_util_pct)
     )
 
 
@@ -504,6 +509,8 @@ def reconcile_host_probe(
             }))
     host_rt.state = "disk_full" if host_rt.disk_full else ("cordoned" if host_rt.cordoned else "ready")
     host_rt.gpus = [GpuSlotSnapshot.from_dict(gpu.to_dict()) for gpu in snapshot.gpus]
+    host_rt.cluster_capacity = snapshot.cluster_capacity
+    host_rt.sibling_gpu_ids = snapshot.sibling_gpu_ids
 
     for task_id, runtime, attempt in _active_on(state, host.id):
         _reconcile_attempt(
@@ -512,7 +519,8 @@ def reconcile_host_probe(
     managed_gpus = {gpu for runtime in state.tasks.values()
                     if (attempt := runtime.leased_attempt) is not None and attempt.host_id == host.id
                     for gpu in attempt.gpu_ids}
-    _reconcile_external(state, host, host_rt, tasks_by_id, managed_gpus, now, preempts, events)
+    _reconcile_external(state, host, host_rt, tasks_by_id, managed_gpus | set(host_rt.sibling_gpu_ids),
+                        now, preempts, events)
     if host_rt.mount_error:
         host_rt.state = "mount_error"
     if defer_existing_done:
@@ -536,7 +544,7 @@ def _usable_gpus(
 ) -> list[int]:
     if host_cfg.accelerator == "cpu":
         return []
-    excluded = set(host_rt.cordoned_gpus)
+    excluded = set(host_rt.cordoned_gpus) | set(host_rt.sibling_gpu_ids)
     allowed = None if host_cfg.gpu_ids is None else set(host_cfg.gpu_ids)
     free = set()
     for gpu in host_rt.gpus:
@@ -630,6 +638,11 @@ def plan_dispatches(
     leases: dict[str, set[int]] = {host_id: set() for host_id in cluster.hosts}
     cpu_tasks: Counter[str] = Counter()
     active_tasks: Counter[str] = Counter()
+    free_pods = {}
+    for host_id, runtime in state.hosts.items():
+        count = (runtime.cluster_capacity or {}).get("free_pods")
+        if type(count) is int:
+            free_pods[host_id] = count
     unknown_estimates = set()
     drain_by_host: dict[str, float] = {host_id: 0.0 for host_id in cluster.hosts}
     for task_id, runtime in state.tasks.items():
@@ -699,7 +712,16 @@ def plan_dispatches(
             if affinity_key and affinity_key in host_rt.recent_affinity_keys:
                 affinity_bonus += 50.0
             free_gpus = []
-            if task.gpus:
+            if host.backend == "batch_cli":
+                if active_tasks[host_id] >= host.backend_config.get("max_concurrent_jobs", 1):
+                    continue
+                if host_id in free_pods and free_pods[host_id] < task.nodes:
+                    continue
+                if host.accelerator != "cpu":
+                    free_gpus = compute_free_gpus(host, host_rt, leases[host_id], now)
+                    if not free_gpus:
+                        continue
+            elif task.gpus:
                 free_gpus = compute_free_gpus(host, host_rt, leases[host_id], now)
                 if len(free_gpus) < task.gpus:
                     if (
@@ -731,12 +753,17 @@ def plan_dispatches(
                 }))
             continue
         _, _, host_id, free_gpus = min(candidates)
-        gpu_ids = free_gpus[:task.gpus]
+        host = cluster.hosts[host_id]
+        if host.backend == "batch_cli":
+            active_tasks[host_id] += 1
+            if host_id in free_pods:
+                free_pods[host_id] -= task.nodes
+        gpu_ids = free_gpus[:1 if host.backend == "batch_cli" else task.gpus]
         if gpu_ids:
             leases[host_id].update(gpu_ids)
         else:
             cpu_tasks[host_id] += 1
-        assignments.append(_new_assignment(task, runtime, cluster.hosts[host_id], gpu_ids, run_id))
+        assignments.append(_new_assignment(task, runtime, host, gpu_ids, run_id))
         if task.gpus > 1:
             events.extend(_release_task_drains(state, task.id, now))
     return assignments, events

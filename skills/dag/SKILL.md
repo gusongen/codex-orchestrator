@@ -15,6 +15,7 @@ Execute strictly in order:
    * Otherwise split cleanly into `2–3` disjoint modules with explicit `allowed_paths` / `protected_paths` in `manifest.json` (plus Stage 2 integration if glue files exist).
 2. **Stage 0 — Lock Shared Contract & Manifest**:
    * Write `/tmp/codex-orchestrator/<task-id>/contract.md` locking cross-module signatures, schema/dict keys, CLI flags, and verification commands.
+   * For visible UI work entered directly via /dag, apply ../codex-orchestrator/references/frontend-visual-workflow.md: freeze shared tokens and breakpoints in contract.md and run browser visual acceptance on the assembled screen.
    * Write focused `spec-<mod>.md` files (~3–4 KB each) referencing `contract.md` and `/tmp/codex-orchestrator/<task-id>/manifest.json` with per-task `allowed_paths` (and optional `protected_paths`). `run_codex_parallel.sh` automatically injects a public **Parallel Ownership Table** into per-task `effective_spec.md` without modifying source specs.
 3. **Stage 1 — Parallel Managed Worktree Execution & Optional Host Proof-of-Work**:
    * Ensure target checkout is clean (default `--dirty-policy fail`; pass `--dirty-policy head` only to explicitly ignore uncommitted local edits).

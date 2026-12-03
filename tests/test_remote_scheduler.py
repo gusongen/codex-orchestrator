@@ -24,7 +24,7 @@ from codex_orch.remote.gpu_probe import build_probe_request, parse_probe_respons
 from codex_orch.remote.models import (
     AttemptProbeStatus, ClusterConfig, ConfigError, DispatchManifest, GpuSlotSnapshot,
     HostConfig, HostProbeSnapshot, HostRuntime, TaskAttempt, TaskSpec, ValidationError,
-    load_and_merge_additional_tasks, load_cluster_config, load_dispatch_manifest,
+    host_matches_task_static, load_and_merge_additional_tasks, load_cluster_config, load_dispatch_manifest,
 )
 from codex_orch.remote.scheduler import (
     compute_free_gpus, has_active_tasks, mark_dispatch_launch_failed, mark_dispatch_started,
@@ -405,6 +405,37 @@ esac
 
 
 class SchedulerCoreTests(SchedulerTestBase):
+    def test_batch_multi_pod_capacity_and_virtual_job_limit(self):
+        batch = HostConfig("batch", work_root="/batch", backend="batch_cli", gpu_ids=(0, 1),
+                           backend_config={"max_pods_per_job": 4, "max_concurrent_jobs": 2})
+        ssh = HostConfig("ssh", "worker@ssh", "/ssh", gpu_ids=tuple(range(16)))
+        tasks = [TaskSpec(name, "true", nodes=nodes, gpus=gpus) for name, nodes, gpus in
+                 (("large", 4, 16), ("other-large", 4, 16), ("small", 1, 0))]
+        self.assertTrue(host_matches_task_static(batch, tasks[0])[0])
+        self.assertFalse(host_matches_task_static(ssh, tasks[0])[0])
+        self.assertFalse(host_matches_task_static(batch, TaskSpec("too-many", "true", nodes=5))[0])
+        cluster, manifest, specs, state = self.runtime([batch], tasks)
+        slots = [GpuSlotSnapshot(index, utilization_pct=None) for index in range(2)]
+        snapshot = HostProbeSnapshot("batch", True, gpus=slots, cluster_capacity={"free_pods": 5})
+        reconcile_host_probe(state, cluster, specs, snapshot, 0)
+        assignments, _ = plan_dispatches(state, cluster, manifest, 0)
+        self.assertEqual([(item.task_id, item.gpu_ids) for item in assignments],
+                         [("large", [0]), ("small", [1])])
+
+    def test_batch_unknown_utilization_uses_log_stall_grace(self):
+        batch = HostConfig("batch", work_root="/batch", backend="batch_cli")
+        task = TaskSpec("work", "true", stall_timeout_s=5, log_stall_grace_s=30)
+        cluster, manifest, specs, state = self.runtime([batch], [task])
+        slot = GpuSlotSnapshot(0, utilization_pct=None)
+        reconcile_host_probe(state, cluster, specs, HostProbeSnapshot("batch", True, gpus=[slot]), 0)
+        assignments, _ = plan_dispatches(state, cluster, manifest, 0)
+        mark_dispatch_started(state, assignments[0], 0, external_job_id="job/work")
+        snapshot = HostProbeSnapshot("batch", True, gpus=[slot],
+                                     attempts={"work": AttemptProbeStatus(pgid_alive=True, job_state="running")})
+        self.assertEqual(reconcile_host_probe(state, cluster, specs, snapshot, 29)[0], [])
+        preempts, _, events = reconcile_host_probe(state, cluster, specs, snapshot, 30)
+        self.assertEqual([action.reason for action in preempts], ["stall_timeout"])
+        self.assertTrue(any(event.kind == "task_stall_timeout" for event in events))
     def test_busy_without_pid_triggers_external_policies_on_leased_gpu(self):
         for policy in ("skip_gpu", "yield_host", "preempt_gpu"):
             with self.subTest(policy=policy):

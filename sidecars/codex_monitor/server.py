@@ -1,4 +1,4 @@
-"""Serve the read-only Antigravity Codex Monitor on loopback."""
+"""Serve the Antigravity Codex Monitor on loopback."""
 
 import base64
 import hashlib
@@ -6,7 +6,10 @@ import hmac
 import json
 import os
 import signal
+import subprocess
 import sys
+import time
+from threading import Event, Lock, Thread
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
@@ -15,7 +18,7 @@ scripts_dir = str(Path(__file__).resolve().parents[2] / "skills" / "codex-orches
 if scripts_dir not in sys.path:
     sys.path.insert(0, scripts_dir)
 
-from codex_orch import env, live_events, live_state
+from codex_orch import dispatch_view, env, gpu_inventory, live_events, live_state
 
 
 _STATIC = {
@@ -26,6 +29,13 @@ _STATIC = {
 }
 _CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
         "img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'")
+_PROBE_TIMEOUT_S = 30
+_PROBE_TERM_GRACE_S = 0.25
+_MAX_PROBE_BODY = 16 * 1024
+_PROBE_ENTRY = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from codex_orch.gpu_inventory import main; sys.exit(main(sys.argv[2:]))"
+)
 _ETAG_FIELDS = ("run_id", "revision", "phase", "liveness", "result", "events_size", "events_mtime", "title")
 
 
@@ -68,6 +78,73 @@ class MonitorServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, *args, **kwargs):
+        self._probe_lock = Lock()
+        self._probe_stop = Event()
+        self._probe_thread = None
+        super().__init__(*args, **kwargs)
+
+    def is_probe_running(self):
+        with self._probe_lock:
+            return self._probe_thread is not None
+
+    def trigger_gpu_probe(self, *, host_ids, reason):
+        with self._probe_lock:
+            if self._probe_thread is not None:
+                return False, True
+            if self._probe_stop.is_set() or host_ids == []:
+                return False, False
+            command = [sys.executable, "-I", "-B", "-c", _PROBE_ENTRY, scripts_dir,
+                       "--plugin-data", str(self.registry_dir.parents[1]), "--reason", reason]
+            if self.cluster_path is not None:
+                command.extend(("--cluster", str(self.cluster_path)))
+            for host_id in host_ids or ():
+                command.append(f"--host={host_id}")
+            proc = self._probe_launcher(
+                command, start_new_session=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            self._probe_thread = Thread(target=self._reap_probe, args=(proc,), daemon=True)
+            self._probe_thread.start()
+            return True, True
+
+    def _reap_probe(self, proc):
+        try:
+            deadline = time.monotonic() + _PROBE_TIMEOUT_S
+            while not self._probe_stop.is_set() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    return
+                self._probe_stop.wait(min(0.1, max(0, deadline - time.monotonic())))
+            self._terminate_probe(proc)
+        finally:
+            with self._probe_lock:
+                self._probe_thread = None
+
+    def _terminate_probe(self, proc):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        else:
+            # Keep the leader unreaped during the grace period so its group ID remains reserved.
+            time.sleep(_PROBE_TERM_GRACE_S)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.wait()
+
+    def shutdown_probe(self):
+        with self._probe_lock:
+            self._probe_stop.set()
+            thread = self._probe_thread
+        if thread is not None:
+            thread.join()
+
+    def server_close(self):
+        self.shutdown_probe()
+        super().server_close()
+
     def handle_error(self, request, client_address):
         # The default traceback may include request-derived data or registry paths.
         pass
@@ -80,7 +157,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
-        if self.command != "GET":
+        if self.command not in {"GET", "POST"}:
             self._json(405, {"error": "method_not_allowed"}, (("Allow", "GET"),))
             return False
         # BaseHTTPRequestHandler collapses leading slashes. Match the original target.
@@ -136,7 +213,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             segment = unquote(parts[3])
             if segment not in {"", ".", ".."} and not any(char in segment for char in "/\\\0"):
                 run_route = parts[4]
-        if path != "/api/runs" and run_route is None:
+        if path not in {"/api/runs", "/api/dispatch", "/api/gpu"} and run_route is None:
             self._json(404, {"error": "not_found"})
             return
 
@@ -146,18 +223,96 @@ class MonitorHandler(BaseHTTPRequestHandler):
             self._json(401, {"error": "unauthorized"})
             return
 
+        if path == "/api/gpu":
+            payload = gpu_inventory.build_inventory(
+                self.server.registry_dir.parents[1], cluster_path=self.server.cluster_path,
+                probe_in_flight=self.server.is_probe_running(), secret=self.server.ui_token.decode("utf-8"),
+            )
+            self._conditional_json(payload, _etag_for_key(payload))
+            return
+
         scope = _first(params, "scope", "current")
         if scope not in {"current", "all"}:
             self._json(400, {"error": "invalid_scope"})
             return
         filters = {"scope": scope, "conversation_id": _first(params, "conversationId"),
                    "workspace_uris": params.get("workspaceUri", ())}
-        if run_route == "events":
+        if path == "/api/dispatch":
+            self._dispatch(filters)
+        elif run_route == "events":
             self._events(parts[3], params, filters)
         elif run_route == "artifacts":
             self._artifacts(parts[3], filters)
         else:
             self._runs(params, filters)
+
+    def do_POST(self):
+        if self.path.partition("?")[0] != "/api/gpu/probe":
+            self._json(404, {"error": "not_found"})
+            return
+        supplied = self.headers.get("X-Sidecar-Token", "")
+        if not hmac.compare_digest(supplied.encode("utf-8"), self.server.ui_token):
+            self._json(401, {"error": "unauthorized"})
+            return
+
+        try:
+            length = _decimal(self.headers.get("Content-Length", "0"))
+            if length > _MAX_PROBE_BODY or self.headers.get("Transfer-Encoding") is not None:
+                raise ValueError("Invalid probe body length")
+            if length:
+                self.connection.settimeout(5)
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError("Incomplete probe body")
+                payload = json.loads(body)
+            else:
+                payload = {}
+            if not isinstance(payload, dict) or payload.keys() - {"hosts", "reason"}:
+                raise ValueError("Invalid probe request")
+        except (OSError, ValueError, RecursionError):
+            self._json(400, {"error": "invalid_body"})
+            return
+
+        reason = payload.get("reason", "manual")
+        if reason not in ("manual", "auto"):
+            self._json(400, {"error": "invalid_reason"})
+            return
+        hosts = payload.get("hosts")
+        if "hosts" in payload:
+            configured = gpu_inventory.configured_hosts(self.server.cluster_path)
+            if not isinstance(hosts, list) or any(not isinstance(host, str) or host not in configured for host in hosts):
+                self._json(400, {"error": "invalid_host"})
+                return
+        try:
+            started, in_flight = self.server.trigger_gpu_probe(host_ids=hosts, reason=reason)
+        except OSError:
+            self._json(503, {"error": "probe_unavailable"})
+            return
+        self._json(202, {"accepted": True, "in_flight": in_flight, "started": started})
+
+    def _dispatch(self, filters):
+        directory = self.server.registry_dir.parents[1]
+        token = self.server.ui_token.decode("utf-8")
+        runs, paths = [], set()
+        for path, entry in dispatch_view.registry_entries(directory):
+            summary = dispatch_view.read_object(path / "summary.json")
+            workspaces = (entry.get("workspace_root"), entry.get("workspace_dir"), summary.get("workspace_root"))
+            if not any(live_state.matches_scope(
+                {"context": {"conversation_id": entry.get("conversation_id")}, "workspace_dir": workspace},
+                **filters,
+            ) for workspace in workspaces):
+                continue
+            paths.add(str(path))
+            runs.append(dispatch_view.run_details(path, entry, summary, secret=token))
+        runs.sort(key=lambda run: (run["terminal"], -run["updated_at"], run["run_id"], run["run_dir"]))
+        leases = dispatch_view.read_object(directory / "dispatch_leases.json")
+        payload = {
+            "runs": runs,
+            "leases": {"hosts": dispatch_view.lease_details(
+                leases.get("hosts"), paths if filters["scope"] == "current" else None, secret=token)},
+            "active_count": sum(not run["terminal"] and not run.get("stale_controller") for run in runs),
+        }
+        self._conditional_json(payload, _etag_for_key(payload))
 
     def _runs(self, params, filters):
         try:
@@ -237,13 +392,15 @@ class MonitorHandler(BaseHTTPRequestHandler):
             os.close(fd)
 
 
-def create_server(registry_dir, *, token, port=0, static_dir=None):
+def create_server(registry_dir, *, token, port=0, static_dir=None, cluster_path=None, probe_launcher=None):
     if not isinstance(token, str) or not token.strip():
         raise ValueError("A UI token is required")
     ui_token = token.encode("utf-8")
     server = MonitorServer(("127.0.0.1", port), MonitorHandler)
     server.registry_dir = Path(registry_dir)
     server.ui_token = ui_token
+    server.cluster_path = cluster_path
+    server._probe_launcher = subprocess.Popen if probe_launcher is None else probe_launcher
     server.static_dir = Path(static_dir) if static_dir is not None else Path(__file__).resolve().parent / "static"
     server.liveness_cache = {}
     server.continuation_cache = {}
