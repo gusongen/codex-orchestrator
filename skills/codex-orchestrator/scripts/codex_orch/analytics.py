@@ -1,4 +1,4 @@
-"""Aggregate terminal attempt summaries from a local runs directory."""
+"""Aggregate terminal attempt summaries from local runs directories."""
 
 from __future__ import annotations
 
@@ -14,10 +14,11 @@ from fractions import Fraction
 from pathlib import Path
 from statistics import mean
 
-from .single_runner import RUNS_DIR, _uncached_input
+from . import env
+from .single_runner import MAX_DURABLE_SUMMARY_BYTES, RUNS_DIR, _uncached_input
 
 
-MAX_SUMMARY_BYTES = 2 * 1024 * 1024
+MAX_SUMMARY_BYTES = MAX_DURABLE_SUMMARY_BYTES
 MAX_DEPTH = 8
 EXCLUDED_DIRS = {"_worktrees", ".git", "__pycache__", "node_modules"}
 ATTEMPT_NAME = re.compile(r"attempt-[0-9]{3,}")
@@ -58,7 +59,7 @@ def _summary_identity(summary: dict, attempt_path: Path | None = None) -> set[tu
     return keys
 
 
-def _scan(root: Path) -> tuple[list[dict], int, int]:
+def _scan(root: Path, *, exclude: tuple[str, ...] = ()) -> tuple[list[dict], int, int]:
     root = root.absolute()
     attempts = []
     aliases = {}
@@ -72,7 +73,7 @@ def _scan(root: Path) -> tuple[list[dict], int, int]:
         with os.scandir(directory_fd) as entries:
             for entry in entries:
                 name = entry.name
-                if name in EXCLUDED_DIRS:
+                if name in EXCLUDED_DIRS or (*parts, name) == exclude:
                     continue
                 if entry.is_symlink():
                     symlink_skips += 1
@@ -118,6 +119,64 @@ def _scan(root: Path) -> tuple[list[dict], int, int]:
         if run not in canonical_runs and canonical_keys.isdisjoint(_summary_identity(summary)):
             attempts.append(summary)
     return attempts, skipped_files, symlink_skips
+
+
+def _deduplicate(attempts: list[dict]) -> list[dict]:
+    def fallback(summary: dict) -> tuple[str, str | int | float | None] | None:
+        path = summary.get("attempt_dir")
+        started = summary.get("started_at")
+        if isinstance(path, str) and path and type(started) in (str, int, float, type(None)):
+            return os.path.abspath(path), started
+        return None
+
+    identified, unidentified = {}, []
+    seen_locations = set()
+    for summary in attempts:
+        invocation_id = summary.get("invocation_id")
+        if isinstance(invocation_id, str) and invocation_id:
+            identified.setdefault(invocation_id, summary)
+            seen_locations.add(fallback(summary))
+        else:
+            unidentified.append(summary)
+    unique = list(identified.values())
+    for summary in unidentified:
+        key = fallback(summary)
+        if key is None or key not in seen_locations:
+            unique.append(summary)
+            seen_locations.add(key)
+    return unique
+
+
+def _scan_default() -> tuple[list[dict], int, int]:
+    roots = []
+    try:
+        durable = env.plugin_data_dir() / "runs"
+        if stat.S_ISDIR(durable.lstat().st_mode):
+            roots.append(durable)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    try:
+        if stat.S_ISDIR(RUNS_DIR.lstat().st_mode):
+            roots.append(RUNS_DIR)
+    except FileNotFoundError:
+        pass
+
+    attempts = []
+    skipped_files = symlink_skips = 0
+    for index, root in enumerate(roots):
+        exclude = ()
+        if index:
+            # The unconfigured plugin data fallback lives inside the temporary runs tree.
+            durable_path, root_path = roots[0].resolve(), root.resolve()
+            if durable_path == root_path:
+                continue
+            if durable_path.is_relative_to(root_path):
+                exclude = durable_path.relative_to(root_path).parts
+        found, invalid, symlinks = _scan(root, exclude=exclude)
+        attempts.extend(found)
+        skipped_files += invalid
+        symlink_skips += symlinks
+    return _deduplicate(attempts), skipped_files, symlink_skips
 
 
 def _rate(numerator: int, denominator: int) -> float | None:
@@ -193,8 +252,8 @@ def _group_value(value: object) -> str:
     return value if isinstance(value, str) and value.strip() else "unknown"
 
 
-def _report(root: Path) -> dict:
-    attempts, skipped_files, symlink_skips = _scan(root)
+def _report(root: Path | None) -> dict:
+    attempts, skipped_files, symlink_skips = _scan(root) if root is not None else _scan_default()
     grouped = defaultdict(list)
     for attempt in attempts:
         key = tuple(_group_value(attempt.get(field)) for field in ("mode", "model", "effort"))
@@ -242,7 +301,8 @@ def _print_table(report: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="codex-orch analytics", description=__doc__)
-    parser.add_argument("--runs-dir", type=Path, default=RUNS_DIR, help=f"runs directory (default: {RUNS_DIR})")
+    parser.add_argument("--runs-dir", type=Path,
+                        help=f"scan only this directory (default: plugin data receipts and {RUNS_DIR})")
     parser.add_argument("--format", choices=("table", "json"), default="table", help="output format (default: table)")
     args = parser.parse_args(argv)
     try:

@@ -35,6 +35,17 @@ from codex_orch.schema_check import matches_schema, preflight_schema
 
 
 class ConfigAndSchemaTests(SimulatedDispatchTestBase):
+    def test_off_limits_inventory_field_is_a_strict_boolean(self):
+        self.config([self.task("unused")], {"a": self.host(off_limits=True)})
+        self.assertIs(load_cluster_config(self.cluster).hosts["a"].off_limits, True)
+        for value in (0, 1, None, "true"):
+            with self.subTest(value=value):
+                self.config([self.task("unused")], {"a": self.host(off_limits=value)})
+                with self.assertRaises(ValidationError):
+                    load_cluster_config(self.cluster)
+                with self.assertRaisesRegex(ValidationError, "off_limits must be a boolean"):
+                    HostConfig("a", **self.host(off_limits=value))
+
     def test_schema_and_inventory(self):
         reference = SKILL / "references"
         for name in ("cluster-inventory-schema.json", "dispatch-manifest-schema.json"):
@@ -405,6 +416,20 @@ esac
 
 
 class SchedulerCoreTests(SchedulerTestBase):
+    def test_off_limits_host_is_ineligible_after_runtime_uncordon(self):
+        host = self.host(off_limits=True, external_gpu_policy="yield_host", gpu_ids=(0,))
+        cluster, _, specs, state = self.runtime([host], [TaskSpec("work", "true")])
+        runtime = state.hosts[host.id]
+        runtime.cordoned = True
+        runtime.cordon_reason = "external_yield"
+        reconcile_host_probe(state, cluster, specs, HostProbeSnapshot(host.id, True, gpus=[{"index": 0}]), 100)
+        self.assertFalse(runtime.cordoned)
+        assignments, _ = plan_dispatches(state, cluster, specs, state.run_id, 100)
+        self.assertEqual(assignments, [])
+        override = replace(specs["work"], allow_off_limits=True)
+        assignments, _ = plan_dispatches(state, cluster, {"work": override}, state.run_id, 100)
+        self.assertEqual([assignment.host_id for assignment in assignments], [host.id])
+
     def test_batch_multi_pod_capacity_and_virtual_job_limit(self):
         batch = HostConfig("batch", work_root="/batch", backend="batch_cli", gpu_ids=(0, 1),
                            backend_config={"max_pods_per_job": 4, "max_concurrent_jobs": 2})

@@ -7,10 +7,9 @@ description: >-
 ---
 
 # /dispatch
-
-Use `scripts/remote_dispatch.sh` from the installed `codex-orchestrator` skill directory.
-
-**Short-Eval Matrix.** Save this as `short-eval.json` and adapt the eval script and arguments to your project. Define `python` and `repo_dir` in each eligible host's `vars`. Keep `preflight` fast and read-only. Never install packages in `preflight`.
+Use `scripts/remote_dispatch.sh` (or `codex-orch dispatch`) from the installed `codex-orchestrator` skill directory.
+- **Quick Sweep (`submit` / `sweep`):** `codex-orch dispatch sweep --name eval --tags dsw,8ppu --cwd /srv/project --item seed1 --item seed2 --cmd 'python -B eval.py --seed "$DISPATCH_ITEM" --output-dir "$DISPATCH_ITEM_OUT"'` (injects `DISPATCH_ITEM`, `DISPATCH_ITEM_INDEX`, `DISPATCH_ITEM_OUT`; set `"off_limits": true` in `clusters.json` to reserve hosts unless `--allow-off-limits` is passed).
+**Short-Eval Matrix.** Save as `short-eval.json` and adapt to your project (`python` and `repo_dir` in host `vars`; keep `preflight` fast and read-only):
 ```json
 {"version": "1", "run_id": "short-eval", "defaults": {"gpus": 1, "requires_tags": ["8ppu", "dsw"], "allowed_hosts": ["hangzhou-8ppu", "hangzhou-8ppu-b"]},
  "preflight": {"cmd": "{python} -B -c 'import torch' && test -d \"{repo_dir}\"", "timeout_s": 30},
@@ -40,6 +39,6 @@ scripts/remote_dispatch.sh start --manifest ./short-eval.json --run-dir ./runs/s
 5. **Analyze and hand off.** Lightweight results pulled to `<run_dir>/results/<task_id>/` feed directly into `/analyze`. Detached controllers never block the `/handoff` Quiescence Gate and are auto-recorded in `/handoff` Section 9 (`dispatch_runs`, or pass `--dispatch-run-dir <dir>`).
    Use `receipt --run-dir <dir> --task <id> [--artifact <REL>...]` for task evidence and `codex-rsi` v2 transfer-manifest interop.
 
-Use `submit --host <id> --name <task> --cmd '<command>'` for single or queued host-specific jobs, including DLC. It pins `allowed_hosts=(host_id,)`. Use `start --manifest` for cross-host dynamic sweeps. Use `adopt --host <id> --name <task> --job-id <id>` to track an existing `batch_cli` job. Pass `--queue <name>` to reuse a workspace-scoped queue and `--keep-alive-s <seconds>` to keep its controller available during idle periods. Pass `--workspace <dir>` when launching outside the project. Use `triage --run <id-or-prefix> --task <id>` for bounded event and log evidence.
+Use `submit --host <id> --name <task> --cmd '<command>'` for single or queued host-specific jobs, including DLC. It pins `allowed_hosts=(host_id,)`. Use `start --manifest` for sweeps with task-specific settings or DAG dependencies. Use `adopt --host <id> --name <task> --job-id <id>` to track an existing `batch_cli` job. Pass `--queue <name>` to reuse a workspace-scoped queue and `--keep-alive-s <seconds>` to keep its controller available during idle periods. Pass `--workspace <dir>` when launching outside the project. Use `triage --run <id-or-prefix> --task <id>` for bounded event and log evidence.
 
 Set `nodes` for multi-node `batch_cli` tasks and `gpus` for GPUs per node. Task-level `backend_overrides` customize the host adapter configuration for submission. For SSH hosts, `ssh_target: "auto"` resolves the endpoint from the workspace's `AGENTS.md`.

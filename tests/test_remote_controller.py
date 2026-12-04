@@ -34,6 +34,67 @@ from codex_orch.remote.ssh_transport import SshResult
 
 
 class ControllerDispatchTests(SimulatedDispatchTestBase):
+    def test_plan_excludes_off_limits_hosts_and_validates_explicit_pins(self):
+        hosts = {"a": self.host(count=1, off_limits=True), "b": self.host("b", count=1)}
+        self.config([self.task("work", allowed_hosts=["a", "b"])], hosts)
+        args = ("plan", "--cluster", self.cluster, "--manifest", self.manifest, "--live-probe")
+        plan = json.loads(self.cli(*args))
+        self.assertEqual(plan["eligible_hosts"], {"work": ["b"]})
+        self.assertEqual(set(plan["host_gpu_summary"]), {"b"})
+        allowed = json.loads(self.cli(*args, "--allow-off-limits"))
+        self.assertEqual(allowed["eligible_hosts"], {"work": ["a", "b"]})
+        self.assertEqual(set(allowed["host_gpu_summary"]), {"a", "b"})
+        self.config([self.task("work", allowed_hosts=["a"])], hosts)
+        self.assertIn("pins only off-limits hosts", json.loads(self.cli(*args, expected=2))["error"])
+        self.assertEqual(json.loads(self.cli(*args, "--allow-off-limits"))["eligible_hosts"], {"work": ["a"]})
+        overview = json.loads(self.cli("overview", "--cluster", self.cluster))["hosts"]
+        reserved = next(row for row in overview if row["host_id"] == "a")
+        self.assertEqual(reserved["state"], "off_limits")
+        self.assertIsNone(reserved["last_attempt_at"])
+        with patch.object(self.controller, "_spawn", return_value=987654):
+            result = json.loads(self.cli("start", "--cluster", self.cluster, "--manifest", self.manifest,
+                                         "--run-dir", self.run_dir, "--allow-off-limits"))
+        self.assertEqual([entry["host_id"] for entry in result["dispatched"]], ["a"])
+
+    def test_inventory_skips_off_limits_and_classifies_ssh_failures(self):
+        failures = {
+            "timeout": ("ssh_timeout", "ssh: connect to host hidden.invalid: Operation timed out"),
+            "auth": ("ssh_auth_or_hostkey", "Permission denied (publickey) for worker@hidden.invalid"),
+            "hostkey": ("ssh_auth_or_hostkey", "Host key verification failed for hidden.invalid"),
+            "unreachable": ("ssh_unreachable", "ssh: connect to host hidden.invalid: No route to host"),
+            "command": ("command_failed", "/srv/worker/tools: command not found"),
+            "unknown": (None, "unexpected error from hidden.invalid; token=private-value"),
+        }
+        self.config([self.task("unused")], {
+            host_id: self.host(host_id, off_limits=True) for host_id in failures
+        })
+
+        def run_remote(host, *_args, **_kwargs):
+            _, message = failures[host.id]
+            return SshResult(False, 127 if host.id == "command" else 255, "", message, 0)
+
+        with patch("codex_orch.remote.ssh_transport.SshTransport") as transport:
+            transport.return_value.run_remote.side_effect = run_remote
+            for reason in ("auto", "manual"):
+                receipt = gpu_inventory.probe_cluster_once(self.root, host_ids=list(failures), reason=reason,
+                                                            cluster_path=self.cluster)
+                self.assertEqual(receipt["probed_hosts"], 0)
+            transport.assert_not_called()
+            before = gpu_inventory.build_inventory(self.root, cluster_path=self.cluster)
+            self.assertEqual({row["state"] for row in before["hosts"]}, {"off_limits"})
+            receipt = gpu_inventory.probe_cluster_once(self.root, cluster_path=self.cluster, allow_off_limits=True)
+            self.assertEqual(receipt["probed_hosts"], len(failures))
+
+        rows = gpu_inventory.build_inventory(self.root, cluster_path=self.cluster)["hosts"]
+        for row in rows:
+            reason, _ = failures[row["host_id"]]
+            self.assertTrue(row["off_limits"])
+            self.assertEqual(row["error_reason"], reason)
+            self.assertEqual(row["error"], f"GPU probe failed ({reason})" if reason else "GPU probe failed")
+        cache = (self.root / gpu_inventory.CACHE_FILENAME).read_text()
+        for private in ("hidden.invalid", "/srv/worker", "private-value"):
+            self.assertNotIn(private, cache)
+
     def test_global_run_lookup_and_ps(self):
         workspace = self.root / "project"
         workspace.mkdir()

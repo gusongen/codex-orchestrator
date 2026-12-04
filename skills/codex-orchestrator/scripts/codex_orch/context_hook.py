@@ -126,8 +126,13 @@ def _band_notice(
 ) -> dict:
     if band == "checkpoint_fatigue":
         if can_handoff:
-            message = "Recommend a clean `/handoff` now. Repeated in-place compactions have occurred."
-            tip = "已多次压缩，建议用 /handoff 接力"
+            message = "Repeated in-place compactions have occurred. "
+            if mode == "auto":
+                message += AUTO_HANDOFF
+                tip = "已多次压缩，将自动接力"
+            else:
+                message += "Recommend a clean `/handoff` now."
+                tip = "已多次压缩，建议用 /handoff 接力"
         else:
             message = (
                 "Repeated in-place compactions have occurred and this session has reached max_hops. "
@@ -144,10 +149,9 @@ def _band_notice(
             tip = "已达接力跳数上限，可用 /compact 压缩"
         elif mode == "auto":
             message = (
-                "Context pressure is rising. If >= 10 turns or a new phase remain, collect active subagent "
-                "receipts and run `/handoff` at the next safe completed milestone. "
-                "Finish in this session only if the task is nearly complete."
+                "Context pressure is rising. Finish the current step and keep file reads and tool output focused."
             )
+            tip = "已达软水位，请控制读取范围和工具输出"
         else:
             message = (
                 "Context pressure is rising. Finish the current step. If >= 10 turns or a new phase remain, "
@@ -274,7 +278,10 @@ def _pre_invocation(
     if handoff_enabled:
         fired_bands = state.get("fired_bands", [])
         band = assessment.band
-        if band in BANDS and band not in fired_bands:
+        auto_fatigue_at_soft = (
+            band == "soft" and effective_mode == "auto" and can_handoff and assessment.checkpoint_fatigue
+        )
+        if band in BANDS and band not in fired_bands and not auto_fatigue_at_soft:
             covered = BANDS[:BANDS.index(band) + 1]
             state["fired_bands"] = [name for name in BANDS if name in covered or name in fired_bands]
             return _band_notice(assessment, band, effective_mode,

@@ -26,10 +26,12 @@ CODE_EXTS = {
 CODE_BASENAMES = {"Makefile", "Dockerfile"}
 STRICT_EDIT_LIMIT = 10
 PRAGMATIC_EDIT_LIMIT = 30
+STATIC_UI_EDIT_LIMIT = 80
+STATIC_UI_EXTS = {".js", ".mjs", ".jsx", ".ts", ".tsx"}
 DELEGATION_COMMAND_RE = re.compile(r"(?:^|\s)/(?:impl|dag)(?:\s|$)")
 DELEGATION_GUIDANCE = (
     "Write a task Spec under /tmp/codex-orchestrator/<task-id>/spec.md and use "
-    "1-hop `run_codex.sh implement` first. Use `codex-worker` for multi-round repair loops. "
+    "1-hop `run_codex.sh implement` first. "
     "Use `remote-runner` or `/dispatch` for remote SSH/GPU checks."
 )
 SKIP_CODEX_RE = re.compile(
@@ -143,10 +145,15 @@ def evaluate_guard_payload(
         if is_safe_temp_or_config_path(target_path, environ=env) or not is_code_file(target_path):
             return {"decision": "allow"}
 
-        profile = env.get("CODEX_GUARD_PROFILE", "strict").strip().lower()
+        profile = env.get("CODEX_GUARD_PROFILE", "").strip().lower() or "pragmatic"
         limit = STRICT_EDIT_LIMIT
         if profile == "pragmatic" and not DELEGATION_COMMAND_RE.search(last_user):
             limit = PRAGMATIC_EDIT_LIMIT
+            path = Path(os.path.abspath(os.path.expanduser(target_path)))
+            if (path.suffix.lower() in STATIC_UI_EXTS
+                    and any(part in {"site", "static"} for part in path.parts[:-1])
+                    and path.is_file()):
+                limit = STATIC_UI_EDIT_LIMIT
 
         if tool_name in _WRITE_TOOLS:
             content = str(args.get("Content") or args.get("CodeContent") or args.get("content") or "")
@@ -165,19 +172,16 @@ def evaluate_guard_payload(
             )
 
         if tool_name in _EDIT_TOOLS:
-            changed = 0
-            if tool_name == "multi_replace_file_content":
-                chunks = args.get("ReplacementChunks")
-                if isinstance(chunks, list):
-                    for chunk in chunks:
-                        if isinstance(chunk, dict):
-                            old_t = str(chunk.get("TargetContent") or "")
-                            new_t = str(chunk.get("ReplacementContent") or "")
-                            changed += count_changed_lines(old_t, new_t)
-            else:
-                old_t = str(args.get("Target") or args.get("TargetContent") or args.get("old_string") or "")
-                new_t = str(args.get("Replacement") or args.get("ReplacementContent") or args.get("new_string") or "")
-                changed = count_changed_lines(old_t, new_t)
+            chunks = args.get("ReplacementChunks") if tool_name == "multi_replace_file_content" else args.get("Edits")
+            if not isinstance(chunks, list):
+                chunks = [] if tool_name == "multi_replace_file_content" else [args]
+            changed = sum(
+                count_changed_lines(
+                    str(chunk.get("Target") or chunk.get("TargetContent") or chunk.get("old_string") or ""),
+                    str(chunk.get("Replacement") or chunk.get("ReplacementContent") or chunk.get("new_string") or ""),
+                )
+                for chunk in chunks if isinstance(chunk, dict)
+            )
 
             if changed > limit:
                 return _deny(

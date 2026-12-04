@@ -453,7 +453,8 @@ def reconcile_existing_done_tasks(
             for task_id in task_ids:
                 task = tasks_by_id.get(task_id)
                 runtime = state.tasks.get(task_id)
-                if task is None or not task.done_markers or runtime is None or runtime.state != "ready":
+                if (task is None or not task.done_markers or runtime is None or runtime.state != "ready"
+                        or not host_matches_task_static(host, task)[0]):
                     continue
                 if any(attempt.state in ("running", "submitting", "cancelling") for attempt in runtime.attempts):
                     continue

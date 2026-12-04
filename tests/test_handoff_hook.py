@@ -41,7 +41,6 @@ class HookTests(HandoffFixture):
         message = self.message(result)["systemMessage"]
         self.assertTrue(message.startswith(f"[codex-context-handoff:{band}] 上下文 "), message)
         self.assertIn(" tokens（", message)
-        self.assertIn("/handoff", message)
         return message
 
     def assert_nudge(self, result, nudge, *fragments):
@@ -205,7 +204,7 @@ class HookTests(HandoffFixture):
             ("research drift", 40000, (self.noise_plan(40000, reads=20, subagent="Research"),
                                       self.noise_plan(40000, reads=11, subagent="RESEARCH")),
              "180,500 tokens soft budget", ("47 次", "16 次", "40,000 tokens")),
-            ("bundled cap", 160000, (), "240K soft budget", ("16 次",)),
+            ("bundled cap", 160000, (), "290K soft budget", ("16 次",)),
         ):
             with self.subTest(case=case), mock.patch.object(
                 telemetry, "resolve_model_context_limit", wraps=telemetry.resolve_model_context_limit,
@@ -297,18 +296,19 @@ class HookTests(HandoffFixture):
                     self.assertEqual(self.state().get("fired_bands", []), [])
                     continue
                 message = self.assert_band(result, "soft")
-                for fragment in (">= 10 turns or a new phase", "next safe completed milestone"):
-                    self.assertIn(fragment, message)
-                action = ("collect active subagent receipts and run `/handoff`" if mode == "auto"
-                          else "proactively offer `/handoff` or `/compact`")
-                self.assertIn(action, message)
                 if mode == "auto":
-                    self.assertIn("only if the task is nearly complete", message)
+                    self.assertIn("keep file reads and tool output focused", message)
+                    self.assertNotIn("/handoff", message)
+                    self.assertNotIn("receipts", message)
+                else:
+                    for fragment in (">= 10 turns or a new phase", "next safe completed milestone",
+                                     "proactively offer `/handoff` or `/compact`"):
+                        self.assertIn(fragment, message)
                 self.assertEqual(self.hook(), {})
                 self.assert_band(self.hook_with_transcript(soft, checkpoint(2), planner(120000, index=3)), "soft")
 
         self.environ["CODEX_HANDOFF_MODE"] = "auto"
-        self.save_state(is_root=True, hop_index=5)
+        self.save_state(is_root=True, hop_index=12)
         self.write_transcript(soft)
         self.assert_hop_limit_notice("soft", "max_hops", "/compact")
         self.assertEqual(self.hook(), {})
@@ -322,7 +322,7 @@ class HookTests(HandoffFixture):
 
     def test_preinvocation_respects_hop_limit_and_keeps_pressure_urgency(self):
         with self.subTest(scenario="pressure urgency"):
-            calls = self.start_conversation_stub(tags=["codex-handoff", "chain:abc", "hop:5", "handoff-mode:auto"])
+            calls = self.start_conversation_stub(tags=["codex-handoff", "chain:abc", "hop:12", "handoff-mode:auto"])
             for inherited in (False, True):
                 self.environ["CODEX_HANDOFF_MODE"] = "" if inherited else "auto"
                 for band, tokens, urgency in (
@@ -333,17 +333,17 @@ class HookTests(HandoffFixture):
                         if inherited:
                             self.save_state()
                         else:
-                            self.save_state(is_root=True, hop_index=5)
+                            self.save_state(is_root=True, hop_index=12)
                         self.write_transcript(planner(tokens))
                         self.assert_hop_limit_notice(band, urgency, "--max-hops")
-                        self.assertEqual(self.state()["hop_index"], 5)
+                        self.assertEqual(self.state()["hop_index"], 12)
                         if inherited:
                             self.assertEqual(self.state()["chain_handoff_mode"], "auto")
             self.assert_rpc_methods(calls, "GetConversation", "GetConversation")
         with self.subTest(scenario="soft pressure and fatigue"):
             self.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
             self.environ["CODEX_HANDOFF_MODE"] = "auto"
-            self.save_state(hop_index=5)
+            self.save_state(hop_index=12)
             self.write_transcript(planner(120000))
             self.assert_hop_limit_notice("soft", "已达接力跳数上限，可用 /compact 压缩")
             self.write_transcript(planner(120000), checkpoint(2), checkpoint(3))
@@ -351,7 +351,7 @@ class HookTests(HandoffFixture):
         with self.subTest(scenario="below maximum"):
             self.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
             self.environ["CODEX_HANDOFF_MODE"] = "auto"
-            self.save_state(hop_index=4)
+            self.save_state(hop_index=11)
             self.write_transcript(planner(170000))
             self.assertIn("handoff.sh create --packet <packet> --resume-mode auto",
                           self.assert_band(self.hook(), "hard"))
@@ -360,6 +360,13 @@ class HookTests(HandoffFixture):
         self.write_transcript(planner(200000), checkpoint(2), checkpoint(3))
         self.assertIn("已多次压缩", self.assert_band(self.hook(), "checkpoint_fatigue"))
         self.assertEqual(self.hook(lastUserInput="继续实验"), {})
+
+    def test_auto_soft_band_with_checkpoint_fatigue_directs_handoff(self):
+        self.environ["CODEX_HANDOFF_MODE"] = "auto"
+        self.write_transcript(planner(120000), checkpoint(2), checkpoint(3), planner(120000, index=4))
+        message = self.assert_band(self.hook(), "checkpoint_fatigue")
+        self.assertIn("handoff.sh create --packet <packet> --resume-mode auto", message)
+        self.assertEqual(self.hook(), {})
 
     def test_hook_metadata_opt_in_envelopes(self):
         status = "上下文 120,000 / 256,000 tokens（46.9%），可用 /handoff 接力或 /compact 压缩。"
@@ -626,7 +633,7 @@ class HookTests(HandoffFixture):
                        {"lastUserInput": "本轮不用接力"}):
             with self.subTest(fields=fields):
                 self.assert_suppressed("stop_nudged_epoch", event="Stop", **fields)
-        for state in ({"handed_off": True}, {"hop_index": 5}, {"hop_index": 6}):
+        for state in ({"handed_off": True}, {"hop_index": 12}, {"hop_index": 13}):
             with self.subTest(state=state):
                 self.save_state(**state)
                 self.assert_suppressed("stop_nudged_epoch", event="Stop")

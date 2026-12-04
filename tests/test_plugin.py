@@ -29,6 +29,7 @@ GUARD = SCRIPTS / "hook_delegate_guard.py"
 CONTEXT_GUARD = SCRIPTS / "hook_context_guard.py"
 HANDOFF_SH = SCRIPTS / "handoff.sh"
 READ_GUARD = SCRIPTS / "hook_read_guard.py"
+COMMAND_GUARD = SCRIPTS / "hook_command_guard.py"
 RULES = ROOT / "rules" / "AGENTS.md"
 AGENT = ROOT / "agents" / "codex-worker.md"
 REMOTE_RUNNER = ROOT / "agents" / "remote-runner.md"
@@ -130,7 +131,7 @@ class AntigravityPluginTests(TempDirTestCase):
                     for hook in entries
                 ))
         for shim in (
-            GUARD, CONTEXT_GUARD, READ_GUARD, HANDOFF_SH,
+            GUARD, CONTEXT_GUARD, READ_GUARD, COMMAND_GUARD, HANDOFF_SH,
             SCRIPTS / "run_codex.sh", SCRIPTS / "run_codex_parallel.sh", SCRIPTS / "remote_dispatch.sh",
         ):
             self.assertEqual(stat.S_IMODE(shim.stat().st_mode), 0o755, shim)
@@ -406,10 +407,10 @@ class AntigravityPluginTests(TempDirTestCase):
             hooks = json.loads((ROOT / "hooks.json").read_text())
             commands = [entry["command"] for hook in hooks.values() for items in hook.values()
                         for item in items for entry in item.get("hooks", [item])]
-            self.assertEqual(len(commands), 4)
+            self.assertEqual(len(commands), 5)
             self.assertEqual(set(commands), {
                 "python3 -I -B ./" + script.relative_to(ROOT).as_posix()
-                for script in (GUARD, READ_GUARD, CONTEXT_GUARD)
+                for script in (GUARD, READ_GUARD, COMMAND_GUARD, CONTEXT_GUARD)
             })
             environ = {**os.environ, "PYTHONPATH": str(shadow), "HOME": directory}
             environ.pop("PYTHONDONTWRITEBYTECODE", None)
@@ -548,7 +549,11 @@ class AntigravityPluginTests(TempDirTestCase):
         cases = [
             ("new source file", new_code, "deny"),
             ("10 changed lines", edit(10), "allow"),
-            ("11 changed lines", edit(11), "deny"),
+            ("11 changed lines", edit(11), "allow"),
+            ("30 changed lines", edit(30), "allow"),
+            ("31 changed lines", edit(31), "deny"),
+            ("/impl override", edit(11, "/impl Fix the file"), "deny"),
+            ("/dag override", edit(11, "/dag Fix the file"), "deny"),
             ("scattered edits", tool_call("edit_file", source, Target=original,
                                           Replacement="\n".join(scattered)), "allow"),
             *((path, tool_call("write_file", path), expected) for path, expected in (
@@ -570,6 +575,10 @@ class AntigravityPluginTests(TempDirTestCase):
         ]
         inputs = [(None, label, payload, decision) for label, payload, decision in cases]
         for profile, label, payload, decision in (
+            ("strict", "10 changed lines", edit(10), "allow"),
+            ("strict", "11 changed lines", edit(11), "deny"),
+            (" ", "30 changed lines", edit(30), "allow"),
+            (" ", "31 changed lines", edit(31), "deny"),
             ("pragmatic", "25 changed lines", edit(25), "allow"),
             ("pragmatic", "30 changed lines", edit(30), "allow"),
             ("pragmatic", "31 changed lines", edit(31), "deny"),
@@ -585,7 +594,8 @@ class AntigravityPluginTests(TempDirTestCase):
                 response = evaluate_guard_payload(payload, environ=env)
                 self.assertEqual(response["decision"], decision)
                 if decision == "deny":
-                    self.assertRegex(response["reason"], r"run_codex\.sh implement.*codex-worker")
+                    self.assertIn("run_codex.sh implement", response["reason"])
+                    self.assertNotIn("codex-worker", response["reason"])
 
     def test_read_guard_bounds_bytes_and_exempts_only_configured_roots(self):
         def decision(path, env=None, **args):
@@ -673,7 +683,7 @@ class AntigravityPluginTests(TempDirTestCase):
         env = {**disabled, "ANTIGRAVITY_APP_DATA_DIR": "/tmp/app-config"}
         self.assertEqual(decision(write("/tmp/app-config/brain/run_test.sh"), env), "allow")
         self.assertEqual(decision(write("/tmp/app-config/brain-other/run_test.sh"), env), "deny")
-        lines = "\n".join(f"line {index}" for index in range(20))
+        lines = "\n".join(f"line {index}" for index in range(31))
         for host in ("antigravity", "gemini-cli"):
             for name, args, expected in (
                 ("replace", {"old_string": lines, "new_string": lines}, "allow"),
@@ -691,8 +701,8 @@ class AntigravityPluginTests(TempDirTestCase):
             ("write_file", {"Content": "print(1)"}, "write_file", {"content": "print(1)"}, "deny"),
             ("edit_file", {"Target": "old", "Replacement": "new"},
              "replace", {"old_string": "old", "new_string": "new"}, "allow"),
-            ("edit_file", {"Replacement": "new\n" * 11},
-             "replace", {"new_string": "new\n" * 11}, "deny"),
+            ("edit_file", {"Replacement": "new\n" * 31},
+             "replace", {"new_string": "new\n" * 31}, "deny"),
         ):
             antigravity = {"toolCall": {"name": tool, "args": {"Path": target, **args}}}
             gemini = {"tool_name": gemini_tool, "tool_input": {"file_path": target, **gemini_args}}

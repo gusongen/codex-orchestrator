@@ -486,6 +486,29 @@ class HandoffValidationAndInspectTests(HandoffFixture):
             self.assertTrue(valid, errors)
             self.assertEqual(info["referenced_paths"], [str(evidence)])
 
+    def test_web_routes_are_ignored_but_local_and_explicit_paths_are_validated(self):
+        text = self.packet_text(
+            section7="Poll /api/v1/status and open `/plots/keyframes` or [the UI](/plots/keyframes).",
+        )
+        draft = self.write_packet(text)
+        self.assertEqual(self.invoke("validate", "--packet", draft)["referenced_paths"], [])
+        self.assertEqual(self.invoke("create", "--packet", draft, "--dry-run")["status"], "dry_run")
+
+        missing = self.workspace / "plots" / "keyframes"
+        uri = "file:///plots/" + self.root.name
+        for reference in (str(missing), uri):
+            with self.subTest(reference=reference):
+                draft = self.write_packet(text.replace("Poll ", f"Read `{reference}`. Poll "))
+                result = self.invoke("validate", "--packet", draft, "--workspace", self.workspace, exit_code=2)
+                self.assertIn("Referenced path does not exist", result["errors"][0])
+                self.invoke("create", "--packet", draft, "--workspace", self.workspace, "--dry-run", exit_code=2)
+
+        mounted_workspace = Path("/mnt/cpfs/team/project")
+        mounted_artifact = mounted_workspace / "missing.json"
+        self.assertEqual(list(handoff._referenced_paths(
+            f"`/plots/keyframes` and `{mounted_artifact}`", (mounted_workspace,),
+        )), [mounted_artifact])
+
     def test_validate_and_create_reject_missing_path_references(self):
         self.environ["HOME"] = str(self.root)
         given_workspace = "/mnt/cpfs/codex-handoff-missing"

@@ -187,7 +187,7 @@ class TelemetryTests(HandoffFixture):
             result = self.read_telemetry()
         self.assert_telemetry(result, active_tokens=350000, active_model=response["model"],
                               recent_models=(response["model"],), last_planner_step_index=1)
-        self.assertEqual(telemetry.evaluate_context_band(result, self.config).band, "hard")
+        self.assertEqual(telemetry.evaluate_context_band(result, self.config).band, "soft")
         self.assertEqual(decode.call_count, 1)
 
     def test_transcript_quality_and_malformed_inputs_fail_open(self):
@@ -324,7 +324,7 @@ class TelemetryTests(HandoffFixture):
 
     def test_context_limits_and_threshold_boundaries(self):
         for model, limit, soft, hard, emergency in (
-            ("gemini-4-hydrogen-high", 512000, 230400, 332800, 409600),
+            ("gemini-4-hydrogen-high", 512000, 290000, 370000, 409600),
             (MODEL, 256000, 115200, 166400, 204800),
             ("claude-sonnet-4-6", 160000, 72000, 104000, 128000),
             ("gemini-3-1-pro-high", 128000, 57600, 83200, 102400),
@@ -559,9 +559,23 @@ class TelemetryTests(HandoffFixture):
                 self.assertIs(config["mode_explicit"], explicit)
                 self.assertEqual(config["max_hops"], 3)
                 self.assertTrue(config["archive_old"])
-                self.write_transcript(planner(1000))
+                self.write_transcript(planner(1000, model="gemini-4-hydrogen-high"))
                 assessed = telemetry.evaluate_context_band(self.read_telemetry(), config)
                 self.assert_telemetry(assessed, soft_threshold=900, hard_threshold=1000, band="hard")
+
+    def test_large_window_threshold_and_ratio_overrides(self):
+        self.write_transcript(planner(120000, model="gemini-4-hydrogen-high"))
+        transcript = self.read_telemetry()
+        for limit, expected in ((499999, (224999, 324999)), (500000, (285000, 365000))):
+            with self.subTest(limit=limit):
+                config = {**self.config, "context_limit_rules": [{"pattern": ".*", "limit": limit}]}
+                assessment = telemetry.evaluate_context_band(transcript, config)
+                self.assertEqual((assessment.soft_threshold, assessment.hard_threshold), expected)
+        config = resolve_context_handoff_config(environ={
+            "CODEX_HANDOFF_SOFT_RATIO": "0.4", "CODEX_HANDOFF_HARD_RATIO": "0.6",
+        })
+        assessment = telemetry.evaluate_context_band(transcript, config)
+        self.assert_telemetry(assessment, soft_threshold=204800, hard_threshold=307200)
 
     def test_redaction_and_child_environment(self):
         for secret in (f"x-antigravity-csrf-token: {MOCK_CSRF}", f'ANTIGRAVITY_CSRF_TOKEN="{MOCK_CSRF}"'):

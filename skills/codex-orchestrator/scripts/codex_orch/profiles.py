@@ -26,9 +26,14 @@ DEFAULT_CONTEXT_HANDOFF: dict = {
     "soft_cap_tokens": 240000,
     "hard_ratio": 0.65,
     "hard_cap_tokens": 340000,
+    "large_window_min_tokens": 500000,
+    "large_window_soft_ratio": 0.57,
+    "large_window_soft_cap_tokens": 290000,
+    "large_window_hard_ratio": 0.73,
+    "large_window_hard_cap_tokens": 370000,
     "emergency_ratio": 0.80,
     "checkpoint_fatigue_count": 2,
-    "max_hops": 5,
+    "max_hops": 12,
     "default_context_limit": 160000,
     "context_limit_rules": [
         {
@@ -78,16 +83,32 @@ def _validate_context_handoff(config: object) -> None:
         raise ValueError("context_handoff must be an object")
     if config.get("default_mode") not in _HANDOFF_MODES:
         raise ValueError("invalid context_handoff.default_mode")
-    soft, hard, emergency = (config.get(key) for key in ("soft_ratio", "hard_ratio", "emergency_ratio"))
-    if (any(type(value) not in (float, int) for value in (soft, hard, emergency))
-            or not 0 < soft < hard < emergency <= 1):
-        raise ValueError("context_handoff ratios must increase from soft to hard to emergency within (0, 1]")
-    for key in ("soft_cap_tokens", "hard_cap_tokens", "checkpoint_fatigue_count", "max_hops",
-                "default_context_limit"):
+    # Profile files created before large-window settings were introduced remain valid.
+    large_defaults = {key: value for key, value in DEFAULT_CONTEXT_HANDOFF.items()
+                      if key.startswith("large_window_")}
+    has_large_ratios = any(key in config for key in ("large_window_soft_ratio", "large_window_hard_ratio"))
+    config = {**large_defaults, **config}
+    for prefix in ("", "large_window_"):
+        soft, hard, emergency = (
+            config.get(key) for key in (f"{prefix}soft_ratio", f"{prefix}hard_ratio", "emergency_ratio")
+        )
+        if prefix and not has_large_ratios:
+            emergency = DEFAULT_CONTEXT_HANDOFF["emergency_ratio"]
+        label = "large-window " if prefix else ""
+        if (any(type(value) not in (float, int) for value in (soft, hard, emergency))
+                or not 0 < soft < hard < emergency <= 1):
+            raise ValueError(
+                f"context_handoff {label}ratios must increase from soft to hard to emergency within (0, 1]"
+            )
+        soft_key, hard_key = f"{prefix}soft_cap_tokens", f"{prefix}hard_cap_tokens"
+        for key in (soft_key, hard_key):
+            if not _positive_int(config.get(key)):
+                raise ValueError(f"context_handoff.{key} must be a positive integer")
+        if config[soft_key] > config[hard_key]:
+            raise ValueError(f"context_handoff.{soft_key} must not exceed {hard_key}")
+    for key in ("checkpoint_fatigue_count", "max_hops", "default_context_limit", "large_window_min_tokens"):
         if not _positive_int(config.get(key)):
             raise ValueError(f"context_handoff.{key} must be a positive integer")
-    if config["soft_cap_tokens"] > config["hard_cap_tokens"]:
-        raise ValueError("context_handoff.soft_cap_tokens must not exceed hard_cap_tokens")
 
     if "noise_nudge" in config:
         noise = config["noise_nudge"]
@@ -258,6 +279,7 @@ def resolve_context_handoff_config(
             continue
         if 0 < ratio < 1:
             config[key] = ratio
+            config[f"large_window_{key}"] = ratio
     return config
 
 

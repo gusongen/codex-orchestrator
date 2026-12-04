@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections import deque
 from contextlib import contextmanager, nullcontext
@@ -34,6 +36,15 @@ from . import __version__
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 RUNS_DIR = Path("/tmp/codex-orchestrator")
 RESUME_BLOAT_TOKEN_THRESHOLD = 500_000
+RESUME_CUMULATIVE_INPUT_THRESHOLD = 1_500_000
+MAX_DURABLE_SUMMARY_BYTES = 2 * 1024 * 1024
+MAX_DURABLE_VERIFICATION_BYTES = 256 * 1024
+DURABLE_RUNS_MAX_BYTES = 500 * 1024 * 1024
+DURABLE_RUN_MAX_AGE_S = 14 * 86400
+_UNBORN_HEAD_ERROR = (
+    "Git repository has an unborn HEAD (no commits yet); create an initial commit "
+    "(e.g. git commit -m init) or run in a plain non-Git directory"
+)
 HTTPS_PROXY_MODEL_PROVIDER = "openai_http"
 _PROXY_VARIABLES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
 _TOP_LEVEL_CONFIG_KEY = re.compile(r"""^([A-Za-z0-9_-]+|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')[ \t]*=""")
@@ -536,7 +547,9 @@ def preflight_host(options, target, is_git, out, *, mode_timeout):
     head = None
     if is_git and (options.mode == "implement" or requires_head):
         head = git(target, "rev-parse", "--verify", "HEAD^{commit}")
-    if requires_head and (head is None or head.returncode):
+        if head.returncode and (requires_head or explicit):
+            raise UsageError(_UNBORN_HEAD_ERROR)
+    if requires_head and head is None:
         raise UsageError("--worktree and TDD options require a Git worktree with a valid HEAD")
     if options.mode != "implement":
         if explicit:
@@ -545,8 +558,6 @@ def preflight_host(options, target, is_git, out, *, mode_timeout):
     base_oid, repo = None, target
     if head is not None:
         if head.returncode:
-            if explicit:
-                raise UsageError("host verification and path policy options require a valid Git HEAD")
             return None
         base_oid = head.stdout.decode("ascii").strip()
         repo = Path(os.fsdecode(git_checked(target, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
@@ -855,6 +866,11 @@ def preflight(options):
                     f"prior uncached input tokens ({prior.uncached_input_tokens:,}) >= "
                     f"{RESUME_BLOAT_TOKEN_THRESHOLD:,}"
                 )
+            if prior.input_tokens >= RESUME_CUMULATIVE_INPUT_THRESHOLD:
+                bloat_reasons.append(
+                    f"prior cumulative input tokens ({prior.input_tokens:,}) >= "
+                    f"{RESUME_CUMULATIVE_INPUT_THRESHOLD:,}"
+                )
             if prior.status in ("timeout", "stall_timeout"):
                 bloat_reasons.append(f"prior session ended with status '{prior.status}'")
     speed_explicit = bool(options.speed)
@@ -874,8 +890,11 @@ def preflight(options):
     for warning in [*warnings, *verbosity_warnings]:
         print(warning, file=sys.stderr)
     if bloat_reasons:
+        advice = ("start a fresh implement from compact facts if progress stalls."
+                  if prior.input_tokens >= RESUME_CUMULATIVE_INPUT_THRESHOLD
+                  else "prefer a fresh implement/consult run to avoid context bloat.")
         print(f"warning: resuming thread {prior.thread_id} despite {', '.join(bloat_reasons)}; "
-              "prefer a fresh implement/consult run to avoid context bloat.", file=sys.stderr)
+              f"{advice}", file=sys.stderr)
     run = Run(options, target, out, is_git, executable, model, effort, speed, speed_explicit, verbosity, host,
               prior, bloat_reasons, model_provider=_resolve_model_provider(options, prior),
               reasoning_summary=_resolve_reasoning_summary(options, config, model, prior))
@@ -945,6 +964,159 @@ def write_json(path, value):
         stream.write((json.dumps(value, indent=2) + "\n").encode("utf-8"))
 
 
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+@contextmanager
+def _receipt_directory(path, *, parent_fd=None, create=False):
+    """Open each component without traversing symlinks in the artifact tree."""
+    if parent_fd is None:
+        path = path.absolute()
+        # Allow the operating system's standard temporary directory aliases.
+        for alias in (Path("/tmp"), Path("/var")):
+            if path == alias or alias in path.parents:
+                path = alias.resolve() / path.relative_to(alias)
+                break
+        fd = os.open(path.anchor, _DIRECTORY_FLAGS)
+        parts = path.parts[1:]
+    else:
+        fd = os.dup(parent_fd)
+        parts = path.parts
+    try:
+        for part in parts:
+            if parent_fd is not None and part == "..":
+                raise ValueError("Receipt paths cannot traverse parent directories")
+            if create:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, _DIRECTORY_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_receipt(directory_fd, name, limit):
+    if not stat.S_ISREG(os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_mode):
+        raise ValueError(f"{name} must be a regular file")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError(f"{name} must be a bounded regular file")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{name} exceeds its byte limit")
+    return data
+
+
+def _write_receipt(directory_fd, name, data):
+    temp = f".{name}.{uuid.uuid4().hex}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temp, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        try:
+            os.unlink(temp, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _durable_usage(runs_fd):
+    total = 0
+    completed = []
+    with os.scandir(runs_fd) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            size = 0
+            has_summary = False
+            for directory, _, files, directory_fd in os.fwalk(entry.name, follow_symlinks=False, dir_fd=runs_fd):
+                parts = Path(directory).parts
+                attempt = len(parts) == 3 and parts[1] == "attempts" and re.fullmatch(r"attempt-[0-9]{3,}", parts[2])
+                for name in files:
+                    file_info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    if stat.S_ISREG(file_info.st_mode):
+                        size += file_info.st_size
+                        # The summary is published last and marks a completed durable receipt.
+                        if attempt and name == "summary.json":
+                            has_summary = True
+            if has_summary:
+                total += size
+                completed.append((info.st_mtime, entry.name, size))
+    return total, completed
+
+
+def _prune_durable_runs(runs_fd, *, keep_name=None):
+    total, completed = _durable_usage(runs_fd)
+    cutoff = time.time() - DURABLE_RUN_MAX_AGE_S
+    for modified, name, size in sorted(completed):
+        if name == keep_name:
+            continue
+        if modified >= cutoff and total <= DURABLE_RUNS_MAX_BYTES:
+            break
+        with _receipt_directory(Path(name), parent_fd=runs_fd) as run_fd:
+            for _, directories, files, fd in os.fwalk(".", topdown=False, follow_symlinks=False, dir_fd=run_fd):
+                for child in (*directories, *files):
+                    if stat.S_ISDIR(os.stat(child, dir_fd=fd, follow_symlinks=False).st_mode):
+                        os.rmdir(child, dir_fd=fd)
+                    else:
+                        os.unlink(child, dir_fd=fd)
+        os.rmdir(name, dir_fd=runs_fd)
+        total -= size
+
+
+def _mirror_terminal_receipt(run, attempt):
+    try:
+        with _receipt_directory(attempt.directory) as source_fd:
+            summary = _read_receipt(source_fd, "summary.json", MAX_DURABLE_SUMMARY_BYTES)
+            try:
+                verification = _read_receipt(source_fd, "verification.json", MAX_DURABLE_VERIFICATION_BYTES)
+            except (OSError, ValueError):
+                verification = None
+        with _receipt_directory(env.plugin_data_dir() / "runs", create=True) as runs_fd:
+            fcntl.flock(runs_fd, fcntl.LOCK_EX)
+            out_path = os.path.abspath(run.out)
+            basename = Path(out_path).name or "run"
+            suffix = hashlib.sha256(os.fsencode(out_path)).hexdigest()[:16]
+            if basename in _SESSION_SEARCH_EXCLUDED_DIRS or basename == "summary.json":
+                basename = f"run-{suffix}"
+            key, collision = basename, 0
+            while True:
+                with _receipt_directory(Path(key), parent_fd=runs_fd, create=True) as run_fd:
+                    relative = Path("attempts") / attempt.directory.name
+                    with _receipt_directory(relative, parent_fd=run_fd, create=True) as attempt_fd:
+                        try:
+                            previous = _read_receipt(attempt_fd, "summary.json", MAX_DURABLE_SUMMARY_BYTES)
+                        except FileNotFoundError:
+                            if verification is not None:
+                                _write_receipt(attempt_fd, "verification.json", verification)
+                            else:
+                                # Clear an optional artifact left by an interrupted publication.
+                                try:
+                                    os.unlink("verification.json", dir_fd=attempt_fd)
+                                except FileNotFoundError:
+                                    pass
+                            _write_receipt(attempt_fd, "summary.json", summary)
+                            os.utime(run_fd, None)
+                            break
+                        if previous == summary:
+                            break
+                # An explicit output directory may reuse a basename or restart numbering after cleanup.
+                collision += 1
+                key = f"run-{suffix}-{collision}"
+            _prune_durable_runs(runs_fd, keep_name=key)
+    except (OSError, RuntimeError, ValueError):
+        # Local attempt publication remains authoritative if durable storage is unavailable.
+        pass
+
+
 def publish(run, attempt, summary):
     # Attempt summaries refer to their own files. The compatibility summary
     # and its aliases can advance without changing that evidence.
@@ -952,6 +1124,7 @@ def publish(run, attempt, summary):
     for key in ("last_message", "events", "stderr", "summary_json"):
         historical[key] = str(attempt.file(ARTIFACT_NAMES[key]))
     write_json(attempt.file("summary.json"), historical)
+    _mirror_terminal_receipt(run, attempt)
     with (attempt.directory.parent / ".publish.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:

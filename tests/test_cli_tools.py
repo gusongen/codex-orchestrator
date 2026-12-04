@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import subprocess
+from pathlib import Path
 from unittest import mock
 
 if __package__:
@@ -49,6 +50,28 @@ class AnalyticsCliTests(TempDirTestCase):
         report = self._run()
         self.assertEqual(report["total_attempts"], 2)
         self.assertEqual(report["overall"]["completed"], 1)
+
+    def test_default_scan_merges_receipts_and_explicit_scan_stays_isolated(self):
+        plugin_data = self.temp / "plugin-data"
+        receipt = plugin_data / "runs/run/attempts"
+        temporary = self.runs / "run/attempts"
+        original = {"status": "ok", "attempt_dir": str(temporary / "attempt-001"), "started_at": "first"}
+        for root in (receipt, temporary):
+            self._write(root / "attempt-001", original)
+            self._write(root / "attempt-002", {**original, "started_at": "second"})
+        self._write(receipt / "attempt-003", {"status": "failed", "invocation_id": "durable-only"})
+        with mock.patch.dict(os.environ, {"CODEX_ORCH_PLUGIN_DATA": str(plugin_data)}), \
+                mock.patch.object(analytics, "RUNS_DIR", self.runs):
+            default = run_cli(analytics.main, ["--format", "json"])
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual(json.loads(default.stdout)["total_attempts"], 3)
+            self.assertEqual(self._run()["total_attempts"], 2)
+            self.assertEqual(self._run(plugin_data / "runs")["total_attempts"], 3)
+            receipt.parent.parent.rename(plugin_data / "elsewhere")
+            (plugin_data / "runs").symlink_to(plugin_data / "elsewhere", target_is_directory=True)
+            default = run_cli(analytics.main, ["--format", "json"])
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual(json.loads(default.stdout)["total_attempts"], 2)
 
     def test_falls_back_to_legacy_or_unreadable_attempts(self):
         self._write(self.runs / "legacy", {"status": "ok"})
@@ -181,13 +204,91 @@ class DoctorCliTests(TempDirTestCase):
         self.env["CODEX_HOME"] = str(self.temp)
         (self.temp / "models_cache.json").write_text("invalid", encoding="utf-8")
         before = sorted(self.temp.iterdir())
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(doctor, "_disk_space_check", side_effect=AssertionError), \
+                mock.patch.object(doctor.subprocess, "run", side_effect=AssertionError):
+            result = run_cli(doctor.main, ["--json", "--codex-bin", str(self.codex)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(json.loads(result.stdout)), {"ok", "checks"})
         checks = self._run()
         self.assertEqual(set(checks), {"python", "executables", "profiles", "hooks", "plugin_data"})
         self.assertTrue(all(check["status"] == "ok" for check in checks.values()))
         self.assertEqual(checks["plugin_data"]["detail"], "absent (unused)")
-        self.assertEqual(checks["hooks"]["commands"], 4)
+        self.assertEqual(checks["hooks"]["commands"], 5)
         self.assertEqual(self._run(smoke=True), checks)
         self.assertEqual(sorted(self.temp.iterdir()), before)
+
+    def test_operational_reports_advisories_without_touching_git_or_state(self):
+        plugin = self.temp / "plugin"
+        plugin.mkdir()
+        hook = plugin / "hooks.json"
+        hook.write_text('{"guard":{"Stop":[{"command":"python3 -B"}]}}')
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(plugin), *args], env=self.env, capture_output=True, check=True)
+
+        git("init", "-q")
+        git("add", "hooks.json")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Initial commit")
+        git("config", "filter.doctor-test.clean", "touch filter-ran && cat")
+        git("config", "filter.doctor-test.required", "true")
+        (plugin / ".git/info/attributes").write_text("hooks.json filter=doctor-test\n")
+        hook.write_text(hook.read_text() + "\n")
+        index = plugin / ".git/index"
+        before = index.read_bytes(), index.stat().st_mtime_ns
+        lock = index.with_name("index.lock")
+        lock.write_text("existing lock")
+        self.data.mkdir(mode=0o700)
+        registry = self.data / "dispatch_runs.json"
+        registry.write_text(json.dumps({"runs": {
+            "missing": {"controller_pid": None, "terminal": False, "updated_at": 10},
+            "dead": {"controller_pid": 123, "terminal": False, "updated_at": 20},
+            "alive": {"controller_pid": 456, "terminal": False, "updated_at": 30},
+            "denied": {"controller_pid": 789, "terminal": False, "updated_at": 40},
+            "recent": {"controller_pid": None, "terminal": False, "updated_at": 401},
+            "terminal": {"controller_pid": None, "terminal": True, "updated_at": 50},
+        }}))
+        clusters = Path(self.env["HOME"]) / ".config/codex-orchestrator/clusters.json"
+        clusters.parent.mkdir(parents=True)
+        clusters.write_text('{"hosts":{"a":{"off_limits":true,"monitor_probe":"off"},"b":{"monitor_probe":"auto"}}}')
+        self.env.pop("CODEX_ORCH_CLUSTER_CONFIG", None)
+        inputs = {path: path.read_bytes() for path in (hook, lock, registry, clusters)}
+
+        def kill(pid, signal):
+            self.assertEqual(signal, 0)
+            if pid == 123:
+                raise ProcessLookupError
+            if pid == 789:
+                raise PermissionError
+
+        with mock.patch.object(doctor, "PLUGIN_ROOT", plugin), mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(doctor.time, "time", return_value=4000), \
+                mock.patch.object(doctor.os, "kill", side_effect=kill), \
+                mock.patch.object(doctor.shutil, "disk_usage", return_value=mock.Mock(total=100, free=14)) as disk:
+            args = ["--operational", "--codex-bin", str(self.codex)]
+            result = run_cli(doctor.main, [*args, "--json"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["ok"])
+            checks = report["operational"]
+            self.assert_fields(checks["disk_space"], status="advisory", free_bytes=14, free_pct=14.0)
+            disk.assert_called_once_with(self.data.parent)
+            self.assert_fields(checks["plugin_git_status"], status="advisory", modified_count=1)
+            self.assert_fields(checks["dispatch_registry"], status="advisory", stale_count=2,
+                               stale_runs=["dead", "missing"])
+            self.assert_fields(checks["cluster_config"], status="ok", total_hosts=2, off_limits_hosts=1,
+                               monitor_probe_off_hosts=1)
+            text = run_cli(doctor.main, args)
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("Operational checks", text.stdout)
+            for name in checks:
+                self.assertIn(name, text.stdout)
+            self.assertIn('"dead"', text.stdout)
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), before)
+        self.assertFalse((plugin / "filter-ran").exists())
+        self.assertEqual({path: path.read_bytes() for path in inputs}, inputs)
+        self.assertEqual(list(self.data.iterdir()), [registry])
 
     def test_invalid_arguments_exit_two(self):
         self.assertIn("unrecognized arguments", self._run("--unknown", expected=2).stderr)

@@ -8,7 +8,9 @@ import os
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -185,12 +187,127 @@ def _models_cache_check(path: Path, config: dict | None) -> dict:
             "matched_models": matched_models, "missing_models": missing_models, "missing_efforts": missing_efforts}
 
 
+def _disk_space_check(path: Path | None) -> dict:
+    try:
+        directory = path.parent if path is not None else Path.home()
+        try:
+            usage = shutil.disk_usage(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            directory = Path.home()
+            usage = shutil.disk_usage(directory)
+        free_pct = 100.0 * usage.free / usage.total if usage.total else 0.0
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"status": "advisory", "detail": str(exc)}
+    return {"status": "advisory" if free_pct < 15.0 else "ok", "path": str(directory),
+            "free_bytes": usage.free, "free_pct": free_pct,
+            "detail": f"{usage.free} bytes free ({free_pct:.1f}%) at {directory}"}
+
+
+def _plugin_git_status(plugin_root: Path) -> dict:
+    git_env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+    git_env.pop("GIT_CONFIG", None)
+    command = ["git", "-C", str(plugin_root), "--no-optional-locks"]
+    try:
+        # A status refresh can invoke configured clean filters even with optional locks disabled.
+        filters = subprocess.run(
+            [*command, "config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|required)$"],
+            env=git_env, capture_output=True, timeout=10, check=False,
+        )
+        if filters.returncode not in (0, 1):
+            return {"status": "advisory", "detail": "Could not read Git filter configuration safely."}
+        overrides = ["-c", "core.fsmonitor=false"]
+        for key in sorted(set(filters.stdout.rstrip(b"\0").split(b"\0")) - {b""}):
+            value = "false" if key.endswith(b".required") else ""
+            overrides.extend(("-c", f"{os.fsdecode(key)}={value}"))
+        # Ignore submodule worktree dirtiness to avoid running status with a separate repository's filters.
+        result = subprocess.run(
+            [*command, *overrides, "status", "--porcelain", "--ignore-submodules=dirty"],
+            env=git_env, capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return {"status": "advisory", "detail": str(exc)}
+    if result.returncode:
+        return {"status": "advisory", "detail": "Plugin Git status is unavailable. Check that it is a Git checkout."}
+    modified = len(result.stdout.splitlines())
+    return {"status": "advisory" if modified else "ok", "modified_count": modified,
+            "detail": f"{modified} changed or untracked paths"}
+
+
+def _config_mapping(path: Path, key: str) -> dict:
+    data = _read_json(path)
+    if not isinstance(data, dict) or not isinstance(data.get(key), dict):
+        raise ValueError(f"expected a {key} object")
+    entries = data[key]
+    if any(not isinstance(entry, dict) for entry in entries.values()):
+        raise ValueError(f"expected objects within {key}")
+    return entries
+
+
+def _controller_missing(pid: object) -> bool:
+    if pid is None:
+        return True
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass
+    return False
+
+
+def _dispatch_registry_check(path: Path | None) -> dict:
+    result = {"stale_count": 0, "stale_runs": []}
+    if path is None:
+        return {**result, "status": "advisory", "detail": "Plugin data directory is unavailable."}
+    registry = path / "dispatch_runs.json"
+    result["path"] = str(registry)
+    try:
+        entries = _config_mapping(registry, "runs")
+    except FileNotFoundError:
+        return {**result, "status": "ok", "detail": "No dispatch registry found."}
+    except (OSError, ValueError, RecursionError) as exc:
+        return {**result, "status": "advisory", "detail": str(exc)}
+
+    cutoff = time.time() - 3600
+    stale = []
+    for key, entry in sorted(entries.items()):
+        updated_at = entry.get("updated_at")
+        if (entry.get("terminal") is not True and type(updated_at) in (int, float)
+                and -float("inf") < updated_at < cutoff and _controller_missing(entry.get("controller_pid"))):
+            stale.append(key)
+    detail = f"{len(stale)} stale dispatch runs older than 3600 seconds without a live controller."
+    return {**result, "status": "advisory" if stale else "ok", "detail": detail,
+            "stale_count": len(stale), "stale_runs": stale}
+
+
+def _cluster_config_check() -> dict:
+    result = {"total_hosts": 0, "off_limits_hosts": 0, "monitor_probe_off_hosts": 0}
+    try:
+        configured = os.environ.get("CODEX_ORCH_CLUSTER_CONFIG")
+        path = (Path(configured).expanduser() if configured is not None else
+                Path.home() / ".config" / "codex-orchestrator" / "clusters.json")
+        result["path"] = str(path)
+        hosts = _config_mapping(path, "hosts")
+    except FileNotFoundError:
+        return {**result, "status": "ok", "detail": "No cluster configuration found."}
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {**result, "status": "advisory", "detail": str(exc)}
+    off_limits = sum(host.get("off_limits") is True for host in hosts.values())
+    probe_off = sum(host.get("monitor_probe") == "off" for host in hosts.values())
+    return {**result, "status": "ok", "total_hosts": len(hosts), "off_limits_hosts": off_limits,
+            "monitor_probe_off_hosts": probe_off,
+            "detail": f"{len(hosts)} hosts, {off_limits} off limits, {probe_off} with monitor probes off"}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="codex-orch doctor", description=__doc__, allow_abbrev=False)
     parser.add_argument("--profiles-file", type=Path, default=profiles.default_profiles_path(),
                         help="profiles JSON to validate (default: bundled profiles)")
     parser.add_argument("--codex-bin", type=Path, help="Codex executable (default: search PATH)")
     parser.add_argument("--models-cache", type=Path, help="explicitly compare against a local Codex models cache")
+    parser.add_argument("--operational", action="store_true", help="include read-only local operational checks")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of text")
     args = parser.parse_args(argv)
 
@@ -200,8 +317,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.models_cache is not None:
         checks["models_cache"] = _models_cache_check(args.models_cache, config)
     ok = all(check["status"] != "error" for check in checks.values())
+    report = {"ok": ok, "checks": checks}
+    if args.operational:
+        data_check = checks["plugin_data"]
+        path = Path(data_check["path"]) if "path" in data_check else None
+        report["operational"] = {
+            "disk_space": _disk_space_check(path),
+            "plugin_git_status": _plugin_git_status(PLUGIN_ROOT),
+            "dispatch_registry": _dispatch_registry_check(path if data_check["status"] == "ok" else None),
+            "cluster_config": _cluster_config_check(),
+        }
     if args.json:
-        print(json.dumps({"ok": ok, "checks": checks}, indent=2))
+        print(json.dumps(report, indent=2))
     else:
         for name, check in checks.items():
             print(f"{name}: {check['status']} - {check['detail']}")
@@ -209,4 +336,10 @@ def main(argv: list[str] | None = None) -> int:
                 for key in ("missing_models", "missing_efforts"):
                     if check[key]:
                         print(f"  {key}: {json.dumps(check[key])}")
+        if args.operational:
+            print("Operational checks")
+            for name, check in report["operational"].items():
+                print(f"  {name}: {check['status']} - {check['detail']}")
+                for run in check.get("stale_runs", []):
+                    print(f"    {json.dumps(run)}")
     return 0 if ok else 1

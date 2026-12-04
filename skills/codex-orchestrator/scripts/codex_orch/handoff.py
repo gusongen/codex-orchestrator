@@ -27,6 +27,7 @@ from .context_telemetry import (
     evaluate_context_band,
     language_server_url,
     load_conversation_state,
+    prune_stale_conversation_state,
     read_conversation_telemetry,
     resolve_model_tier_fallback,
     chain_position_from_tags,
@@ -62,7 +63,7 @@ _PATH_REFERENCE = re.compile(
     r"(?::\d+(?:-\d+)?)?)"
 )
 _PATH_START = re.compile(_LOCAL_PATH)
-_REMOTE_PREFIXES = ("/mnt/", "/root/", "/home/", "/data/", "/opt/conda/", "/workspace/")
+_OS_LOCAL_ROOTS = tuple(map(Path, ("/tmp", "/private", "/var", "/opt", "/Volumes", "/Users", "/home", "/etc")))
 _HOST_PATH = re.compile(r"^[A-Za-z0-9_.-]+(?:@[A-Za-z0-9_.-]+)?:/")
 _COMMAND_ARGS = re.compile(r"\s-(?:-\S*|\w)|\s(?:[;&|<>]|\$\()|\s(?:/|~/)")
 
@@ -234,9 +235,8 @@ def _referenced_paths(text, workspaces=()):
             _, _, remainder = reference[1:].partition("/")
             if not remainder.strip("/") and (bare or not any(char.isspace() for char in reference)):
                 continue
-            if (host_path or reference.startswith(_REMOTE_PREFIXES)) and not any(
-                Path(os.path.abspath(path)).is_relative_to(root) for root in local_roots
-            ):
+            roots = local_roots if host_path else (*local_roots, *_OS_LOCAL_ROOTS)
+            if not any(Path(os.path.abspath(path)).is_relative_to(root) for root in roots):
                 continue
         if backticked and any(char.isspace() for char in reference) and not path.exists():
             command, *arguments = reference.split(maxsplit=1)
@@ -1212,6 +1212,8 @@ def _create(args, environ, packet_text, cid):
 
 def _run_create(args, environ, packet_text):
     cid = args.conversation_id or environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    if not args.dry_run:
+        prune_stale_conversation_state(environ=environ, exclude=cid)
     return _create(args, environ, packet_text, cid)
 
 

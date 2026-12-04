@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shlex
+import shlex
 import sys
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
@@ -139,9 +140,12 @@ class HostConfig(_JsonRecord):
     shared_storage_group: str | None = None
     raw_ssh_target: str | None = None
     monitor_probe: str = "auto"
+    off_limits: bool = False
 
     def __post_init__(self) -> None:
         _validate_id(self.id, "host ID")
+        if type(self.off_limits) is not bool:
+            raise ValidationError("off_limits must be a boolean")
         if self.monitor_probe not in ("auto", "manual", "off"):
             raise ValidationError(f"Invalid monitor_probe: {self.monitor_probe!r}")
         if self.backend not in ("ssh_host", "batch_cli"):
@@ -412,9 +416,18 @@ class TaskSpec(_JsonRecord):
     nodes: int = 1
     backend_overrides: dict[str, Any] = field(default_factory=dict)
     explicit_fields: tuple[str, ...] = ()
+    workdir: str | None = None
+    allow_off_limits: bool = False
+    item_output_subdir: str | None = None
 
     def __post_init__(self) -> None:
         _validate_id(self.id, "task ID")
+        if self.workdir is not None:
+            _validate_path(self.workdir, "workdir", absolute=True)
+        if self.item_output_subdir is not None:
+            _validate_id(self.item_output_subdir, "item output directory name")
+        if type(self.allow_off_limits) is not bool:
+            raise ValidationError("allow_off_limits must be a boolean")
         self.gpus = _integer(self.gpus, "gpus", 0)
         self.nodes = _integer(self.nodes, "nodes", 1)
         self.backend_overrides = merge_backend_config({}, self.backend_overrides)
@@ -457,6 +470,12 @@ class TaskSpec(_JsonRecord):
         data = super().to_dict()
         if self.name is None:
             del data["name"]
+        if self.workdir is None:
+            del data["workdir"]
+        if not self.allow_off_limits:
+            del data["allow_off_limits"]
+        if self.item_output_subdir is None:
+            del data["item_output_subdir"]
         data["relay_inputs"] = [relay.to_dict() for relay in self.relay_inputs]
         return data
 
@@ -763,11 +782,11 @@ def _read_validated(
     if error:
         raise ValidationError(error)
     if cluster_inventory:
-        # The bundled v1 schema predates the optional monitor fields.
+        # Extend the bundled v1 schema for fields added by the current controller.
         schema["properties"]["agents_md_path"] = {"type": ["string", "null"]}
-        schema["properties"]["hosts"]["additionalProperties"]["properties"]["monitor_probe"] = {
-            "type": "string", "enum": ["auto", "manual", "off"],
-        }
+        host_properties = schema["properties"]["hosts"]["additionalProperties"]["properties"]
+        host_properties["monitor_probe"] = {"type": "string", "enum": ["auto", "manual", "off"]}
+        host_properties["off_limits"] = {"type": "boolean", "default": False}
     data = _read_json(path)
     if not isinstance(data, dict) or not matches_schema(data, schema):
         raise ValidationError(f"{path} does not match JSON Schema {schema_path.name}")
@@ -815,6 +834,8 @@ def load_and_merge_additional_tasks(
 
 
 def host_matches_task_static(host: HostConfig, task: TaskSpec) -> tuple[bool, str | None]:
+    if host.off_limits and not task.allow_off_limits:
+        return False, "Host is off-limits"
     if not set(task.requires_tags).issubset(host.tags):
         return False, "Host lacks required tags"
     if task.allowed_hosts is not None and host.id not in task.allowed_hosts:
@@ -839,6 +860,11 @@ def extract_template_placeholders(template: str) -> list[str]:
 
 def validate_manifest_against_cluster(manifest: DispatchManifest, cluster: ClusterConfig) -> list[str]:
     for task in manifest.tasks:
+        if task.allowed_hosts and not task.allow_off_limits and all(
+            host_id in cluster.hosts and cluster.hosts[host_id].off_limits for host_id in task.allowed_hosts
+        ):
+            raise ValidationError(f"Task {task.id!r} pins only off-limits hosts in allowed_hosts. "
+                                  "Pass --allow-off-limits to permit placement.")
         hosts = [host for host in cluster.hosts.values() if host_matches_task_static(host, task)[0]]
         if not hosts:
             raise ValidationError(f"Task {task.id!r} has no statically eligible host")
@@ -883,4 +909,11 @@ def render_task_command(
             return values[key]
         raise ValidationError(f"Task {task.id!r} has unresolved placeholder {key!r}")
 
-    return _TEMPLATE_TOKEN.sub(substitute, task.cmd)
+    command = _TEMPLATE_TOKEN.sub(substitute, task.cmd)
+    if task.item_output_subdir is not None:
+        item_dir = shlex.quote(f"{out_dir}/{task.item_output_subdir}")
+        command = (f"export DISPATCH_ITEM_OUT={item_dir}\n"
+                   'mkdir -p -- "$DISPATCH_ITEM_OUT" || exit $?\n' + command)
+    if task.workdir is not None:
+        command = f"cd -- {shlex.quote(task.workdir)} || exit $?\n{command}"
+    return command

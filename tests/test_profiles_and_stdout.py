@@ -134,7 +134,11 @@ class ProfilesAndStdoutTests(CodexTestCase):
         config = profiles.load_profiles(PROFILES)
         self.assertEqual(profiles.DEFAULT_CONTEXT_HANDOFF, config["context_handoff"])
         for key, expected in (("soft_cap_tokens", 240000), ("hard_cap_tokens", 340000),
-                              ("soft_ratio", 0.45), ("hard_ratio", 0.65)):
+                              ("soft_ratio", 0.45), ("hard_ratio", 0.65),
+                              ("large_window_min_tokens", 500000),
+                              ("large_window_soft_ratio", 0.57), ("large_window_soft_cap_tokens", 290000),
+                              ("large_window_hard_ratio", 0.73), ("large_window_hard_cap_tokens", 370000),
+                              ("max_hops", 12)):
             self.assertEqual(config["context_handoff"][key], expected)
         spec = (ROOT / "SPEC.md").read_text(encoding="utf-8")
         for token in ("240K", "340K"):

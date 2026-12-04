@@ -14,6 +14,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import dispatch_view as view
 from .remote.models import VALID_ID_RE, ValidationError, load_cluster_config
@@ -27,6 +28,19 @@ _HARDWARE = re.compile(r"(?<![a-z0-9])(a100|l20z|h100|h800|4090|5090|ppu)(?![a-z
 _TOTAL_FIELDS = ("total_gpus", "free_gpus", "leased_gpus")
 _STATES = {"ready", "unreachable", "unprobed", "error", "preflight_failed",
            "preflight_pending", "mount_error", "cordoned", "draining", "offline", "unknown", "disk_full"}
+_PROBE_FAILURES = {
+    "ssh_timeout": re.compile(r"\btimed out\b|\btimeout expired\b", re.I),
+    "ssh_auth_or_hostkey": re.compile(
+        r"permission denied|authentication failed|host[ -]key|remote host identification has changed|"
+        r"too many authentication failures|possible dns spoofing", re.I),
+    "ssh_unreachable": re.compile(
+        r"connection refused|no route to host|network is unreachable|host is unreachable|"
+        r"could not resolve hostname|connection (?:closed|reset)|name or service not known", re.I),
+    "command_failed": re.compile(
+        r"command (?:not found|failed)|exited with (?:status|code)|non-zero exit status|"
+        r"invalid (?:gpu|probe) (?:response|output)|probe returned invalid|"
+        r"nvidia-smi has failed|failed to initialize nvml", re.I),
+}
 
 
 def resolve_cluster_file(cluster_path=None) -> Path | None:
@@ -69,9 +83,20 @@ def resource_pool_key(host_id, host_cfg_dict) -> str:
     return f"host:{host_id}"
 
 
+def _diagnostic_reason(value):
+    if isinstance(value, str):
+        for reason, pattern in _PROBE_FAILURES.items():
+            if value == f"GPU probe failed ({reason})" or pattern.search(value):
+                return reason
+    return None
+
+
 def _diagnostic(value, fallback, *, secret=None):
-    # Probe diagnostics can contain commands, paths and adapter output. Publish a fixed message.
-    return view.safe_text(fallback, secret=secret) if view.safe_text(value, secret=secret) else None
+    # Publish only fixed messages. SSH and adapter output can contain credentials and paths.
+    if not view.safe_text(value, secret=secret):
+        return None
+    reason = _diagnostic_reason(value) if fallback == "GPU probe failed" else None
+    return view.safe_text(f"{fallback} ({reason})" if reason else fallback, secret=secret)
 
 
 def _read_cache(directory):
@@ -149,6 +174,9 @@ def _host_inventory(host_id, config, records, tasks, ssh_leases, secret):
         state = "ready" if reachable is True else "unreachable" if reachable is False else (
             "error" if status.get("error") else "unprobed"
         )
+    off_limits = config.get("off_limits") is True
+    if off_limits and state == "unprobed":
+        state = "off_limits"
 
     adapter = _adapter_config(config)
     auto_endpoint = (adapter.get("gateway_ssh_target") == "auto" if backend == "batch_cli"
@@ -168,12 +196,14 @@ def _host_inventory(host_id, config, records, tasks, ssh_leases, secret):
         result["total_gpus"], result["free_gpus"], result["leased_gpus"])
     return dict(result, host_id=view.safe_text(host_id, secret=secret), backend=backend, accelerator=accelerator,
                 hardware_label=hardware_label(config), endpoint_configured=endpoint_configured,
-                monitor_probe=config.get("monitor_probe", "auto"), reachable=reachable, state=state,
+                monitor_probe=config.get("monitor_probe", "auto"), off_limits=off_limits,
+                reachable=reachable, state=state,
                 source=source, probed_at=capacity.get("probed_at"), last_attempt_at=status.get("last_attempt_at"),
                 node_gpu_histogram=capacity.get("node_gpu_histogram"), gpus=gpus,
                 disk_free_gb=capacity.get("disk_free_gb"),
                 warning=_diagnostic(status.get("warning"), "GPU probe reported a warning", secret=secret),
-                error=_diagnostic(status.get("error"), "GPU probe failed", secret=secret))
+                error=_diagnostic(status.get("error"), "GPU probe failed", secret=secret),
+                error_reason=_diagnostic_reason(status.get("error")))
 
 
 def _sum_known(rows, field):
@@ -254,6 +284,28 @@ def _write_cache(directory, cache):
         temporary.unlink(missing_ok=True)
 
 
+def _probe_ssh_host(transport, host, attempts, **options):
+    from .remote.gpu_probe import probe_host
+
+    failure = None
+
+    def run_remote(*args, **kwargs):
+        nonlocal failure
+        result = transport.run_remote(*args, **kwargs)
+        if not result.ok:
+            reason = _diagnostic_reason(f"{result.error or ''}\n{result.stderr}")
+            if result.timed_out:
+                reason = "ssh_timeout"
+            elif reason is None and 0 < result.exit_code < 255:
+                reason = "command_failed"
+            if reason is not None:
+                failure = f"GPU probe failed ({reason})"
+        return result
+
+    snapshot = probe_host(SimpleNamespace(run_remote=run_remote), host, attempts, **options)
+    return replace(snapshot, error=failure) if failure is not None else snapshot
+
+
 def _probe_hosts(targets, controller, workspace, leases, timeout_s, now, cache):
     from .remote.models import HostRuntime
     from .remote.scheduler import compute_free_gpus
@@ -281,9 +333,12 @@ def _probe_hosts(targets, controller, workspace, leases, timeout_s, now, cache):
                            sibling_gpu_pgids={gpu: sorted(pgids) for gpu, pgids in gpu_pgids.items()})
         try:
             snapshot = controller._backend(None, host, workspace=workspace).probe([], timeout_s=timeout_s, **options)
+            error = None
+            if not snapshot.ok:
+                error = ("[REDACTED]" if view.safe_text(snapshot.error) == "[REDACTED]" else
+                         _diagnostic(snapshot.error, "GPU probe failed") or "GPU probe failed")
             result.update(reachable=snapshot.ok, state="ready" if snapshot.ok else "unreachable",
-                          warning=view.safe_text(snapshot.warning, 500),
-                          error=None if snapshot.ok else view.safe_text(snapshot.error, 500) or "GPU probe failed")
+                          warning=_diagnostic(snapshot.warning, "GPU probe reported a warning"), error=error)
             if snapshot.ok:
                 result.update(probed_at=now, disk_free_gb=view.number(snapshot.disk_free_gb))
                 if host.backend == "batch_cli":
@@ -293,7 +348,8 @@ def _probe_hosts(targets, controller, workspace, leases, timeout_s, now, cache):
                     result.update(total_gpus=len(snapshot.gpus), free_gpus=len(free), free_gpu_ids=free,
                                   gpus=view.gpu_details([gpu.to_dict() for gpu in snapshot.gpus[:32]]))
         except (OSError, ValueError, RuntimeError, TypeError, subprocess.SubprocessError) as exc:
-            result.update(reachable=False, state="error", warning=None, error=view.safe_text(str(exc), 500))
+            result.update(reachable=False, state="error", warning=None,
+                          error=_diagnostic(str(exc), "GPU probe failed") or "GPU probe failed")
 
         for field in (*view.CAPACITY_FIELDS, "node_gpu_histogram", "disk_free_gb"):
             result.setdefault(field, None)
@@ -305,7 +361,7 @@ def _probe_hosts(targets, controller, workspace, leases, timeout_s, now, cache):
 
 
 def probe_cluster_once(plugin_data_dir, *, host_ids=None, reason="manual", cluster_path=None,
-                       min_interval_s=55.0, timeout_s=10.0, clock=time.time) -> dict:
+                       min_interval_s=55.0, timeout_s=10.0, clock=time.time, allow_off_limits=False) -> dict:
     from .remote.controller import RemoteController, _live_dispatch_leases
     from .remote.ssh_transport import SshTransport
 
@@ -330,6 +386,7 @@ def probe_cluster_once(plugin_data_dir, *, host_ids=None, reason="manual", clust
         targets = [
             host for host in cluster.hosts.values()
             if host.id in requested and host.monitor_probe != "off"
+            and (allow_off_limits or not host.off_limits)
             and (reason == "manual" or (host.monitor_probe == "auto" and
                  now - _timestamp(view.object_fields(cache.get(host.id)), "last_attempt_at") >= min_interval_s))
         ]
@@ -344,7 +401,8 @@ def probe_cluster_once(plugin_data_dir, *, host_ids=None, reason="manual", clust
                        if host.agents_md_path == cluster.agents_md_path else host for host in targets]
         transport = SshTransport(socket_dir=Path(f"/tmp/co-mon-ssh-{os.geteuid()}"), control_persist="no")
         leases = _live_dispatch_leases(directory / "dispatch_leases.json")
-        _probe_hosts(targets, RemoteController(transport=transport), workspace, leases, timeout_s, now, cache)
+        controller = RemoteController(transport=transport, probe_fn=_probe_ssh_host)
+        _probe_hosts(targets, controller, workspace, leases, timeout_s, now, cache)
         _write_cache(directory, cache)
         return {"ok": True, "probed_hosts": len(targets)}
 
@@ -355,9 +413,11 @@ def main(argv=None):
     parser.add_argument("--cluster", type=Path)
     parser.add_argument("--reason", choices=("manual", "auto"), default="manual")
     parser.add_argument("--host", action="append")
+    parser.add_argument("--allow-off-limits", action="store_true")
     args = parser.parse_args(argv)
     try:
-        result = probe_cluster_once(args.plugin_data, host_ids=args.host, reason=args.reason, cluster_path=args.cluster)
+        result = probe_cluster_once(args.plugin_data, host_ids=args.host, reason=args.reason,
+                                    cluster_path=args.cluster, allow_off_limits=args.allow_off_limits)
     except (OSError, ValidationError, RecursionError):
         return 1
     return 0 if result["ok"] else 1

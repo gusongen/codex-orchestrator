@@ -13,11 +13,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 if __package__:
-    from ._support import ROOT, PROFILES, REFERENCES, SCRIPTS, CodexTestCase, CodexGitTestCase
+    from ._support import ROOT, PROFILES, REFERENCES, SCRIPTS, CodexTestCase, CodexGitTestCase, run_cli
 else:
-    from _support import ROOT, PROFILES, REFERENCES, SCRIPTS, CodexTestCase, CodexGitTestCase
+    from _support import ROOT, PROFILES, REFERENCES, SCRIPTS, CodexTestCase, CodexGitTestCase, run_cli
 
-from codex_orch import live_state, single_runner
+from codex_orch import analytics, live_state, single_runner
 
 
 class TransportTests(CodexTestCase):
@@ -164,6 +164,109 @@ class TransportTests(CodexTestCase):
 
 
 class SingleRunnerTests(CodexTestCase):
+    def test_durable_terminal_receipts_survive_temporary_run_cleanup(self):
+        temporary_runs = self.temp / "temporary-runs"
+        self.out = temporary_runs / "output"
+        self._stub_action("""
+            attempt = artifacts / "attempts" / "attempt-001"
+            (attempt / "verification.json").write_text('{"passed":true}')
+        """)
+        self._consult_in_process()
+        attempt = self.out / "attempts/attempt-001"
+        durable = Path(self.env["CODEX_ORCH_PLUGIN_DATA"]) / "runs/output/attempts/attempt-001"
+        for name in ("summary.json", "verification.json"):
+            self.assertEqual((durable / name).read_bytes(), (attempt / name).read_bytes())
+            self.assertFalse((durable / name).is_symlink())
+        self.assertEqual({path.name for path in durable.iterdir()}, {"summary.json", "verification.json"})
+
+        def report():
+            result = run_cli(analytics.main, ["--format", "json"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(analytics, "RUNS_DIR", temporary_runs):
+            before = report()
+            self.assertEqual(before["total_attempts"], 1)
+            shutil.rmtree(temporary_runs)
+            self.assertEqual(report(), before)
+            self._consult_in_process()
+            self.assertEqual(report()["total_attempts"], 2)
+
+    def test_durable_retention_removes_oldest_completed_runs_without_following_symlinks(self):
+        runs = Path(self.env["CODEX_ORCH_PLUGIN_DATA"]) / "runs"
+        outside = self.temp / "outside"
+        outside.mkdir()
+        sentinel = outside / "keep"
+        sentinel.write_text("untouched")
+
+        def receipt(name, age):
+            run = runs / name
+            attempt = run / "attempts/attempt-001"
+            attempt.mkdir(parents=True, mode=0o700)
+            (attempt / "summary.json").write_text("{}")
+            (run / "symlink").symlink_to(outside, target_is_directory=True)
+            stamp = time.time() - age
+            os.utime(run, (stamp, stamp))
+            return run
+
+        expired = receipt("expired", 15 * 86400)
+        oldest = receipt("oldest", 3000)
+        newer = receipt("newer", 2000)
+        incomplete = runs / "incomplete"
+        incomplete.mkdir()
+        (runs / "external").symlink_to(outside, target_is_directory=True)
+        self._consult_in_process()
+        self.assertFalse(expired.exists())
+        self.assertTrue(oldest.exists())
+        with single_runner._receipt_directory(runs) as fd:
+            total, _ = single_runner._durable_usage(fd)
+            with mock.patch.object(single_runner, "DURABLE_RUNS_MAX_BYTES", total - 1):
+                single_runner._prune_durable_runs(fd)
+        self.assertFalse(oldest.exists())
+        self.assertTrue(newer.is_dir())
+        self.assertTrue(incomplete.is_dir())
+        self.assertTrue((runs / "external").is_symlink())
+        self.assertEqual(sentinel.read_text(), "untouched")
+
+    def test_durable_receipts_skip_unusable_metadata_and_fail_open(self):
+        plugin_data = Path(self.env["CODEX_ORCH_PLUGIN_DATA"])
+        outside = self.temp / "outside"
+        outside.mkdir()
+        plugin_data.symlink_to(outside, target_is_directory=True)
+        self._consult_in_process()
+        self.assertTrue((self.out / "summary.json").is_file())
+        self.assertEqual(list(outside.iterdir()), [])
+        plugin_data.unlink()
+
+        attempt = single_runner.Attempt(1, self.out / "attempts/attempt-001")
+        run = SimpleNamespace(out=self.out)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            summary = attempt.file("summary.json")
+            original = summary.read_bytes()
+            with summary.open("wb") as stream:
+                stream.truncate(single_runner.MAX_DURABLE_SUMMARY_BYTES + 1)
+            single_runner._mirror_terminal_receipt(run, attempt)
+            self.assertFalse(plugin_data.exists())
+            summary.write_bytes(original)
+
+            candidate = outside / "verification.json"
+            candidate.write_text("{}")
+            verification = attempt.file("verification.json")
+            verification.symlink_to(candidate)
+            durable = plugin_data / "runs/output/attempts/attempt-001"
+            durable.mkdir(parents=True)
+            (durable / "verification.json").write_text("interrupted publication")
+            single_runner._mirror_terminal_receipt(run, attempt)
+            self.assertEqual((durable / "summary.json").read_bytes(), original)
+            self.assertFalse((durable / "verification.json").exists())
+            (durable / "summary.json").unlink()
+            verification.unlink()
+            with verification.open("wb") as stream:
+                stream.truncate(single_runner.MAX_DURABLE_VERIFICATION_BYTES + 1)
+            single_runner._mirror_terminal_receipt(run, attempt)
+            self.assertEqual((durable / "summary.json").read_bytes(), original)
+            self.assertFalse((durable / "verification.json").exists())
+
     def test_wrapper_provenance_uses_only_arguments_and_supplied_allowlists(self):
         run = SimpleNamespace(model="routed", effort="medium",
                               options=SimpleNamespace(config=["model=custom-model", "model_reasoning_effort=high"],
@@ -343,6 +446,23 @@ class SingleRunnerTests(CodexTestCase):
                 resumed = self._read_json(self.out / "summary.json")
                 self.assertFalse(resumed["resume_bloat_warning"])
                 self.assertEqual(resumed["prior_session"]["input_tokens"], 1_250_000)
+
+    def test_resume_advises_at_cumulative_input_threshold_even_with_cache_hits(self):
+        self.env["TEST_CODEX_CACHED_INPUT_TOKENS"] = "1500000"
+        for tokens in (1_499_999, 1_500_000):
+            with self.subTest(tokens=tokens):
+                self.out = self.temp / str(tokens)
+                self.env["TEST_CODEX_INPUT_TOKENS"] = str(tokens)
+                self._consult_in_process()
+                result = self._run_single("resume", "--id", "test-thread", "--dir", self.corpus, "--prompt", "Continue.")
+                summary = self._read_json(self.out / "summary.json")
+                if tokens == 1_500_000:
+                    self.assertTrue(summary["resume_bloat_warning"])
+                    self.assertIn("prior cumulative input tokens (1,500,000) >= 1,500,000", result.stderr)
+                    self.assertIn("start a fresh implement from compact facts if progress stalls", result.stderr)
+                else:
+                    self.assertFalse(summary["resume_bloat_warning"])
+                self.assertNotIn("prior uncached input tokens", result.stderr)
 
     def test_run_codex_offline_default_precedes_extra_config(self):
         self._run_single(
@@ -668,6 +788,19 @@ class SingleRunnerTests(CodexTestCase):
 
 
 class SingleRunnerGitTests(CodexGitTestCase):
+    def test_unborn_head_diagnostic_when_implement_requires_a_commit(self):
+        repo = self.temp / "unborn"
+        self._git(self.temp, "init", "-q", repo)
+        for option in ("--worktree", "--allowed-path"):
+            with self.subTest(option=option):
+                args = [option] if option == "--worktree" else [option, "existing.txt"]
+                self._run_single(
+                    "implement", "--dir", repo, "--prompt", "Edit existing.txt.", *args,
+                    real_git=True, exit_code=2,
+                    error="Git repository has an unborn HEAD (no commits yet); create an initial commit "
+                          "(e.g. git commit -m init) or run in a plain non-Git directory",
+                )
+
     def test_in_place_implement_diff_uses_dirty_tree_as_baseline(self):
         nested = self.repo / "nested"
         nested.mkdir()

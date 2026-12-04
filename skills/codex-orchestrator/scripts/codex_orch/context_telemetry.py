@@ -11,8 +11,10 @@ import re
 import shlex
 import stat
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -22,6 +24,8 @@ from urllib.parse import urlsplit
 from .env import ensure_private_dir, plugin_data_dir
 
 T = TypeVar("T")
+_STATE_RETENTION_SECONDS = 7 * 24 * 60 * 60
+_LOCK_REFRESH_SECONDS = 24 * 60 * 60
 _SUBAGENT_BOOTSTRAP_RE = re.compile(r"\[Message\]\s+timestamp=\S+\s+sender=([A-Za-z0-9_.-]+)\b")
 
 
@@ -716,8 +720,13 @@ def evaluate_context_band(
     if not models and model_hint and model_hint.lower() != "auto":
         models = (model_hint,)
     limit = resolve_model_context_limit(models, cfg)
-    soft = cfg.get("soft_tokens_override") or min(int(cfg["soft_cap_tokens"]), int(limit * float(cfg["soft_ratio"])))
-    hard = cfg.get("hard_tokens_override") or min(int(cfg["hard_cap_tokens"]), int(limit * float(cfg["hard_ratio"])))
+    prefix = "large_window_" if limit >= int(cfg["large_window_min_tokens"]) else ""
+    soft = cfg.get("soft_tokens_override") or min(
+        int(cfg[f"{prefix}soft_cap_tokens"]), int(limit * float(cfg[f"{prefix}soft_ratio"]))
+    )
+    hard = cfg.get("hard_tokens_override") or min(
+        int(cfg[f"{prefix}hard_cap_tokens"]), int(limit * float(cfg[f"{prefix}hard_ratio"]))
+    )
     soft = max(1, int(soft))
     hard = max(soft, int(hard))
     emergency = max(hard, int(limit * float(cfg["emergency_ratio"])))
@@ -794,12 +803,71 @@ def conversation_state_lock(
 ) -> Iterator[None]:
     path = state_file_path(conversation_id, environ=environ)
     lock_path = path.with_name(path.name + ".lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    while True:
+        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            info = os.fstat(fd)
+            if not _lock_is_current(lock_path, info):
+                continue
+            if info.st_mtime < time.time() - _LOCK_REFRESH_SECONDS:
+                try:
+                    os.utime(fd, None)
+                except OSError:
+                    pass
+            yield
+            return
+        finally:
+            os.close(fd)
+
+
+def _lock_is_current(path: Path, info: os.stat_result) -> bool:
+    # A waiter can open the old inode just before GC unlinks it.
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+        return os.path.samestat(info, path.lstat())
+    except FileNotFoundError:
+        return False
+
+
+def _stale_regular_file(path: Path, cutoff: float) -> bool:
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff
+
+
+def prune_stale_conversation_state(
+    *, environ: Mapping[str, str] | None = None, exclude: str = "",
+) -> None:
+    """Prune seven-day-old state during handoff creation without waiting on active sessions."""
+    try:
+        directory = handoff_state_dir(environ, create=False)
+        excluded = state_file_path(exclude, environ=environ, create=False) if exclude else None
+        candidates = list(directory.glob("*.json"))
+    except (OSError, ValueError):
+        return
+    cutoff = time.time() - _STATE_RETENTION_SECONDS
+    for path in candidates:
+        try:
+            if path == excluded or not _stale_regular_file(path, cutoff):
+                continue
+            lock_path = path.with_name(path.name + ".lock")
+            flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                fd = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+                created = True
+            except FileExistsError:
+                fd = os.open(lock_path, flags)
+                created = False
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                info = os.fstat(fd)
+                if (stat.S_ISREG(info.st_mode) and (created or info.st_mtime < cutoff)
+                        and _lock_is_current(lock_path, info) and _stale_regular_file(path, cutoff)):
+                    path.unlink()
+                    lock_path.unlink()
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
 
 
 class ConversationStateError(ValueError):
@@ -810,23 +878,33 @@ def load_conversation_state(
     conversation_id: str, *, environ: Mapping[str, str] | None = None, create: bool = True,
     strict: bool = False,
 ) -> dict:
+    return _migrate_conversation_state(
+        _read_conversation_state(conversation_id, environ=environ, create=create, strict=strict) or {}
+    )
+
+
+def _read_conversation_state(conversation_id, *, environ, create, strict) -> dict | None:
     try:
         path = state_file_path(conversation_id, environ=environ, create=create)
         state = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(state, dict):
             raise ValueError("Conversation state must be a JSON object")
-        for prefix in ("last_seen_user", "handed_off_turn"):
-            key = f"{prefix}_input"
-            if key in state:
-                state.setdefault(f"{prefix}_hash", hash_user_input(state.pop(key)))
-                if prefix == "handed_off_turn" and state.get("handed_off") is True:
-                    state.setdefault("post_handoff_turn_active", True)
     except FileNotFoundError:
-        return {}
+        return None
     except (OSError, ValueError, RecursionError) as exc:
         if strict:
             raise ConversationStateError(f"Cannot read conversation state ({type(exc).__name__})") from exc
-        return {}
+        return None
+    return state
+
+
+def _migrate_conversation_state(state: dict) -> dict:
+    for prefix in ("last_seen_user", "handed_off_turn"):
+        key = f"{prefix}_input"
+        if key in state:
+            state.setdefault(f"{prefix}_hash", hash_user_input(state.pop(key)))
+            if prefix == "handed_off_turn" and state.get("handed_off") is True:
+                state.setdefault("post_handoff_turn_active", True)
     return state
 
 
@@ -859,9 +937,11 @@ def update_conversation_state(
     conversation_id: str, updater: Callable[[dict], T], *, environ: Mapping[str, str] | None = None
 ) -> tuple[dict, T]:
     with conversation_state_lock(conversation_id, environ=environ):
-        state = load_conversation_state(conversation_id, environ=environ, strict=True)
+        persisted = _read_conversation_state(conversation_id, environ=environ, create=True, strict=True)
+        state = _migrate_conversation_state(deepcopy(persisted) if persisted is not None else {})
         result = updater(state)
-        save_conversation_state(conversation_id, state, environ=environ)
+        if state != persisted:
+            save_conversation_state(conversation_id, state, environ=environ)
         return state, result
 
 

@@ -5,6 +5,7 @@ import fcntl
 import http.client
 import json
 import os
+import time
 import shutil
 import socket
 from pathlib import Path
@@ -22,6 +23,53 @@ except ImportError:
 
 
 class HandoffLifecycleTests(HandoffFixture):
+    def test_unchanged_state_skips_rewrite_and_fsync_after_durable_child_write(self):
+        options = {"environ": self.environ}
+        with mock.patch.object(telemetry.os, "fsync", wraps=os.fsync) as fsync:
+            state, result = telemetry.update_conversation_state(
+                self.cid, lambda state: state.setdefault("is_root", False), **options,
+            )
+            path = telemetry.state_file_path(self.cid, **options)
+            before = path.stat()
+            self.assertEqual(state, {"is_root": False})
+            self.assertIs(result, False)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), state)
+            fsync.assert_called_once()
+
+            self.assertEqual(telemetry.update_conversation_state(
+                self.cid, lambda state: state.setdefault("is_root", False), **options,
+            ), ({"is_root": False}, False))
+            fsync.assert_called_once()
+            after = path.stat()
+            self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
+
+            telemetry.update_conversation_state(self.cid, lambda state: state.update(fired_bands=[]), **options)
+            telemetry.update_conversation_state(self.cid, lambda state: state["fired_bands"].append("soft"), **options)
+            self.assertEqual(telemetry.load_conversation_state(self.cid, **options)["fired_bands"], ["soft"])
+            self.assertEqual(fsync.call_count, 3)
+
+    def test_gc_preserves_fresh_excluded_active_and_locked_state(self):
+        options = {"environ": self.environ}
+        stale = time.time() - 604801
+        paths = {}
+        for cid in ("stale", "missing-lock", "fresh", "excluded", "active", "locked"):
+            telemetry.update_conversation_state(cid, lambda state: state.update(is_root=False), **options)
+            path = telemetry.state_file_path(cid, **options)
+            lock = path.with_suffix(".json.lock")
+            paths[cid] = (path, lock)
+            if cid != "fresh":
+                os.utime(path, (stale, stale))
+            if cid != "active":
+                os.utime(lock, (stale, stale))
+        paths["missing-lock"][1].unlink()
+        with telemetry.conversation_state_lock("locked", **options):
+            os.utime(paths["locked"][1], (stale, stale))
+            telemetry.prune_stale_conversation_state(exclude="excluded", **options)
+            for cid in ("fresh", "excluded", "active", "locked"):
+                self.assertTrue(all(path.exists() for path in paths[cid]), cid)
+            for cid in ("stale", "missing-lock"):
+                self.assertFalse(any(path.exists() for path in paths[cid]), cid)
+
     def test_dispatch_snapshot_uses_workspace_root_across_hops(self):
         directory = Path(self.environ["PLUGIN_DATA"])
         directory.mkdir(exist_ok=True)
@@ -179,7 +227,7 @@ class HandoffLifecycleTests(HandoffFixture):
 
         prompt = create["prompt"][0]["text"]
         self.assertTrue(prompt.startswith(
-            f"[Codex Orchestrator Session Handoff — Chain {self.chain} · Hop 2/5]\n"
+            f"[Codex Orchestrator Session Handoff — Chain {self.chain} · Hop 2/12]\n"
             f"上一会话：conversation://{self.cid}\n"
         ))
         read_step, sanity_step, resume_step, footer = prompt.splitlines()[-4:]
@@ -200,7 +248,7 @@ class HandoffLifecycleTests(HandoffFixture):
             self.assertIn(fragment, resume_step)
         expected = {
             "prev_conversation_id": self.cid, "prev_transcript_path": str(self.transcript),
-            "chain_id": self.chain, "hop_index": 2, "max_hops": 5, "resume_mode": "auto",
+            "chain_id": self.chain, "hop_index": 2, "max_hops": 12, "resume_mode": "auto",
         }
         self.assertEqual(footer, json.dumps(expected, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
         calls.clear()
@@ -315,8 +363,8 @@ class HandoffLifecycleTests(HandoffFixture):
         for metadata, error in (
             ({"rootConversationId": "another-root", "parentConversationId": ""}, "--allow-child"),
             ({"rootConversationId": self.cid, "parentConversationId": "another-parent"}, "--allow-child"),
-            ({"parentConversationId": "", "tags": [f"chain:{self.chain}", "hop:5"]},
-             "Next hop 6 exceeds the maximum of 5"),
+            ({"parentConversationId": "", "tags": [f"chain:{self.chain}", "hop:12"]},
+             "Next hop 13 exceeds the maximum of 12"),
         ):
             with self.subTest(metadata=metadata):
                 source["metadata"].update(metadata)
