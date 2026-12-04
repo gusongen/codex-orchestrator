@@ -305,6 +305,24 @@ class LiveEventsTests(TempDirTestCase):
         self.assert_fields(started, kind="other", event_type="item.started")
         self.assertNotIn("text", started)
 
+    def test_blank_reasoning_and_updates_advance_cursor_without_projecting_reasoning(self):
+        skipped = b"".join(map(line, [
+            item("item.completed", "reasoning", id="empty-text", text=""),
+            item("item.completed", "reasoning", id="empty-summary", summary=[]),
+            item("item.completed", "reasoning", id="whitespace", text=" \t", summary=["\n", {"text": " "}]),
+            item("item.updated", "reasoning", id="revised", text="Draft summary"),
+        ]))
+        completed = line(item("item.completed", "reasoning", id="revised", text="\n\n**Plan**\n\nBody"))
+        with self.events_file(skipped + completed) as fd:
+            first = self.page(fd, max_events=4)
+            second = self.page(fd, offset=first["next_offset"])
+        self.assertEqual(first["next_offset"], len(skipped))
+        self.assertEqual([(event["kind"], event["event_type"]) for event in first["events"]],
+                         [("other", "item.completed")] * 3 + [("other", "item.updated")])
+        self.assertEqual(second["next_offset"], len(skipped) + len(completed))
+        projected, = second["events"]
+        self.assert_fields(projected, kind="reasoning", item_id="revised", text="\n\n**Plan**\n\nBody")
+
     def test_response_budget_leaves_unread_complete_events_for_next_page(self):
         message = line(item("item.completed", "agent_message", id="m", text="x" * 32768))
         contents = message * 5

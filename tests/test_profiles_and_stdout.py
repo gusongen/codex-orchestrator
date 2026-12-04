@@ -182,6 +182,32 @@ class ProfilesAndStdoutTests(CodexTestCase):
                 with self.assertRaisesRegex(ValueError, key):
                     profiles.load_profiles(path)
 
+    def test_default_reasoning_summary_uses_exact_model_capabilities(self):
+        path = self.temp / "profiles.json"
+        config = self._read_json(PROFILES)
+        model = "gpt-6.2-sol"
+        for capability in config["models"].values():
+            capability.pop("default_reasoning_summary")
+        path.write_text(json.dumps(config), encoding="utf-8")
+        loaded = profiles.load_profiles(path)
+        self.assertIsNone(profiles.default_reasoning_summary(loaded, model=model))
+
+        config["fallback_model_capabilities"]["default_reasoning_summary"] = "detailed"
+        for value in ("none", "auto", "concise", "detailed"):
+            with self.subTest(value=value):
+                config["models"][model]["default_reasoning_summary"] = value
+                path.write_text(json.dumps(config), encoding="utf-8")
+                loaded = profiles.load_profiles(path)
+                self.assertEqual(profiles.default_reasoning_summary(loaded, model=model), value)
+                self.assertIsNone(profiles.default_reasoning_summary(loaded, model="unknown-model"))
+
+        for value in ("verbose", "", None, False, 1, [], {}):
+            with self.subTest(invalid=value):
+                config["models"][model]["default_reasoning_summary"] = value
+                path.write_text(json.dumps(config), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, r"invalid profiles file .*default_reasoning_summary"):
+                    profiles.load_profiles(path)
+
     def test_wall_timeout_defaults_and_legacy_profile(self):
         config = self._read_json(PROFILES)
         self.assertEqual(config["defaults"]["timeout_by_mode"], {

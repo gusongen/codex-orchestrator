@@ -10,6 +10,7 @@
 </head>
 <body>
   <div class="app-shell">
+    <span id="sr-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></span>
     <header class="topbar">
       <div class="brand">
         <button id="sidebar-toggle" class="icon-button sidebar-toggle" type="button" aria-controls="sidebar" aria-expanded="true" aria-label="折叠左侧看板" title="折叠左侧看板"></button>
@@ -27,27 +28,27 @@
             <span class="palette-swatch" aria-hidden="true"></span>
           </button>
           <div id="palette-menu" class="palette-menu" role="menu" aria-label="配色主题" hidden>
-            <button type="button" class="palette-option" role="menuitemradio" data-palette="linear" aria-checked="true">
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="linear" aria-checked="true" tabindex="-1">
               <span class="palette-chip" data-swatch="linear" aria-hidden="true"></span>
               <span class="palette-name">Linear 精密</span>
               <span class="palette-tag">默认</span>
             </button>
-            <button type="button" class="palette-option" role="menuitemradio" data-palette="atelier" aria-checked="false">
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="atelier" aria-checked="false" tabindex="-1">
               <span class="palette-chip" data-swatch="atelier" aria-hidden="true"></span>
               <span class="palette-name">Atelier 暖羊皮纸</span>
               <span class="palette-tag">浅暖</span>
             </button>
-            <button type="button" class="palette-option" role="menuitemradio" data-palette="dawn" aria-checked="false">
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="dawn" aria-checked="false" tabindex="-1">
               <span class="palette-chip" data-swatch="dawn" aria-hidden="true"></span>
               <span class="palette-name">Rosé Pine 拂晓</span>
               <span class="palette-tag">浅暖</span>
             </button>
-            <button type="button" class="palette-option" role="menuitemradio" data-palette="champagne" aria-checked="false">
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="champagne" aria-checked="false" tabindex="-1">
               <span class="palette-chip" data-swatch="champagne" aria-hidden="true"></span>
               <span class="palette-name">香槟黑曜石</span>
               <span class="palette-tag">暗暖</span>
             </button>
-            <button type="button" class="palette-option" role="menuitemradio" data-palette="rosepine" aria-checked="false">
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="rosepine" aria-checked="false" tabindex="-1">
               <span class="palette-chip" data-swatch="rosepine" aria-hidden="true"></span>
               <span class="palette-name">Rosé Pine 暮色</span>
               <span class="palette-tag">暗暖</span>
@@ -93,6 +94,7 @@
             <details id="dispatch-panel" class="infra-panel dispatch-panel">
               <summary class="infra-summary">
                 <span class="infra-title">Dispatch</span>
+                <span id="dispatch-summary" class="dispatch-summary" role="status">读取中</span>
                 <span id="dispatch-count" class="pill">0</span>
               </summary>
               <div id="dispatch-content" class="dispatch-content"></div>
@@ -149,6 +151,17 @@
         <section id="artifacts" class="tab-panel scroll-panel" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
           <div id="artifacts-content"></div>
         </section>
+      </div>
+      <div id="dispatch-detail" class="detail-pane dispatch-detail-pane" hidden>
+        <header id="dispatch-detail-header" class="detail-header"></header>
+        <div id="dispatch-tabs" role="tablist" aria-label="调度详情">
+          <button id="dispatch-tab-tasks" type="button" role="tab" data-tab="tasks" aria-controls="dispatch-tasks" aria-selected="true">任务列表</button>
+          <button id="dispatch-tab-hosts" type="button" role="tab" data-tab="hosts" aria-controls="dispatch-hosts" aria-selected="false" tabindex="-1">主机与资源</button>
+          <button id="dispatch-tab-paths" type="button" role="tab" data-tab="paths" aria-controls="dispatch-paths" aria-selected="false" tabindex="-1">失败与路径</button>
+        </div>
+        <section id="dispatch-tasks" class="tab-panel scroll-panel dispatch-tab-panel" role="tabpanel" aria-labelledby="dispatch-tab-tasks" tabindex="0"></section>
+        <section id="dispatch-hosts" class="tab-panel scroll-panel dispatch-tab-panel" role="tabpanel" aria-labelledby="dispatch-tab-hosts" tabindex="0" hidden></section>
+        <section id="dispatch-paths" class="tab-panel scroll-panel dispatch-tab-panel" role="tabpanel" aria-labelledby="dispatch-tab-paths" tabindex="0" hidden></section>
       </div>
       <p id="detail-empty" class="empty-state detail-empty">选择任务查看详情</p>
     </main>

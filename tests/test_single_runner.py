@@ -17,7 +17,150 @@ if __package__:
 else:
     from _support import ROOT, PROFILES, REFERENCES, SCRIPTS, CodexTestCase, CodexGitTestCase
 
-from codex_orch import live_state
+from codex_orch import live_state, single_runner
+
+
+class TransportTests(CodexTestCase):
+    def setUp(self):
+        super().setUp()
+        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
+                    "NO_PROXY", "no_proxy", "CODEX_ORCH_TRANSPORT", "CODEX_HOME"):
+            self.env.pop(key, None)
+
+    def assert_transport(self, provider):
+        argv = self._read_json(self.out / "codex-argv.json")
+        configs = [value for flag, value in zip(argv, argv[1:]) if flag == "-c"]
+        provider_configs = [config for config in configs if config.startswith(
+            ('model_provider="openai_http"', "model_providers.openai_http.")
+        )]
+        self.assertEqual(provider_configs, [
+            'model_provider="openai_http"',
+            'model_providers.openai_http.name="OpenAI HTTPS"',
+            'model_providers.openai_http.wire_api="responses"',
+            "model_providers.openai_http.requires_openai_auth=true",
+            "model_providers.openai_http.supports_websockets=false",
+        ] if provider else [])
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["model_provider"], provider)
+        historical = self._read_json(Path(summary["attempt_dir"]) / "summary.json")
+        self.assertEqual(historical["model_provider"], provider)
+        return configs
+
+    def test_auto_transport_uses_effective_loopback_proxy(self):
+        for environment, enabled in (
+            ({"HTTPS_PROXY": "http://127.0.0.1:50947"}, True),
+            ({"HTTPS_PROXY": "http://localhost:8080"}, True),
+            ({"HTTPS_PROXY": "http://[::1]:50947"}, True),
+            ({"https_proxy": "127.0.0.1:50947"}, True),
+            ({"HTTP_PROXY": "[::1]:50947"}, True),
+            ({"http_proxy": "localhost:8080", "CODEX_ORCH_TRANSPORT": "  "}, True),
+            ({"ALL_PROXY": "http://localhost:8080", "NO_PROXY": "chatgpt.com"}, True),
+            ({"all_proxy": "http://localhost:8080", "no_proxy": ".openai.com"}, True),
+            ({}, False),
+            ({"HTTPS_PROXY": "http://proxy.corp.example:8080", "HTTP_PROXY": "localhost:8080"}, False),
+            ({"HTTPS_PROXY": "http://127.0.0.1:50947", "NO_PROXY": "*"}, False),
+            ({"HTTPS_PROXY": "http://127.0.0.1:50947", "NO_PROXY": "chatgpt.com,api.openai.com"}, False),
+            ({"HTTPS_PROXY": "http://127.0.0.1:50947", "no_proxy": ".CHATGPT.com,.openai.com"}, False),
+        ):
+            with self.subTest(environment=environment), mock.patch.dict(self.env, environment):
+                user_config = 'mcp_servers.example.command="fixture"'
+                self._consult_in_process("-c", user_config)
+                configs = self.assert_transport("openai_http" if enabled else None)
+                self.assertEqual(configs[-1], user_config)
+
+    def test_transport_policy_forces_https_or_leaves_default(self):
+        with mock.patch.dict(self.env, {"CODEX_ORCH_TRANSPORT": "  HtTpS  "}):
+            self._consult_in_process()
+        self.assert_transport("openai_http")
+
+        for policy in ("default", "websocket", "websockets", "off"):
+            with self.subTest(policy=policy), mock.patch.dict(self.env, {
+                "CODEX_ORCH_TRANSPORT": policy, "HTTPS_PROXY": "http://127.0.0.1:50947",
+            }):
+                self._consult_in_process()
+                self.assert_transport(None)
+
+    def test_explicit_cli_and_user_config_providers_take_precedence(self):
+        self.env.update(CODEX_ORCH_TRANSPORT="https", CODEX_HOME=str(self.temp / "codex-home"))
+        config = Path(self.env["CODEX_HOME"]) / "config.toml"
+        config.parent.mkdir()
+        config.write_text('model_provider = "custom"\n', encoding="utf-8")
+        for args in (
+            ("-c", 'model_provider="custom"'), ("-c", ' "model_provider" = "custom" '),
+            ("--profile", "example"), ("--use-user-config",), ("--with-mcp",),
+        ):
+            with self.subTest(args=args):
+                self._consult_in_process(*args)
+                self.assert_transport(None)
+        self._consult_in_process()
+        self.assert_transport("openai_http")
+
+        for config_content in (
+            'notes = """\nmodel_provider = "in a string"\n"""\n[profiles.example]\nmodel_provider = "nested"\n',
+            '# model_provider = "commented"\n[model_providers.custom]\nname = "Custom"\n',
+        ):
+            config.write_text(config_content, encoding="utf-8")
+            with self.subTest(config=config_content):
+                self._consult_in_process("--use-user-config", "-c", 'profiles.example.model_provider="custom"')
+                self.assert_transport("openai_http")
+
+    def test_user_config_detection_without_tomllib(self):
+        self.env["CODEX_ORCH_TRANSPORT"] = "https"
+        config = Path(self.env["HOME"]) / ".codex" / "config.toml"
+        config.parent.mkdir(exist_ok=True)
+        prefix = 'array = [\n    [1, 2]\n]\nnotes = """\n[not_a_table]\nmodel_provider = "inside a string"\n"""\n'
+        with mock.patch.object(single_runner, "tomllib", None):
+            for suffix, provider in (
+                ('[profiles.example]\nmodel_provider = "nested"\n', "openai_http"),
+                ('"model_provider" = "custom"\n', None),
+            ):
+                with self.subTest(suffix=suffix):
+                    config.write_text(prefix + suffix, encoding="utf-8")
+                    self._consult_in_process("--use-user-config")
+                    self.assert_transport(provider)
+
+    def test_resume_preserves_provider_from_prior_summary(self):
+        self.out.mkdir()
+        for fields, resume_selector, policy, overrides, expected in (
+            ({"model_provider": "openai_http"}, ("--id", "test-thread"), {"CODEX_ORCH_TRANSPORT": "off"}, (),
+             "openai_http"),
+            ({"model_provider": "openai_http"}, ("--last",), {}, (), "openai_http"),
+            ({"model_provider": "openai_http"}, ("--id", "test-thread"), {}, ("--profile", "example"), None),
+            ({"model_provider": "openai_http"}, ("--id", "test-thread"), {},
+             ("-c", 'model_provider="custom"'), None),
+            ({}, ("--id", "test-thread"), {"HTTPS_PROXY": "http://127.0.0.1:50947"}, (), None),
+            ({"model_provider": "openai"}, ("--id", "test-thread"),
+             {"HTTPS_PROXY": "http://127.0.0.1:50947"}, (), None),
+        ):
+            with self.subTest(fields=fields, selector=resume_selector, policy=policy, overrides=overrides):
+                (self.out / "summary.json").write_text(json.dumps({
+                    "thread_id": "test-thread", "dir": str(self.corpus), "status": "ok", **fields,
+                }), encoding="utf-8")
+                with mock.patch.dict(self.env, policy):
+                    self._run_single("resume", *resume_selector, "--dir", self.corpus, "--prompt", "Continue.",
+                                     *overrides)
+                self.assert_transport(expected)
+
+    def test_resume_looks_up_external_id_in_rollout_metadata(self):
+        self.env.update(CODEX_ORCH_TRANSPORT="https", CODEX_HOME=str(self.temp / "codex-home"))
+        sessions = Path(self.env["CODEX_HOME"]) / "sessions" / "2026" / "12" / "04"
+        sessions.mkdir(parents=True)
+        for thread_id, provider in (
+            ("external-https", "openai_http"), ("external-default", "openai"),
+            ("external-corrupt", None), ("external-missing", None),
+        ):
+            with self.subTest(thread_id=thread_id):
+                if thread_id != "external-missing":
+                    rollout = sessions / f"rollout-2026-12-04T12-00-00-{thread_id}.jsonl"
+                    first_line = json.dumps({"type": "session_meta", "payload": {"model_provider": provider}})
+                    rollout.write_bytes((first_line if provider else "invalid JSON").encode("utf-8") + b"\n\xff\n")
+                self._run_single("resume", "--id", thread_id, "--dir", self.corpus, "--prompt", "Continue.")
+                self.assert_transport("openai_http" if provider == "openai_http" else None)
+
+    def test_resume_last_with_no_prior_summary_keeps_default(self):
+        self.env["CODEX_ORCH_TRANSPORT"] = "https"
+        self._run_single("resume", "--last", "--dir", self.corpus, "--prompt", "Continue.")
+        self.assert_transport(None)
 
 
 class SingleRunnerTests(CodexTestCase):
@@ -73,6 +216,88 @@ class SingleRunnerTests(CodexTestCase):
             with self.subTest(scalar=scalar):
                 self.assertEqual(live_state._parse_config_scalar(scalar), expected)
 
+    def test_reasoning_summary_defaults_are_adjacent_to_effort_for_known_models(self):
+        for args, expected_model in (((), "gpt-6.2-astra"), (("--model", "gpt-6.2-sol"), "gpt-6.2-sol")):
+            with self.subTest(model=expected_model):
+                self._consult_in_process(*args)
+                argv = self._read_json(self.out / "codex-argv.json")
+                self.assertEqual(argv[argv.index("-m") + 1], expected_model)
+                configs = [value for flag, value in zip(argv, argv[1:]) if flag == "-c"]
+                effort = next(i for i, value in enumerate(configs) if value.startswith("model_reasoning_effort="))
+                self.assertEqual(configs[effort + 1], 'model_reasoning_summary="detailed"')
+                self.assertEqual(configs.count('model_reasoning_summary="detailed"'), 1)
+
+    def test_reasoning_summary_respects_config_ownership_and_model_overrides(self):
+        for args in (
+            ("--model", "inherit"), ("--model", "custom-model"),
+            ("--use-user-config",), ("--profile", "example"), ("--with-mcp",),
+            ("-c", 'model_provider="custom"'), ("-c", 'model="other"'),
+            ("-c", ' "model_provider" = "custom" # provider'),
+            ("-c", "'model' = 'other' # model"),
+        ):
+            with self.subTest(args=args):
+                self._consult_in_process(*args)
+                argv = self._read_json(self.out / "codex-argv.json")
+                self.assertNotIn('model_reasoning_summary="detailed"', argv)
+                if args[0] == "-c":
+                    self.assertIn(args[1], argv)
+
+        for override in (
+            'model_reasoning_summary="none"', " 'model_reasoning_summary' = 'concise' # literal key",
+            ' "model_reasoning_summary" = "auto" # quoted key', 'model_reasoning_summary="detailed"',
+            r'"model_reasoning_\u0073ummary" = "none"',
+        ):
+            with self.subTest(override=override):
+                self._consult_in_process("-c", override)
+                argv = self._read_json(self.out / "codex-argv.json")
+                configs = [value for flag, value in zip(argv, argv[1:]) if flag == "-c"]
+                self.assertEqual(configs[-1], override)
+                self.assertEqual(configs[:-1].count('model_reasoning_summary="detailed"'), 0)
+
+        for decoy in ('profiles.example.model_reasoning_summary="none"',
+                      'notes="model_provider=custom" # model_reasoning_summary=none'):
+            with self.subTest(decoy=decoy):
+                self._consult_in_process("-c", decoy)
+                argv = self._read_json(self.out / "codex-argv.json")
+                self.assertEqual(argv.count('model_reasoning_summary="detailed"'), 1)
+
+    def test_reasoning_summary_custom_profile_can_disable_or_change_the_default(self):
+        path = self.temp / "profiles.json"
+        config = self._read_json(PROFILES)
+        capability = config["models"]["gpt-6.2-astra"]
+        for value in (None, "none", "auto", "concise"):
+            with self.subTest(value=value):
+                if value is None:
+                    capability.pop("default_reasoning_summary")
+                else:
+                    capability["default_reasoning_summary"] = value
+                path.write_text(json.dumps(config), encoding="utf-8")
+                self._consult_in_process("--profiles-file", path)
+                argv = self._read_json(self.out / "codex-argv.json")
+                summaries = [entry for entry in argv if entry.startswith("model_reasoning_summary=")]
+                self.assertEqual(summaries, [f'model_reasoning_summary="{value}"'] if value in ("auto", "concise") else [])
+
+    def test_reasoning_summary_resume_requires_a_prior_or_explicit_model(self):
+        for index, (prior_fields, args, expected) in enumerate((
+            ({"model": "gpt-6.2-sol"}, (), True),
+            (None, ("--model", "gpt-6.2-astra"), True),
+            (None, (), False),
+            ({}, (), False),
+            ({"model": "custom-model"}, (), False),
+            ({"model": "gpt-6.2-astra"}, ("--fast",), False),
+        )):
+            with self.subTest(prior=prior_fields, args=args):
+                thread_id = f"resume-thread-{index}"
+                self.out = self.temp / thread_id
+                if prior_fields is not None:
+                    self.out.mkdir()
+                    (self.out / "summary.json").write_text(json.dumps({
+                        "thread_id": thread_id, "status": "ok", **prior_fields,
+                    }), encoding="utf-8")
+                self._run_single("resume", "--id", thread_id, "--dir", self.corpus, "--prompt", "Continue.", *args)
+                argv = self._read_json(self.out / "codex-argv.json")
+                self.assertEqual(argv.count('model_reasoning_summary="detailed"'), int(expected))
+
     def test_run_codex_read_only_structured_modes(self):
         image = self._image()
         for mode, schema_name, max_cmds in (
@@ -92,6 +317,8 @@ class SingleRunnerTests(CodexTestCase):
                 self._assert_exec_argv(
                     self.out, schema=schema, search=search, image=image.resolve() if search else None
                 )
+                argv = self._read_json(self.out / "codex-argv.json")
+                self.assertEqual(argv.count('model_reasoning_summary="detailed"'), 1)
                 summary = self._read_json(self.out / "summary.json")
                 self.assert_fields(summary, status="ok", mode=mode, thread_id="test-thread")
                 self.assertEqual(summary["schema_file"], str(schema))
@@ -181,6 +408,11 @@ class SingleRunnerTests(CodexTestCase):
         ), "fixture-secret")
         preserved = {
             "OPENAI_API_KEY": "fixture-openai-key",
+            "OPENAI_BASE_URL": "https://example.invalid",
+            "HTTP_PROXY": "http://127.0.0.1:50947",
+            "HTTPS_PROXY": "http://127.0.0.1:50947",
+            "NO_PROXY": "localhost",
+            "SSL_CERT_FILE": str(self.temp / "fixture.pem"),
             "CODEX_TEST_FLAG": "codex-flag",
             "TEST_CODEX_PROBE": "test-flag",
             "PATH": self.env["PATH"],
@@ -630,6 +862,9 @@ class SingleRunnerGitTests(CodexGitTestCase):
         self.out = self.temp / "native-review"
         del self.env["TEST_CODEX_LAST_MESSAGE"]
         self._run_wrapper("run_codex.sh", "review", "--dir", repo, "--uncommitted")
+        argv = self._read_json(self.out / "codex-argv.json")
+        self.assertIn("--uncommitted", argv)
+        self.assertEqual(argv.count('model_reasoning_summary="detailed"'), 1)
         summary = self._read_json(self.out / "summary.json")
         self.assertEqual(summary["review_engine"], "native-review")
         self.assertIs(summary["clarity_footer"], False)

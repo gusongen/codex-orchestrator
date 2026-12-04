@@ -25,13 +25,6 @@ window.CodexMonitorRender = (() => {
     ["update", "live"], ["modify", "live"], ["modified", "live"], ["rename", "live"],
   ]);
   const fileChangeRows = new WeakMap();
-  const dispatchTaskTones = new Map([
-    ["running", "live"], ["active", "live"], ["starting", "live"],
-    ["failed", "bad"], ["error", "bad"],
-    ["done", "good"], ["ok", "good"], ["succeeded", "good"],
-    ["queued", "warm"], ["pending", "warm"],
-  ]);
-
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -202,16 +195,33 @@ window.CodexMonitorRender = (() => {
     }
   }
 
+  let copyAnnouncementId = 0;
+
   function copyButton(text, label = "复制") {
     const button = el("button", "copy", label);
     button.type = "button";
     let timer;
+    let reqId = 0;
     button.addEventListener("click", async (event) => {
       event.stopPropagation();
       event.preventDefault();
-      button.textContent = await copyText(text) ? "已复制" : "复制失败";
+      const current = ++reqId;
+      const announcementId = ++copyAnnouncementId;
+      const ok = await copyText(text);
+      if (current !== reqId) return;
+      const result = ok ? "已复制" : "复制失败";
+      button.textContent = result;
+      button.dataset.copyState = ok ? "copied" : "error";
+      if (announcementId === copyAnnouncementId) {
+        const status = document.getElementById("sr-status");
+        if (status) status.textContent = result;
+      }
       clearTimeout(timer);
-      timer = setTimeout(() => { button.textContent = label; }, 1600);
+      timer = setTimeout(() => {
+        if (current !== reqId) return;
+        button.textContent = label;
+        delete button.dataset.copyState;
+      }, 1600);
     });
     return button;
   }
@@ -229,7 +239,10 @@ window.CodexMonitorRender = (() => {
   }
 
   function cleanPreview(text) {
-    return inline(el("span"), text).textContent;
+    const source = (text ?? "").trimStart();
+    const line = firstLine(source);
+    const display = startsDisplayMath(line) ? readDisplayMath(source.split(/\r?\n/), 0) : null;
+    return inline(el("span"), display ? firstLine(display.source.trimStart()) : line, 0, true).textContent;
   }
 
   function commandPreview(event, active) {
@@ -317,7 +330,7 @@ window.CodexMonitorRender = (() => {
     switch (event.kind) {
       case "command_completed": return renderCommand(event);
       case "reasoning": {
-        const preview = cleanPreview(firstLine(event.text));
+        const preview = cleanPreview(event.text);
         const body = el("div", "event-body reasoning-body");
         body.append(renderMarkdown(event.text));
         if (event.truncated) body.append(pill("已截断", "warm"));
@@ -344,39 +357,343 @@ window.CodexMonitorRender = (() => {
     }
   }
 
-  function inline(parent, text, depth = 0) {
-    // The backreference closes a code span only at a complete run of equal length.
-    const pattern = /(?<!`)(`+)(?!`)[^\n]+?(?<!`)\1(?!`)|(?<![\\!])\[([^\[\]\n]+)\]\((<[^<>\n]+>|(?:[^()\s<>]|\([^()\s<>]*\))+)\)|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_/g;
+  const mathNamespace = "http://www.w3.org/1998/Math/MathML";
+  const mathLimits = new Set("sum prod int lim bigcup bigcap max min sup inf".split(" "));
+  const mathFunctions = new Set(("gcd lcm sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh log ln exp min max "
+    + "arg det dim ker lim limsup liminf sup inf Pr deg hom rank tr").split(" "));
+  const greekLetters = {
+    alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ϵ", varepsilon: "ε", zeta: "ζ", eta: "η",
+    theta: "θ", vartheta: "ϑ", iota: "ι", kappa: "κ", lambda: "λ", mu: "μ", nu: "ν", xi: "ξ",
+    omicron: "ο", pi: "π", rho: "ρ", varrho: "ϱ", sigma: "σ", varsigma: "ς", tau: "τ", upsilon: "υ",
+    phi: "ϕ", varphi: "φ", chi: "χ", psi: "ψ", omega: "ω",
+    Alpha: "Α", Beta: "Β", Gamma: "Γ", Delta: "Δ", Epsilon: "Ε", Zeta: "Ζ", Eta: "Η", Theta: "Θ",
+    Iota: "Ι", Kappa: "Κ", Lambda: "Λ", Mu: "Μ", Nu: "Ν", Xi: "Ξ", Omicron: "Ο", Pi: "Π",
+    Rho: "Ρ", Sigma: "Σ", Tau: "Τ", Upsilon: "Υ", Phi: "Φ", Chi: "Χ", Psi: "Ψ", Omega: "Ω",
+  };
+  const mathDelimiters = {
+    "(": "(", ")": ")", "[": "[", "]": "]", "\\{": "{", "\\}": "}", "|": "|", "\\|": "‖", ".": "",
+    "\\langle": "⟨", "\\rangle": "⟩", "\\lfloor": "⌊", "\\rfloor": "⌋", "\\lceil": "⌈", "\\rceil": "⌉",
+  };
+  const mathOperators = {
+    equiv: "≡", mid: "∣", nmid: "∤", neq: "≠", ne: "≠", le: "≤", leq: "≤", ge: "≥", geq: "≥",
+    approx: "≈", sim: "∼", simeq: "≃", cong: "≅", propto: "∝", in: "∈", notin: "∉", ni: "∋",
+    subset: "⊂", subseteq: "⊆", supset: "⊃", supseteq: "⊇", cup: "∪", cap: "∩", setminus: "∖",
+    emptyset: "∅", varnothing: "∅", forall: "∀", exists: "∃", neg: "¬", lnot: "¬", land: "∧", lor: "∨",
+    to: "→", rightarrow: "→", leftarrow: "←", leftrightarrow: "↔", Rightarrow: "⇒", implies: "⇒",
+    Leftarrow: "⇐", Leftrightarrow: "⇔", iff: "⇔", mapsto: "↦", times: "×", cdot: "⋅", cdots: "⋯",
+    ldots: "…", dots: "…", pm: "±", mp: "∓", div: "÷", circ: "∘", oplus: "⊕", otimes: "⊗",
+    infty: "∞", partial: "∂", nabla: "∇", angle: "∠", perp: "⊥", parallel: "∥", therefore: "∴",
+    because: "∵", star: "⋆", dagger: "†", sum: "∑", prod: "∏", int: "∫", bigcup: "⋃", bigcap: "⋂",
+  };
+  const mathSpaces = {
+    ",": "0.1667em", ";": "0.2778em", ":": "0.2222em", "!": "-0.1667em",
+    " ": "0.3333em", quad: "1em", qquad: "2em",
+  };
+  const mathAccents = { hat: "^", bar: "¯", overline: "¯", vec: "→", tilde: "~", dot: "˙", ddot: "¨", underline: "_" };
+  const mathFonts = { mathrm: "normal", mathbf: "bold", boldsymbol: "bold-italic", mathit: "italic", mathcal: "script", mathbb: "double-struck" };
+  const scriptLetters = [..."𝒜ℬ𝒞𝒟ℰℱ𝒢ℋℐ𝒥𝒦ℒℳ𝒩𝒪𝒫𝒬ℛ𝒮𝒯𝒰𝒱𝒲𝒳𝒴𝒵𝒶𝒷𝒸𝒹ℯ𝒻ℊ𝒽𝒾𝒿𝓀𝓁𝓂𝓃ℴ𝓅𝓆𝓇𝓈𝓉𝓊𝓋𝓌𝓍𝓎𝓏"];
+  const blackboardLetters = { R: "ℝ", Z: "ℤ", N: "ℕ", Q: "ℚ", C: "ℂ", P: "ℙ", E: "𝔼", F: "𝔽", H: "ℍ" };
+  const mathEnvironments = {
+    pmatrix: ["(", ")"], bmatrix: ["[", "]"], vmatrix: ["|", "|"], cases: ["{", ""],
+    matrix: [], aligned: [], "align*": [],
+  };
+  const invalidMath = Symbol();
+  const mathDepthLimit = 24;
+  const mathTokenLimit = 2048;
+
+  function mathElement(tag, content, attributes) {
+    const node = document.createElementNS(mathNamespace, tag);
+    if (typeof content === "string") node.textContent = content;
+    else node.append(...content);
+    if (attributes) {
+      for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+    }
+    return node;
+  }
+
+  function mathGroup(nodes) {
+    return nodes.length === 1 ? nodes[0] : mathElement("mrow", nodes);
+  }
+
+  function mathSpace(width) {
+    return mathElement("mspace", [], { width });
+  }
+
+  function fencedMath(left, nodes, right) {
+    const fence = (value, form) => value ? [mathElement("mo", value, { stretchy: "true", form })] : [];
+    return mathElement("mrow", [...fence(left, "prefix"), ...nodes, ...fence(right, "postfix")]);
+  }
+
+  class LatexParser {
+    constructor(source, tokens, display) {
+      this.source = source;
+      this.tokens = tokens;
+      this.display = display;
+      this.index = 0;
+    }
+
+    peek() {
+      return this.tokens[this.index]?.[0];
+    }
+
+    take(expected) {
+      if (this.peek() !== expected) return false;
+      this.index++;
+      return true;
+    }
+
+    require(expected) {
+      if (!this.take(expected)) throw invalidMath;
+    }
+
+    sequence(depth, stops = []) {
+      if (depth > mathDepthLimit) throw invalidMath;
+      const nodes = [];
+      while (this.peek() !== undefined && !stops.includes(this.peek())) {
+        const limits = this.display && mathLimits.has(this.peek().slice(1));
+        const base = this.atom(depth);
+        let sub, sup;
+        while (this.peek() === "_" || this.peek() === "^") {
+          if (this.take("_")) {
+            if (sub) throw invalidMath;
+            sub = this.atom(depth + 1);
+          } else {
+            this.require("^");
+            if (sup) throw invalidMath;
+            sup = this.atom(depth + 1);
+          }
+        }
+        if (sub && sup) nodes.push(mathElement(limits ? "munderover" : "msubsup", [base, sub, sup]));
+        else if (sub) nodes.push(mathElement(limits ? "munder" : "msub", [base, sub]));
+        else if (sup) nodes.push(mathElement(limits ? "mover" : "msup", [base, sup]));
+        else nodes.push(base);
+      }
+      return nodes;
+    }
+
+    group(depth) {
+      this.require("{");
+      return this.until(depth, "}");
+    }
+
+    until(depth, close) {
+      const nodes = this.sequence(depth, [close]);
+      this.require(close);
+      return mathGroup(nodes);
+    }
+
+    rawGroup(depth) {
+      const start = this.tokens[this.index]?.index;
+      this.require("{");
+      let nesting = 1;
+      while (this.peek() !== undefined) {
+        const token = this.tokens[this.index++];
+        if (token[0] === "{" && ++nesting + depth > mathDepthLimit) throw invalidMath;
+        if (token[0] === "}" && --nesting === 0) return this.source.slice(start + 1, token.index);
+      }
+      throw invalidMath;
+    }
+
+    atom(depth) {
+      if (depth > mathDepthLimit || this.peek() === undefined) throw invalidMath;
+      const token = this.tokens[this.index++][0];
+      if (token === "{") return this.until(depth + 1, "}");
+      if (/^[0-9]/.test(token)) return mathElement("mn", token);
+      if (/^[A-Za-z\p{Script=Greek}]$/u.test(token)) return mathElement("mi", token);
+      if (/^[+=<>,;:()[\]|/!*.-]$/.test(token)) return mathElement("mo", token === "-" ? "−" : token);
+      if (token.startsWith("\\")) return this.command(token.slice(1), depth + 1);
+      throw invalidMath;
+    }
+
+    command(name, depth) {
+      if (depth > mathDepthLimit) throw invalidMath;
+      if (Object.hasOwn(greekLetters, name)) return mathElement("mi", greekLetters[name]);
+      if (Object.hasOwn(mathOperators, name)) return mathElement("mo", mathOperators[name]);
+      if (Object.hasOwn(mathDelimiters, "\\" + name)) return mathElement("mo", mathDelimiters["\\" + name]);
+      if (Object.hasOwn(mathSpaces, name)) return mathSpace(mathSpaces[name]);
+      if (mathFunctions.has(name)) return mathElement("mi", name, { mathvariant: "normal" });
+      if (name === "ell") return mathElement("mi", "ℓ");
+      if (/^[%_&#$]$/.test(name)) return mathElement("mo", name);
+      if (["frac", "dfrac", "tfrac", "binom"].includes(name)) {
+        const children = [this.group(depth), this.group(depth)];
+        if (name === "binom") return fencedMath("(", [mathElement("mfrac", children, { linethickness: "0" })], ")");
+        return mathElement("mfrac", children);
+      }
+      if (name === "sqrt") {
+        const index = this.take("[") ? this.until(depth, "]") : null;
+        const radicand = this.group(depth);
+        return index ? mathElement("mroot", [radicand, index]) : mathElement("msqrt", [radicand]);
+      }
+      if (name === "bmod") return mathElement("mo", "mod");
+      if (name === "mod" || name === "pmod") {
+        const mod = mathElement("mi", "mod", { mathvariant: "normal" });
+        if (name === "mod") return mathElement("mrow", [mathSpace("0.4em"), mod, mathSpace("0.25em")]);
+        return mathElement("mrow", [mathSpace("0.5em"), mathElement("mo", "("), mod,
+          mathSpace("0.25em"), this.atom(depth), mathElement("mo", ")")]);
+      }
+      if (name === "operatorname" || name === "text" || name === "textrm") {
+        const text = this.rawGroup(depth).replace(/\\([{}%_&#$\\ ])/g, "$1");
+        return name === "operatorname" ? mathElement("mi", text, { mathvariant: "normal" }) : mathElement("mtext", text);
+      }
+      if (Object.hasOwn(mathFonts, name)) return this.font(name, this.group(depth));
+      if (Object.hasOwn(mathAccents, name)) {
+        const children = [this.atom(depth), mathElement("mo", mathAccents[name])];
+        return name === "underline" ? mathElement("munder", children, { accentunder: "true" })
+          : mathElement("mover", children, { accent: "true" });
+      }
+      if (name === "left") {
+        const left = this.delimiter();
+        const nodes = this.sequence(depth, ["\\right"]);
+        this.require("\\right");
+        return fencedMath(left, nodes, this.delimiter());
+      }
+      if (name === "begin") return this.environment(depth);
+      throw invalidMath;
+    }
+
+    font(name, body) {
+      const variant = mathFonts[name];
+      const wrapper = mathElement("mstyle", [body], { mathvariant: variant });
+      for (const node of wrapper.querySelectorAll("mi")) {
+        const value = node.textContent;
+        if (node.getAttribute("mathvariant")) continue;
+        node.setAttribute("mathvariant", variant);
+        if (name === "mathbb" && Object.hasOwn(blackboardLetters, value)) node.textContent = blackboardLetters[value];
+        if (name === "mathcal" && /^[A-Za-z]$/.test(value)) {
+          const index = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".indexOf(value);
+          node.textContent = scriptLetters[index];
+        }
+      }
+      return wrapper;
+    }
+
+    delimiter() {
+      const token = this.peek();
+      if (!Object.hasOwn(mathDelimiters, token)) throw invalidMath;
+      this.index++;
+      return mathDelimiters[token];
+    }
+
+    environment(depth) {
+      const name = this.rawGroup(depth);
+      if (!Object.hasOwn(mathEnvironments, name)) throw invalidMath;
+      const rows = [];
+      do {
+        const cells = [];
+        do {
+          cells.push(mathElement("mtd", this.sequence(depth, ["&", "\\\\", "\\end"])));
+        } while (this.take("&"));
+        rows.push(mathElement("mtr", cells));
+      } while (this.take("\\\\") && this.peek() !== "\\end");
+      this.require("\\end");
+      if (this.rawGroup(depth) !== name) throw invalidMath;
+      const table = mathElement("mtable", rows);
+      const [left, right] = mathEnvironments[name];
+      return left ? fencedMath(left, [table], right) : table;
+    }
+  }
+
+  function renderMath(source, display = false) {
+    const tokens = [];
+    for (const token of source.matchAll(/\\(?:[A-Za-z]+|[^\r\n])|[0-9]+(?:\.[0-9]+)?|\S/gu)) {
+      if (tokens.length === mathTokenLimit) return null;
+      tokens.push(token);
+    }
+    if (!tokens.length) return null;
+    try {
+      const nodes = new LatexParser(source, tokens, display).sequence(0);
+      const math = mathElement("math", nodes, { xmlns: mathNamespace });
+      if (display) math.setAttribute("display", "block");
+      return math;
+    } catch (error) {
+      if (error !== invalidMath) throw error;
+      return null;
+    }
+  }
+
+  // Code closes at a complete run of matching length. Math stays on a single source line.
+  const inlineSpans = new RegExp([
+    String.raw`(?<!\x60)(?<code>\x60+)(?!\x60)[\s\S]+?(?<!\x60)\k<code>(?!\x60)`,
+    String.raw`(?<!\\)\\\((?<paren>(?:\\(?!\()[^\n\x60]|[^\\\n\x60])*?)\\\)`,
+    String.raw`(?<!\\)\\\[(?<bracket>(?:\\(?!\[)[^\n\x60]|[^\\\n\x60])*?)\\\]`,
+    String.raw`(?<![\\$])\$\$(?!\$)(?<double>(?:\\[^\n\x60]|[^\\$\n\x60])*?)\$\$(?!\$)`,
+    String.raw`(?<![\\$0-9])\$(?![\s$])(?<single>(?:\\[^\n\x60]|[^\\$\n\x60])+)(?<![\\\s])\$(?![0-9])`,
+  ].join("|"), "g");
+  const inlineLinkTarget = /^(?:<[^<>]+>|(?:[^()\s<>]|\([^()\s<>]*\))+)$/;
+
+  function inlineSpanSource(span) {
+    return span.groups.paren ?? span.groups.bracket ?? span.groups.double ?? span.groups.single;
+  }
+
+  function maskInlineSpans(text, spans) {
+    const masked = [];
+    let end = 0;
+    for (const span of spans) {
+      masked.push(text.slice(end, span.index), "\uFFFC".repeat(span[0].length));
+      end = span.index + span[0].length;
+    }
+    masked.push(text.slice(end));
+    return masked.join("");
+  }
+
+  function inline(parent, text, depth = 0, preview = false) {
+    // Keep code and math opaque while matching emphasis and link labels at their original offsets.
+    const spans = [...text.matchAll(inlineSpans)];
+    const pattern = /(?<![\\!])\[([^\[\]]+)\]\((<[^<>]+>|(?:[^()\s<>]|\([^()\s<>]*\))+)\)|\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|_[^_]+_/g;
+    const appendText = (value) => parent.append(document.createTextNode(value.replace(/\n/g, " ")));
+    let nextSpan = 0;
+    function appendRange(start, end) {
+      while (spans[nextSpan]?.index < start) nextSpan++;
+      while (spans[nextSpan]?.index < end) {
+        const span = spans[nextSpan++];
+        appendText(text.slice(start, span.index));
+        const code = span.groups.code;
+        if (code) {
+          let value = span[0].slice(code.length, -code.length).replace(/\n/g, " ");
+          if (code.length > 1 && value.startsWith(" ") && value.endsWith(" ") && value.trim()) value = value.slice(1, -1);
+          parent.append(el("code", null, value));
+        } else {
+          const source = inlineSpanSource(span);
+          const math = !preview && renderMath(source);
+          if (math) parent.append(math);
+          else appendText(preview && source.trim() ? source : span[0]);
+        }
+        start = span.index + span[0].length;
+      }
+      appendText(text.slice(start, end));
+    }
+
     let offset = 0;
-    for (const match of text.matchAll(pattern)) {
+    for (const match of maskInlineSpans(text, spans).matchAll(pattern)) {
       const part = match[0];
-      if (match[3] !== undefined) {
-        const target = match[3].replace(/^<(.+)>$/, "$1");
+      const start = match.index;
+      const end = start + part.length;
+      if (match[2] !== undefined) {
+        const label = text.slice(start + 1, start + 1 + match[1].length);
+        const rawTarget = text.slice(end - 1 - match[2].length, end - 1).replace(/\n/g, " ");
+        if (!inlineLinkTarget.test(rawTarget)) continue;
+        const target = rawTarget.replace(/^<(.+)>$/, "$1");
         const node = linkReference(target);
         if (!node) continue;
-        parent.append(document.createTextNode(text.slice(offset, match.index)));
-        if (depth >= 4) node.textContent = match[2];
-        else inline(node, match[2], depth + 1);
+        appendRange(offset, start);
+        if (depth >= 4) node.textContent = label.replace(/\n/g, " ");
+        else inline(node, label, depth + 1, preview);
         parent.append(node);
-        offset = match.index + part.length;
+        offset = end;
         continue;
       }
-      const marker = match[1] ?? /^(\*\*|__|\*|_)/.exec(part)[0];
-      if (!part.endsWith(marker) || part.length <= marker.length * 2) continue;
-      if (marker === "_" && (/\w/.test(text[match.index - 1] ?? "") || /\w/.test(text[match.index + part.length] ?? ""))) continue;
-      parent.append(document.createTextNode(text.slice(offset, match.index)));
-      let value = part.slice(marker.length, -marker.length);
-      const tag = match[1] ? "code" : marker.length === 2 ? "strong" : "em";
-      if (tag === "code" && marker.length > 1 && value.startsWith(" ") && value.endsWith(" ") && value.trim()) {
-        value = value.slice(1, -1);
-      }
-      const node = el(tag);
-      if (tag === "code" || depth >= 4) node.textContent = value;
-      else inline(node, value, depth + 1);
+      const marker = /^(\*\*|__|\*|_)/.exec(part)[0];
+      if (part.length <= marker.length * 2) continue;
+      if (marker === "_" && (/\w/.test(text[start - 1] ?? "") || /\w/.test(text[end] ?? ""))) continue;
+      appendRange(offset, start);
+      const value = text.slice(start + marker.length, end - marker.length);
+      const node = el(marker.length === 2 ? "strong" : "em");
+      if (depth >= 4) node.textContent = value.replace(/\n/g, " ");
+      else inline(node, value, depth + 1, preview);
       parent.append(node);
-      offset = match.index + part.length;
+      offset = end;
     }
-    parent.append(document.createTextNode(text.slice(offset)));
+    appendRange(offset, text.length);
     return parent;
   }
 
@@ -401,10 +718,63 @@ window.CodexMonitorRender = (() => {
   const listPattern = /^ {0,3}([-+*]|\d+[.)])[ \t]+(.*)$/;
   const quotePattern = /^ {0,3}>[ \t]?/;
   const rulePattern = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+  const displayMathOpening = /^ {0,3}(\$\$(?!\$)|\\\[)/;
+  const displayMathClosings = {
+    "$$": /^((?:\\.|[^\\])*?)\$\$/,
+    "\\[": /^((?:\\.|[^\\])*?)\\\]/,
+  };
+
+  function startsDisplayMath(line) {
+    const opening = displayMathOpening.exec(line);
+    if (!opening) return false;
+    const rest = line.slice(opening[0].length);
+    const close = displayMathClosings[opening[1]].exec(rest);
+    return !close || !rest.slice(close[0].length).trim();
+  }
+
+  function readDisplayMath(lines, start) {
+    const opening = displayMathOpening.exec(lines[start]);
+    if (!opening) return null;
+    const closing = displayMathClosings[opening[1]];
+    const source = [];
+    for (let index = start; index < lines.length; index++) {
+      const line = index === start ? lines[index].slice(opening[0].length) : lines[index];
+      if (index > start && (backtickFencePattern.test(line) || tildeFencePattern.test(line))) break;
+      const close = closing.exec(line);
+      if (close) {
+        if (line.slice(close[0].length).trim()) break;
+        source.push(close[1]);
+        return { source: source.join("\n"), end: index + 1 };
+      }
+      if (index > start && displayMathOpening.test(line)) break;
+      source.push(line);
+    }
+    return null;
+  }
 
   function tableCells(line) {
-    return line.trim().replace(/^\||(?<!\\)\|$/g, "").split(/(?<!\\)\|/)
-      .map((cell) => cell.trim().replace(/\\\|/g, "|"));
+    const text = line.trim();
+    const spans = [...text.matchAll(inlineSpans)].filter((span) => !span.groups.code);
+    const masked = maskInlineSpans(text, spans);
+    const cells = [];
+    let start = 0;
+    for (const match of masked.matchAll(/(?<!\\)\|/g)) {
+      if (match.index > 0) cells.push(text.slice(start, match.index));
+      start = match.index + 1;
+    }
+    if (start < text.length || !cells.length) cells.push(text.slice(start));
+    return cells.map((cell) => {
+      // Undo Markdown's pipe escape only outside LaTeX.
+      let start = 0;
+      const parts = [];
+      for (const span of cell.matchAll(inlineSpans)) {
+        if (span.groups.code) continue;
+        parts.push(cell.slice(start, span.index).replace(/\\\|/g, "|"), span[0]);
+        start = span.index + span[0].length;
+      }
+      parts.push(cell.slice(start).replace(/\\\|/g, "|"));
+      return parts.join("").trim();
+    });
   }
 
   function tableHeader(lines, index) {
@@ -426,7 +796,7 @@ window.CodexMonitorRender = (() => {
     viewport.append(table);
     parent.append(viewport);
     index += 2;
-    while (lines[index]?.trim() && lines[index].includes("|")) {
+    while (lines[index]?.trim() && lines[index].includes("|") && !startsDisplayMath(lines[index])) {
       const row = el("tr");
       const cells = tableCells(lines[index++]);
       for (let column = 0; column < columns.length; column++) row.append(inline(el("td"), cells[column] ?? ""));
@@ -443,6 +813,7 @@ window.CodexMonitorRender = (() => {
       const line = lines[index++];
       if (!line.trim()) continue;
       const fence = backtickFencePattern.exec(line) ?? tildeFencePattern.exec(line);
+      const displayMath = readDisplayMath(lines, index - 1);
       const heading = headingPattern.exec(line);
       const list = listPattern.exec(line);
       if (fence) {
@@ -453,6 +824,16 @@ window.CodexMonitorRender = (() => {
         const source = code.join("\n");
         const language = fence[2].trim().split(/\s+/, 1)[0];
         root.append(codeBlock(language || "代码", source));
+      } else if (displayMath) {
+        const math = /\x60/.test(displayMath.source) ? null : renderMath(displayMath.source, true);
+        if (math) {
+          const block = el("div", "md-math-block");
+          block.append(math);
+          root.append(block);
+        } else {
+          root.append(el("p", null, lines.slice(index - 1, displayMath.end).join("\n")));
+        }
+        index = displayMath.end;
       } else if (heading) {
         root.append(inline(el("h" + heading[1].length), heading[2].replace(/[ \t]+#+[ \t]*$/, "")));
       } else if (rulePattern.test(line)) {
@@ -480,10 +861,10 @@ window.CodexMonitorRender = (() => {
       } else {
         const paragraph = [line.trim()];
         while (lines[index]?.trim() && ![backtickFencePattern, tildeFencePattern, headingPattern, listPattern, quotePattern, rulePattern]
-          .some((pattern) => pattern.test(lines[index])) && !tableHeader(lines, index)) {
+          .some((pattern) => pattern.test(lines[index])) && !startsDisplayMath(lines[index]) && !tableHeader(lines, index)) {
           paragraph.push(lines[index++].trim());
         }
-        root.append(inline(el("p"), paragraph.join(" ")));
+        root.append(inline(el("p"), paragraph.join("\n")));
       }
     }
     return root;
@@ -1125,7 +1506,7 @@ window.CodexMonitorRender = (() => {
     return row;
   }
 
-  function positionGpuRows(parent, nodes) {
+  function positionRows(parent, nodes) {
     nodes.forEach((node, index) => {
       const current = parent.children[index];
       if (current !== node) parent.insertBefore(node, current ?? null);
@@ -1186,65 +1567,537 @@ window.CodexMonitorRender = (() => {
       if (counts.unprobed) parts.push(`${counts.unprobed} 未探测`);
       const label = document.createTextNode(parts.join(" · "));
       panel.summary.replaceChildren(...(counts.unreachable ? [dot({ tone: "bad" }), label] : [label]));
-      positionGpuRows(panel.list, folded.map(nodeFor));
+      positionRows(panel.list, folded.map(nodeFor));
       visible.push(panel.drawer);
     } else panel.drawer.remove();
     if (hosts.length) panel.empty.remove();
     else visible.push(panel.empty);
-    positionGpuRows(container, visible);
+    positionRows(container, visible);
     if (hadFocus && document.activeElement !== focused && container.contains(focused)) {
       focused.focus({ preventScroll: true });
     }
   }
 
-  function renderDispatch(payload) {
-    const content = el("div", "dispatch-grid");
-    const cutoff = Date.now() / 1000 - 86400;
-    const runs = (payload.runs ?? []).filter((run) => !run.terminal || run.updated_at >= cutoff);
-    for (const run of runs) {
-      const card = el("div", "dispatch-card");
-      const heading = el("div", "dispatch-head");
-      const counts = Object.entries(run.task_counts ?? {}).map(([state, count]) => `${state} ${count}`);
-      heading.append(dot({ tone: run.terminal || run.stale_controller ? "muted" : "live" }),
-        el("strong", null, run.queue_name || run.run_id));
-      if (run.stale_controller) heading.append(pill("控制器失联 · 待核实", "warm"));
-      card.append(heading);
-      if (run.queue_name) card.append(el("div", "dispatch-meta", run.run_id));
-      card.append(el("div", "dispatch-meta", counts.join(" · ")));
-      for (const task of run.active_tasks ?? []) {
-        const row = el("div", "dispatch-task");
-        const taskHeading = el("div", "dispatch-task-head");
-        taskHeading.append(el("strong", null, task.id));
-        if (task.state) taskHeading.append(pill(task.state, dispatchTaskTones.get(task.state)));
-        const metadata = [task.host, task.nodes != null && task.gpus != null ? `${task.nodes}×${task.gpus} GPUs` : null]
-          .filter(Boolean).join(" · ");
-        row.append(taskHeading);
-        if (metadata) row.append(el("div", "dispatch-meta", metadata));
-        if (task.external_job_id) row.append(el("code", "dispatch-job", task.external_job_id));
-        if (task.last_log_line) row.append(el("div", "dispatch-log", task.last_log_line));
-        card.append(row);
-      }
-      if (run.recent_failures?.length) {
-        const failures = el("details", "dispatch-failures");
-        failures.append(el("summary", null, `近期失败 ${run.recent_failures.length}`));
-        for (const failure of run.recent_failures) {
-          const row = el("div", "dispatch-task");
-          row.append(el("strong", null, failure.id));
-          const meta = [failure.host, failure.failure_reason].filter(Boolean).join(" · ");
-          if (meta) row.append(el("div", "dispatch-meta", meta));
-          if (failure.last_log_line) row.append(el("div", "dispatch-log", failure.last_log_line));
-          failures.append(row);
-        }
-        card.append(failures);
-      }
-      content.append(card);
+  const dispatchStates = new Map([
+    ["completed", ["已完成", "good", "completed"]],
+    ["succeeded", ["已完成", "good", "completed"]],
+    ["done", ["已完成", "good", "completed"]],
+    ["ok", ["已完成", "good", "completed"]],
+    ["running", ["运行中", "live", "active"]],
+    ["active", ["运行中", "live", "active"]],
+    ["starting", ["启动中", "live", "active"]],
+    ["submitting", ["提交中", "live", "active"]],
+    ["queued", ["排队中", "warm", "waiting"]],
+    ["ready", ["就绪", "warm", "waiting"]],
+    ["pending", ["等待中", "warm", "waiting"]],
+    ["failed", ["失败", "bad", "anomaly"]],
+    ["stalled", ["停滞", "bad", "anomaly"]],
+    ["blocked_dep", ["依赖阻塞", "bad", "anomaly"]],
+    ["cancelled", ["已取消", "muted", "cancelled"]],
+    ["canceled", ["已取消", "muted", "cancelled"]],
+  ]);
+  const dispatchFilters = [
+    ["all", "全部"], ["active", "运行中"], ["anomaly", "异常"],
+    ["waiting", "等待中"], ["completed", "已完成"],
+  ];
+  const dispatchClocks = new WeakMap();
+
+  function dispatchKey(run) {
+    return (run.run_dir || "") + "::" + (run.run_id || "");
+  }
+
+  function dispatchTitle(run) {
+    return run.queue_name || run.primary_task_id || run.run_id;
+  }
+
+  function dispatchGroupCounts(run) {
+    const groups = { active: 0, waiting: 0, completed: 0, anomaly: 0, cancelled: 0 };
+    for (const [state, count] of Object.entries(run.display_counts ?? {})) {
+      const group = dispatchStates.get(state)?.[2];
+      if (group) groups[group] += count;
     }
-    if (!runs.length) content.append(el("div", "dispatch-meta", "过去 24 小时内无调度记录"));
-    return content;
+    return groups;
+  }
+
+  function dispatchStatus(run) {
+    if (!run.terminal) {
+      if (run.controller_status === "alive") return ["运行中", "live"];
+      return [run.controller_status === "lost" ? "控制器失联" : "状态待核实", "warm"];
+    }
+    const { completed, anomaly } = dispatchGroupCounts(run);
+    if (run.task_total > 0 && completed === run.task_total) return ["全部完成", "good"];
+    if (anomaly > 0) return ["已结束 · 有异常", "bad"];
+    return ["已结束", "muted"];
+  }
+
+  function dispatchBucket(run, now) {
+    if (!run.terminal && run.controller_status === "alive") return "active";
+    const recent = Number.isFinite(run.updated_at) && run.updated_at >= now - 86400;
+    if (run.terminal) return recent ? "finished" : "hidden";
+    return recent ? "check" : "historical";
+  }
+
+  function dispatchAge(seconds) {
+    if (!Number.isFinite(seconds)) return "时间未记录";
+    const age = Math.max(0, seconds);
+    if (age >= 86400) return (age / 86400).toFixed(1) + "d 前";
+    if (age >= 3600) return (age / 3600).toFixed(1) + "h 前";
+    if (age >= 60) return Math.floor(age / 60) + "m 前";
+    return Math.floor(age) + "s 前";
+  }
+
+  function dispatchTime(timestamp, display) {
+    if (!Number.isFinite(timestamp)) return el("span", null, display(null));
+    const node = el("time");
+    node.dataset.ts = String(timestamp);
+    dispatchClocks.set(node, display);
+    return node;
+  }
+
+  function updateDispatchTimes(root, now) {
+    for (const node of root.querySelectorAll("time")) {
+      const display = dispatchClocks.get(node);
+      if (!display) continue;
+      const label = display(now, Number(node.dataset.ts));
+      if (label !== node.textContent) node.textContent = label;
+    }
+  }
+
+  function absoluteTime(timestamp) {
+    if (!Number.isFinite(timestamp)) return "—";
+    const date = new Date(timestamp * 1000);
+    return Number.isFinite(date.getTime()) ? date.toLocaleString() : "—";
+  }
+
+  function dispatchDuration(seconds) {
+    const whole = Math.max(0, Math.floor(seconds));
+    if (whole < 60) return whole + "s";
+    const hours = Math.floor(whole / 3600);
+    const minutes = Math.floor(whole / 60) % 60;
+    return (hours ? hours + "h " : "") + minutes + "m";
+  }
+
+  function dispatchRunAge(run) {
+    const taskEnd = run.terminal && run.task_total === 1 && Number.isFinite(run.last_task_finished_at);
+    const timestamp = taskEnd ? run.last_task_finished_at : run.updated_at || null;
+    return dispatchTime(timestamp, (now, ts) => now === null ? "更新时间未记录"
+      : (taskEnd ? "任务结束于 " : "更新于 ") + dispatchAge(now - ts));
+  }
+
+  function dispatchProgress(run, spaced = false) {
+    const { completed } = dispatchGroupCounts(run);
+    const divider = spaced ? " / " : "/";
+    return run.task_total ? "已完成 " + completed + divider + run.task_total : "无任务";
+  }
+
+  function dispatchBreakdown(run) {
+    const totals = new Map();
+    for (const [state, count] of Object.entries(run.display_counts ?? {})) {
+      if (count <= 0) continue;
+      const [label, tone] = dispatchStates.get(state) ?? [state || "未知", "muted"];
+      const key = tone + ":" + label;
+      const item = totals.get(key) ?? { label, tone, count: 0 };
+      item.count += count;
+      totals.set(key, item);
+    }
+    return Array.from(totals.values());
+  }
+
+  function dispatchProgressBar(breakdown) {
+    const bar = el("span", "dispatch-progress-bar");
+    bar.setAttribute("aria-hidden", "true");
+    const segments = new Map([["good", 0], ["live", 0], ["warm", 0], ["bad", 0], ["muted", 0]]);
+    for (const { tone, count } of breakdown) segments.set(tone, segments.get(tone) + count);
+    for (const [tone, count] of segments) {
+      if (!count) continue;
+      const segment = el("span", "dispatch-segment");
+      segment.dataset.tone = tone;
+      segment.style.flexGrow = String(count);
+      bar.append(segment);
+    }
+    return bar;
+  }
+
+  function dispatchCard(run, onSelect) {
+    const [label, tone] = dispatchStatus(run);
+    const card = el("button", "dispatch-card");
+    card.type = "button";
+    card.dataset.dispatchKey = dispatchKey(run);
+    card.setAttribute("aria-pressed", "false");
+    card.addEventListener("click", () => onSelect(card.dataset.dispatchKey));
+    const heading = el("span", "dispatch-head");
+    const title = el("strong", "truncate", dispatchTitle(run));
+    title.title = dispatchTitle(run);
+    heading.append(dot({ tone }), title, pill(label, tone));
+    const breakdown = dispatchBreakdown(run);
+    const progress = el("span", "dispatch-card-progress");
+    const callout = ["失败", "停滞", "依赖阻塞", "运行中", "提交中", "排队中", "就绪", "启动中", "等待中", "已取消"]
+      .map((name) => breakdown.find((entry) => entry.label === name)).find(Boolean);
+    progress.append(dispatchProgressBar(breakdown), el("span", null, dispatchProgress(run)));
+    if (callout) progress.append(el("span", "dispatch-callout", callout.label + " " + callout.count));
+    const context = el("span", "dispatch-context");
+    const host = run.execution_hosts?.[0];
+    const extra = (run.execution_host_count ?? 0) - 1;
+    const hostChip = el("span", "dispatch-host-chip truncate",
+      host ? host + (extra > 0 ? " +" + extra : "") : "未分配主机");
+    if (host) hostChip.title = run.execution_hosts.join(" · ");
+    context.append(dispatchRunAge(run), hostChip);
+    card.append(heading, progress, context);
+    return card;
+  }
+
+  function renderDispatch(payload, onSelect, archiveOpen = false) {
+    const root = el("div", "dispatch-grid");
+    const current = el("div", "dispatch-grid");
+    const archive = el("details", "dispatch-stale-group");
+    archive.open = archiveOpen;
+    const heading = el("summary");
+    const historical = el("div", "dispatch-grid");
+    archive.append(heading, historical);
+    const empty = el("p", "dispatch-meta", "过去 24 小时内无调度记录");
+    root.append(current, archive, empty);
+    const entries = (payload.runs ?? []).map((run) => ({ run, card: null, bucket: null }));
+    let initialized = false;
+    return {
+      root, archive, summary: "",
+      select(key) {
+        for (const { run, card } of entries) card?.setAttribute("aria-pressed", String(dispatchKey(run) === key));
+      },
+      update(now, key) {
+        const groups = { active: [], check: [], finished: [], historical: [] };
+        let changed = !initialized;
+        initialized = true;
+        for (const entry of entries) {
+          const bucket = dispatchBucket(entry.run, now);
+          changed ||= bucket !== entry.bucket;
+          entry.bucket = bucket;
+          if (bucket === "hidden") {
+            entry.card?.remove();
+            continue;
+          }
+          entry.card ??= dispatchCard(entry.run, onSelect);
+          groups[bucket].push(entry.card);
+        }
+        if (changed) {
+          const focused = document.activeElement;
+          const active = groups.active.length;
+          const finished = groups.finished.length;
+          const needsCheck = groups.check.length + groups.historical.length;
+          const visible = active + finished + needsCheck;
+          const parts = ["进行中 " + active];
+          if (finished) parts.push("近24h结束 " + finished);
+          if (needsCheck) parts.push("待核实 " + needsCheck);
+          positionRows(current, [...groups.active, ...groups.check, ...groups.finished]);
+          positionRows(historical, groups.historical);
+          heading.textContent = "历史待核实 (" + groups.historical.length + ")";
+          archive.hidden = !groups.historical.length;
+          current.hidden = !(active + groups.check.length + finished);
+          empty.hidden = Boolean(visible);
+          this.select(key);
+          if (focused && root.contains(focused)) {
+            const target = historical.contains(focused) && !archive.open ? heading : focused;
+            if (document.activeElement !== target) target.focus({ preventScroll: true });
+          }
+          this.summary = visible ? parts.join(" · ") : "无记录";
+        }
+      },
+    };
+  }
+
+  function taskState(task) {
+    return dispatchStates.get(task.state) ?? [task.state || "未知", "muted", "other"];
+  }
+
+  function dispatchField(label, ...values) {
+    const field = el("div", "dispatch-field");
+    field.append(el("span", "dispatch-field-label", label), ...values);
+    return field;
+  }
+
+  function dispatchCopyField(label, value, truncated = false) {
+    const content = el("div", "dispatch-copy-value");
+    content.append(el("code", null, value || "—"));
+    if (value) {
+      const actions = el("div", "dispatch-copy-actions");
+      const copy = copyButton(value);
+      copy.setAttribute("aria-label", "复制" + label);
+      copy.dataset.dispatchFocus = "copy:" + label;
+      actions.append(copy);
+      if (truncated) {
+        copy.disabled = true;
+        actions.append(pill("已截断", "muted"));
+      }
+      content.append(actions);
+    }
+    return dispatchField(label, content);
+  }
+
+  function taskAllocation(run, task) {
+    if (run.hosts?.[task.host]?.backend === "batch_cli") {
+      const recorded = run.active_tasks?.find((row) => row.id === task.id && row.host === task.host);
+      if (recorded?.nodes && recorded.gpus != null) return recorded.nodes + "×" + recorded.gpus + " GPUs";
+      if (task.nodes == null && task.gpu_ids?.length) return "调度槽位 " + task.gpu_ids.join(", ");
+    }
+    if (task.nodes > 1 && task.gpus != null) return task.nodes + "×" + task.gpus + " GPUs";
+    if (task.gpu_ids?.length) return "GPU " + task.gpu_ids.join(", ");
+    return task.gpus == null ? null : task.gpus + " GPUs";
+  }
+
+  function taskDuration(run, task) {
+    const start = task.started_at;
+    if (!Number.isFinite(start) || ["queued", "ready", "pending", "submitting"].includes(task.state)) {
+      return el("span", null, "—");
+    }
+    if (Number.isFinite(task.finished_at)) return el("span", null, dispatchDuration(task.finished_at - start));
+    if (!run.terminal && ["running", "starting"].includes(task.state)) {
+      if (run.controller_status === "alive") {
+        return dispatchTime(start, (now, ts) => "运行中 " + dispatchDuration(now - ts));
+      }
+      if (run.updated_at) return el("span", null, "快照 " + dispatchDuration(run.updated_at - start));
+    }
+    return el("span", null, "—");
+  }
+
+  function taskReason(task) {
+    return [task.failure_kind || task.failure_reason, task.cancel_reason].filter(Boolean).join(" · ");
+  }
+
+  function dispatchTaskRow(run, task, open) {
+    const row = el("details", "dispatch-task-row dispatch-task-item");
+    row.dataset.taskId = task.id;
+    row.open = open;
+    const [label, tone, group] = taskState(task);
+    const heading = el("summary", "dispatch-task-summary");
+    heading.dataset.dispatchFocus = "summary";
+    const identity = el("span", "dispatch-task-identity");
+    const taskId = el("code", "truncate", task.id || "—");
+    taskId.title = task.id;
+    identity.append(pill(label, tone), taskId);
+    const metadata = el("span", "dispatch-task-meta");
+    const placement = [task.host || "未分配主机", taskAllocation(run, task)].filter(Boolean).join(" · ");
+    const host = el("span", "dispatch-host-chip truncate", placement);
+    host.title = placement;
+    metadata.append(host);
+    if (task.external_job_id) {
+      const job = el("code", "dispatch-job truncate", task.external_job_id);
+      job.title = task.external_job_id;
+      metadata.append(job);
+    }
+    metadata.append(taskDuration(run, task));
+    const attempt = task.attempt_count ? "#" + task.attempt_count : "未尝试";
+    metadata.append(el("span", "dispatch-attempt", attempt + (task.retries_used ? " · 重试 " + task.retries_used : "")));
+    heading.append(identity, metadata);
+
+    const body = el("div", "dispatch-task-body");
+    const fields = el("div", "dispatch-fields");
+    fields.append(
+      dispatchCopyField("远端 Job ID", task.external_job_id, task.external_job_id_truncated),
+      dispatchField("尝试/退出码", el("code", null, attempt + " / " + (task.exit_code ?? "—"))),
+      dispatchField("开始时间", el("span", null, absoluteTime(task.started_at))),
+      dispatchField("结束时间", el("span", null, absoluteTime(task.finished_at))),
+    );
+    if (task.state === "running" && Number.isFinite(task.last_log_change_at)) {
+      const silence = (end, start) => "距最后日志变化 " + dispatchDuration(end - start);
+      if (!run.terminal && run.controller_status === "alive") {
+        fields.append(dispatchField("日志静默", dispatchTime(task.last_log_change_at, silence)));
+      } else if (run.updated_at) {
+        fields.append(dispatchField("日志静默", el("span", null, silence(run.updated_at, task.last_log_change_at))));
+      }
+    }
+    const reason = taskReason(task);
+    if (reason || ["anomaly", "cancelled"].includes(group)) {
+      fields.append(dispatchField("异常/取消原因", el("span", null, reason || "原因未记录")));
+    }
+    body.append(fields,
+      dispatchCopyField("执行主机输出目录 (out_dir)", task.out_dir, task.out_dir_truncated),
+      dispatchCopyField("尝试目录 (attempt_dir)", task.attempt_dir, task.attempt_dir_truncated));
+    if (task.last_log_line) body.append(el("pre", "dispatch-log-block", task.last_log_line));
+    row.append(heading, body);
+    return row;
+  }
+
+  function dispatchTaskPanel(run, previous) {
+    const root = el("div", "dispatch-section");
+    const tasks = run.tasks ?? [];
+    const breakdown = dispatchBreakdown(run);
+    const filterCounts = { all: run.task_total ?? 0, ...dispatchGroupCounts(run) };
+
+    const rows = tasks.map((task) => {
+      const open = previous.openTasks.get(task.id) ?? tasks.length === 1;
+      return [taskState(task)[2], dispatchTaskRow(run, task, open)];
+    });
+    if (!run.tasks_recorded) {
+      root.append(el("p", "dispatch-meta", "任务明细未记录（仅保留汇总计数）"));
+      if (breakdown.length) root.append(dispatchLegend(breakdown));
+      return root;
+    }
+
+    const filters = el("div", "dispatch-filters");
+    filters.setAttribute("role", "group");
+    filters.setAttribute("aria-label", "筛选调度任务");
+    const empty = el("p", "dispatch-meta");
+    const buttons = dispatchFilters.map(([key, label]) => {
+      const button = el("button", "filter-chip", label + " " + filterCounts[key]);
+      button.type = "button";
+      button.dataset.filter = key;
+      button.dataset.dispatchFocus = "filter:" + key;
+      button.addEventListener("click", () => applyFilter(key));
+      filters.append(button);
+      return button;
+    });
+    function applyFilter(key) {
+      filters.dataset.selected = key;
+      for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.filter === key));
+      let visible = 0;
+      for (const [group, row] of rows) {
+        row.hidden = key !== "all" && group !== key;
+        if (!row.hidden) visible++;
+      }
+      empty.hidden = visible > 0;
+      empty.textContent = filterCounts[key] > 0 ? "当前明细中没有匹配任务" : "没有匹配任务";
+    }
+    root.append(filters);
+    if (run.tasks_truncated) root.append(el("p", "dispatch-meta", "当前显示 " + tasks.length + " / " + run.task_total + " 条任务"));
+    root.append(...rows.map(([, row]) => row), empty);
+    applyFilter(previous.filter);
+    return root;
+  }
+
+  function dispatchLegend(breakdown) {
+    const legend = el("div", "dispatch-legend");
+    for (const { label, tone, count } of breakdown) legend.append(pill(label + " " + count, tone));
+    return legend;
+  }
+
+  function dispatchHostPanel(run, leases) {
+    const root = el("div", "dispatch-section");
+    root.append(el("p", "dispatch-meta", "此处为本调度快照记录的资源状态；实时集群余额请看左侧「GPU 算力」面板"));
+    const hosts = run.hosts ?? {};
+    const counts = run.execution_host_task_counts ?? {};
+    const ids = new Set([...Object.keys(hosts), ...Object.keys(counts), ...Object.keys(leases)]);
+    for (const id of Array.from(ids).sort()) {
+      const host = Object.hasOwn(hosts, id) ? hosts[id] : {};
+      const lease = Object.hasOwn(leases, id) ? leases[id] : null;
+      const count = Object.hasOwn(counts, id) ? counts[id] : 0;
+      const card = el("article", "dispatch-host-card");
+      const header = el("div", "dispatch-section-heading");
+      header.append(el("h3", null, id));
+      if (run.tasks_recorded) header.append(pill(count + " 项任务", "muted"));
+      card.append(header);
+      const fields = el("div", "dispatch-fields");
+      const fraction = (free, total) => (free ?? "—") + " / " + (total ?? "—");
+      const metrics = [
+        ["后端", host.backend], ["加速器", host.accelerator], ["状态", host.state],
+        ["空闲 / 总 GPU", host.free_gpus != null || host.total_gpus != null ? fraction(host.free_gpus, host.total_gpus) : null],
+        ["空闲 / 总 Pod", host.free_pods != null || host.total_pods != null
+          ? fraction(host.free_pods, host.total_pods) + (host.pod_gpu != null ? " · " + host.pod_gpu + " GPU/Pod" : "") : null],
+        ["磁盘剩余", host.disk_free_gb != null ? host.disk_free_gb + " GB" : null],
+        ["探测时间", host.probed_at != null ? absoluteTime(host.probed_at) : null],
+        ["登记租约", lease ? (lease.gpu_ids?.length ? "GPU " + lease.gpu_ids.join(", ") : "GPU ID 未记录") : null],
+      ];
+      for (const [label, value] of metrics) {
+        if (value != null) fields.append(dispatchField(label, el("span", null, value)));
+      }
+      if (fields.childElementCount) card.append(fields);
+      else card.append(el("p", "dispatch-meta", "资源状态未记录"));
+      for (const [kind, tone] of [["warning", "warm"], ["error", "bad"]]) {
+        if (!host[kind]) continue;
+        const alert = el("p", "dispatch-alert", host[kind]);
+        alert.dataset.tone = tone;
+        card.append(alert);
+      }
+      root.append(card);
+    }
+    if (!ids.size) root.append(el("p", "dispatch-meta", "暂无主机记录"));
+    return root;
+  }
+
+  function dispatchPathPanel(run) {
+    const root = el("div", "dispatch-section");
+    root.append(el("h3", null, "异常与取消"));
+    const tasks = run.tasks_recorded
+      ? (run.tasks ?? []).filter((task) => ["anomaly", "cancelled"].includes(taskState(task)[2]))
+      : (run.recent_failures ?? []).map((task) => ({ ...task, state: "failed" }));
+    const { anomaly, cancelled } = dispatchGroupCounts(run);
+    const total = anomaly + cancelled;
+    if (!tasks.length && !total) root.append(el("p", "dispatch-meta", "暂无异常或取消记录"));
+    if (total > tasks.length) {
+      const omitted = total - tasks.length;
+      const reason = run.tasks_recorded && run.tasks_truncated ? "受 64 条任务明细上限影响，" : "";
+      root.append(el("p", "dispatch-meta",
+        "共 " + total + " 条异常或取消记录，当前显示 " + tasks.length + " 条。" + reason
+        + "另有 " + omitted + " 条明细未显示。"));
+    }
+    if (run.tasks_recorded && run.tasks_truncated) {
+      root.append(el("p", "dispatch-meta", "当前显示 " + run.tasks.length + " / " + run.task_total + " 条任务的明细"));
+    }
+    for (const task of tasks) {
+      const item = el("article", "dispatch-host-card");
+      const heading = el("div", "dispatch-section-heading");
+      const [label, tone] = taskState(task);
+      heading.append(el("code", null, task.id), pill(label, tone));
+      item.append(heading,
+        el("p", "dispatch-meta", (task.host || "未分配主机") + " · 退出码 " + (task.exit_code ?? "—")),
+        el("p", null, taskReason(task) || "原因未记录"));
+      if (task.last_log_line) item.append(el("pre", "dispatch-log-block", task.last_log_line));
+      root.append(item);
+    }
+    const paths = el("div", "dispatch-section dispatch-run-paths");
+    const command = run.run_dir ? "remote_dispatch.sh status --run-dir '" + run.run_dir.replaceAll("'", "'\\''") + "'" : null;
+    paths.append(el("h3", null, "调度路径"),
+      dispatchCopyField("本地调度目录 (run_dir)", run.run_dir),
+      dispatchCopyField("工作区目录 (workspace_root)", run.workspace_root),
+      dispatchCopyField("完整 Run ID (run_id)", run.run_id),
+      dispatchCopyField("CLI 查看命令", command));
+    root.append(paths);
+    return root;
+  }
+
+  function renderDispatchDetail(run, leases, previous) {
+    const header = document.createDocumentFragment();
+    const heading = el("div", "detail-heading dispatch-detail-heading");
+    const title = el("h2", null, dispatchTitle(run));
+    title.title = dispatchTitle(run);
+    heading.append(title, pill(...dispatchStatus(run)));
+    const clock = el("span", "dispatch-clock");
+    clock.append(dispatchRunAge(run));
+    heading.append(clock);
+    header.append(heading);
+    if (!run.terminal && run.controller_status !== "alive") {
+      const banner = el("p", "dispatch-banner");
+      const lastUpdate = dispatchTime(run.updated_at || null, (now, ts) => now === null
+        ? "最后更新时间未记录" : "最后更新于 " + dispatchAge(now - ts));
+      const message = run.controller_status === "lost" ? "最后一次快照记录控制器已失联"
+        : "最后一次快照未记录控制器状态";
+      banner.append(document.createTextNode(message + "（"), lastUpdate,
+        document.createTextNode("）。以下为当时状态，需核实远端作业。"));
+      header.append(banner);
+    }
+    const metadata = el("div", "metadata dispatch-metadata");
+    const id = el("span", "dispatch-run-id");
+    const copyId = copyButton(run.run_id, "复制 Run ID");
+    copyId.dataset.dispatchFocus = "copy:run-id";
+    id.append(el("code", null, run.run_id), copyId);
+    const time = el("span", "dispatch-detail-time");
+    if (run.created_at != null) time.append(el("span", null, "创建于 " + absoluteTime(run.created_at)));
+    time.append(el("span", null, Number.isFinite(run.updated_at) ? "更新于 " + absoluteTime(run.updated_at)
+      : "最后更新时间未记录"));
+    const hosts = run.execution_hosts ?? [];
+    const hostCount = run.execution_host_count ?? hosts.length;
+    const placement = hosts.length
+      ? hosts.join(" · ") + (hostCount > hosts.length ? " +" + (hostCount - hosts.length) : "")
+      : "未分配主机";
+    metadata.append(id, time, el("span", "dispatch-detail-hosts", placement));
+    const breakdown = dispatchBreakdown(run);
+    header.append(metadata, el("strong", "dispatch-total", dispatchProgress(run, true)),
+      dispatchProgressBar(breakdown), dispatchLegend(breakdown));
+    return { header, tasks: dispatchTaskPanel(run, previous), hosts: dispatchHostPanel(run, leases),
+      paths: dispatchPathPanel(run) };
   }
 
   return {
     el, icon, pill, dot, terminal, unifiedStatus, statusBadge, setDisplayTitle, runSettings, renderProgress, renderDispatch,
+    dispatchKey, dispatchTitle, renderDispatchDetail, updateDispatchTimes,
     renderGpuSummary, formatAge, syncGpuPanel,
     duration, formatBytes, stripShellWrapper, commandPreview, renderEvent, renderNarration,
     buildDiffIndex, matchDiffFile, displayChangePath, hydrateFileDiff,

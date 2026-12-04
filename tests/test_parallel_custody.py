@@ -586,6 +586,20 @@ class ParallelNonGitTests(CodexTestCase):
         self._run_single(*command[1:out_index], *command[out_index + 2:])
         return self._read_json(self.out / "summary.json")
 
+    def test_parallel_forwards_reasoning_summary_overrides_in_global_then_task_order(self):
+        global_config = 'model_reasoning_summary="none"'
+        task_config = 'model_reasoning_summary="concise"'
+        tasks = self._plan_workers([
+            {"name": "global"}, {"name": "task-override", "extra_configs": [task_config]},
+        ], "-c", global_config)
+        for task, expected in zip(tasks, ([global_config], [global_config, task_config])):
+            with self.subTest(expected=expected):
+                command = parallel_runner.worker_command(str(SCRIPTS / "run_codex.sh"), task, "fixture")
+                self.assertEqual([value for flag, value in zip(command, command[1:]) if flag == "-c"], expected)
+                self._execute_worker_plan(task)
+                argv = self._read_json(self.out / "codex-argv.json")
+                self.assertEqual([value for value in argv if value.startswith("model_reasoning_summary=")], expected)
+
     def test_parallel_manifest_can_disable_cli_web_search_per_task(self):
         tasks = self._plan_workers([
             {"name": "offline", "mode": "research", "web_search": False},

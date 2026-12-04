@@ -234,6 +234,8 @@ def _item_event(event_type, item):
                 "text_bytes": _text_bytes(value), "truncated": truncated}
     if completed and item_type == "reasoning":
         value = _reasoning_text(item)
+        if not value.strip():
+            return None
         text, truncated = _preview(value, 4096)
         return {"kind": "reasoning", "item_id": item_id, "text": text,
                 "text_bytes": _text_bytes(value), "truncated": truncated}

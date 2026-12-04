@@ -61,6 +61,7 @@ class Element {
   children = [];
   dataset = {};
   attributes = {};
+  style = {};
   listeners = {};
   hidden = false;
   disabled = false;
@@ -87,16 +88,21 @@ class Element {
     this.expanded = Boolean(value);
     queueMicrotask(() => this.dispatch("toggle"));
   }
-  focus() { this.ownerDocument.activeElement = this; }
+  focus(options) {
+    this.focusOptions = options;
+    this.ownerDocument.activeElement = this;
+  }
   set textContent(value) { this.text = String(value); this.replaceChildren(); }
   get textContent() { return this.text + this.children.map((node) => node.textContent).join(""); }
   get childElementCount() { return this.children.length; }
   get parentNode() { return this.parent ?? null; }
   addEventListener(event, listener) { this.listeners[event] = listener; }
-  dispatch(type) {
-    return this.listeners[type]?.({ type, target: this, stopPropagation() {}, preventDefault() {} });
+  dispatch(type, fields = {}) {
+    return this.listeners[type]?.({ type, target: this, stopPropagation() {}, preventDefault() {}, ...fields });
   }
   click() { if (!this.disabled) return this.dispatch("click"); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  select() { this.focus(); }
   setAttribute(name, value) {
     this.attributes[name] = String(value);
     if (name === "class") this.className = String(value);
@@ -124,6 +130,10 @@ class Element {
   prepend(...nodes) { this.insert(0, nodes); }
   replaceChildren(...nodes) {
     this.renders++;
+    const focused = this.ownerDocument.activeElement;
+    if (focused && this.children.some((node) => node.contains(focused))) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
     for (const node of this.children) node.parent = null;
     this.children = [];
     this.append(...nodes);
@@ -188,10 +198,12 @@ function boot(href, state, beforeFetch = async () => {}, computedBackground, loc
     dispatch(type, event) { return listeners[type]?.(event); },
   };
   const requests = [];
+  const clipboard = [];
   const timeouts = new Map();
   let nextTimeout = 0;
   const context = vm.createContext({
     window, document, history, localStorage, URL, URLSearchParams, AbortController,
+    navigator: { clipboard: { async writeText(text) { clipboard.push(text); } } },
     setTimeout(callback, delay) {
       const id = ++nextTimeout;
       timeouts.set(id, { callback, delay });
@@ -222,7 +234,8 @@ function boot(href, state, beforeFetch = async () => {}, computedBackground, loc
     timeouts.delete(id);
     return timer.callback();
   }
-  return { ids, history, window, document, requests, themeVariables, runTimeout, poll: vm.runInContext("poll", context) };
+  return { ids, history, window, document, navigator: context.navigator, requests, clipboard, themeVariables, runTimeout,
+    poll: vm.runInContext("poll", context), tickDispatch: vm.runInContext("tickDispatch", context) };
 }
 function monitorUrl() {
   return "http://monitor/?conversationId=cid&token=" + encodeURIComponent(process.argv[3]);
@@ -564,6 +577,498 @@ class MonitorHTTPTests(TempDirTestCase):
         self.assertEqual(payload["runs"][0]["updated_at"], 0)
         self.assertEqual(payload["active_count"], 1)
 
+    def test_dispatch_projects_bounded_latest_tasks_and_keeps_snapshot_etag(self):
+        directory = self.registry.parents[1]
+        run_dir = self.temp / ("dispatch-" + TOKEN)
+        run_dir.mkdir()
+        summary_path = run_dir / "summary.json"
+        latest = {
+            "host_id": "gpu-" + TOKEN,
+            "gpu_ids": [True, -1, "0", *range(34)],
+            "job_state": "queued",
+            "external_job_id": TOKEN + " " + "x" * 260 + " token=job-secret",
+            "out_dir": "/output/" + TOKEN + "/" + "y" * 1024 + " password=out-secret",
+            "attempt_dir": "/attempt/" + TOKEN + "/" + "z" * 1024 + " secret=attempt-secret",
+            "last_log_line": "<img src=x onerror=alert(1)> api_key=log-secret " + TOKEN,
+            "failure_kind": "password=reason-secret " + TOKEN,
+            "cancel_reason": "Authorization: Bearer cancel-secret " + TOKEN,
+            "started_at": 10, "finished_at": 20, "exit_code": 0, "last_log_change_at": float("inf"),
+            "nodes": 2, "env": "private-env", "command": "private-command", "pid": 12,
+            "pgid": 34, "submission_key": "private-submission",
+        }
+        summary = {
+            "controller_alive": True, "created_at": 2, "updated_at": 30, "workspace_root": "/work/" + TOKEN,
+            "task_counts": {"running": 1}, "active_tasks": [{"id": "legacy", "state": "running"}],
+            "recent_failures": [{"id": "old-failure"}], "host_gpu_summary": {"a": {"free_gpus": 3}},
+            "tasks": {
+                **{f"done-{i:02}": {"state": "completed", "completed_host": "a"} for i in range(64)},
+                "z-queued": {"state": "running", "attempts": [{"finished_at": 100, "host_id": "old-host"}, latest],
+                             "retries_used": 1},
+                "m-ready": {"state": "ready", "attempts": []},
+                "b-blocked": {"state": "blocked_dep"},
+                "a-failed": {"state": "failed", "attempts": [{"host_id": "z", "finished_at": 25}]},
+                "y-other": {"state": "new-state"},
+            },
+        }
+        legacy_dir = self.temp / "counts-only"
+        legacy_dir.mkdir()
+        (legacy_dir / "summary.json").write_text(json.dumps({
+            "created_at": float("nan"), "task_counts": {"completed": 3, "custom": 1, "invalid": True},
+        }))
+        single_dir = self.temp / "single"
+        single_dir.mkdir()
+        single_id = TOKEN + " " + "t" * 300
+        (single_dir / "summary.json").write_text(json.dumps({
+            "controller_alive": False, "terminal": True, "task_counts": {"failed": 3},
+            "tasks": [{"id": single_id, "state": "completed", "completed_host": "h"}],
+        }))
+        (directory / "dispatch_runs.json").write_text(json.dumps({"runs": {
+            name: {"run_id": name, "run_dir": str(path)}
+            for name, path in (("projected", run_dir), ("legacy", legacy_dir), ("single", single_dir))
+        }}))
+
+        summary_path.write_text(json.dumps(summary))
+        query = {"scope": "all"}
+        payload, headers = self.json("/api/dispatch", query=query)
+        self.assertEqual(set(payload), {"runs", "leases", "active_count"})
+        runs = {run["run_id"]: run for run in payload["runs"]}
+        run = runs["projected"]
+        self.assertTrue({
+            "run_id", "queue_name", "workspace_root", "run_dir", "controller_alive", "terminal",
+            "stale_controller", "task_counts", "hosts", "active_tasks", "recent_failures", "updated_at",
+            "created_at", "controller_status", "task_total", "display_counts", "primary_task_id",
+            "execution_hosts", "execution_host_count", "last_task_finished_at", "tasks",
+            "tasks_truncated", "tasks_recorded",
+        }.issubset(run))
+        self.assertEqual(run["task_counts"], {"running": 1})
+        self.assertEqual(run["active_tasks"][0]["state"], "running")
+        self.assertEqual(run["recent_failures"][0]["id"], "old-failure")
+        self.assertEqual(run["hosts"]["a"]["free_gpus"], 3)
+        self.assertEqual(run["display_counts"], {
+            "queued": 1, "ready": 1, "blocked_dep": 1, "failed": 1, "completed": 64, "new-state": 1,
+        })
+        self.assertEqual((run["controller_status"], run["task_total"]), ("alive", 69))
+        self.assertIs(type(run["created_at"]), float)
+        self.assertEqual((run["created_at"], run["last_task_finished_at"]), (2.0, 25.0))
+        self.assertIsNone(run["primary_task_id"])
+        self.assertEqual(run["execution_hosts"], ["a", "gpu-[REDACTED]", "z"])
+        self.assertEqual(run["execution_host_count"], 3)
+        self.assertEqual(run["execution_host_task_counts"]["a"], 64)
+        self.assertTrue(run["tasks_truncated"])
+        self.assertTrue(run["tasks_recorded"])
+        self.assertEqual(len(run["tasks"]), 64)
+        self.assertEqual([task["id"] for task in run["tasks"][:5]],
+                         ["a-failed", "b-blocked", "z-queued", "m-ready", "done-00"])
+        queued, ready = run["tasks"][2:4]
+        self.assertEqual((queued["state"], queued["raw_state"], queued["job_state"]), ("queued", "running", "queued"))
+        self.assertEqual((queued["attempt_count"], queued["retries_used"], queued["nodes"], queued["gpus"]), (2, 1, 2, 34))
+        self.assertEqual(queued["gpu_ids"], list(range(32)))
+        self.assertIs(type(queued["exit_code"]), int)
+        self.assertEqual(queued["exit_code"], 0)
+        self.assertIsNone(queued["last_log_change_at"])
+        self.assertIn("<img src=x onerror=alert(1)>", queued["last_log_line"])
+        for key, limit in (("external_job_id", 256), ("out_dir", 1024), ("attempt_dir", 1024)):
+            self.assertEqual(len(queued[key]), limit)
+            self.assertTrue(queued[key + "_truncated"])
+        for key in ("env", "command", "pid", "pgid", "submission_key", "attempts"):
+            self.assertNotIn(key, queued)
+        self.assertEqual((ready["state"], ready["attempt_count"], ready["gpu_ids"]), ("ready", 0, []))
+        for key in ("host", "external_job_id", "started_at", "finished_at", "exit_code", "out_dir", "attempt_dir"):
+            self.assertIsNone(ready[key])
+        self.assertFalse(ready["external_job_id_truncated"])
+        serialized = json.dumps(payload)
+        for secret in (TOKEN, "reason-secret", "cancel-secret", "log-secret", "job-secret", "out-secret",
+                       "attempt-secret", "private-env", "private-command", "private-submission", "old-host"):
+            self.assertNotIn(secret, serialized)
+        legacy = runs["legacy"]
+        self.assertEqual((legacy["controller_status"], legacy["task_total"]), ("unknown", 4))
+        self.assertIsNone(legacy["created_at"])
+        self.assertEqual(legacy["display_counts"], {"completed": 3, "custom": 1})
+        self.assertEqual(legacy["tasks"], [])
+        self.assertFalse(legacy["tasks_recorded"])
+        self.assertTrue(legacy["tasks_truncated"])
+        single = runs["single"]
+        self.assertEqual((single["controller_status"], single["task_total"]), ("lost", 1))
+        self.assertTrue(single["primary_task_id"].startswith("[REDACTED]"))
+        self.assertEqual(len(single["primary_task_id"]), 256)
+        self.assertEqual(single["display_counts"], {"completed": 1})
+
+        conditional = {"If-None-Match": headers["ETag"]}
+        self.assertEqual(self.get("/api/dispatch", query=query, headers=conditional, status=304)[1], b"")
+        latest["external_job_id"] = "new-visible-job-id"
+        summary_path.write_text(json.dumps(summary))
+        updated, _ = self.json("/api/dispatch", query=query, headers=conditional)
+        changed = next(run for run in updated["runs"] if run["run_id"] == "projected")
+        self.assertEqual(changed["tasks"][2]["external_job_id"], "new-visible-job-id")
+        self.assertFalse(changed["tasks"][2]["external_job_id_truncated"])
+
+    def test_shipped_dispatch_detail_keeps_selection_on_polls_aging_and_scope_changes(self):
+        directory = self.registry.parents[1]
+        now = time.time()
+        self.add_run(1, phase="done", workspace="project")
+        fixtures = {
+            "single": {
+                "controller_alive": False, "terminal": True, "created_at": now - 70000, "updated_at": now,
+                "tasks": {"train-single": {"state": "succeeded", "attempts": [{
+                    "host_id": "hangzhou-dlc-ppu", "nodes": 2, "gpu_ids": list(range(8)),
+                    "started_at": now - 69300, "finished_at": now - 49320, "exit_code": 0,
+                    "external_job_id": "dlc-123", "out_dir": "/remote/results", "attempt_dir": "/remote/attempt",
+                    "last_log_line": "<img src=x onerror=alert(1)>",
+                }]}},
+                "host_gpu_summary": {"hangzhou-dlc-ppu": {"backend": "batch_cli", "accelerator": "ppu",
+                    "state": "ready", "free_pods": 2, "total_pods": 8, "pod_gpu": 8, "disk_free_gb": 21,
+                    "probed_at": now, "warning": "quota changed"}},
+            },
+            "stale": {
+                "queue_name": "stale queue", "controller_alive": False, "updated_at": now - 160 * 3600,
+                "tasks": {**{f"done-{i}": {"state": "completed", "completed_host": "ulanqab"} for i in range(21)},
+                          **{f"ready-{i}": {"state": "ready", "attempts": []} for i in range(8)}},
+            },
+            "crossing": {
+                "queue_name": "crossing queue", "updated_at": now - 86400 + 180,
+                "controller_alive": False, "tasks": {"waiting": {"state": "ready", "attempts": []}},
+            },
+            "active": {
+                "queue_name": "active queue", "updated_at": now, "controller_alive": True,
+                "tasks": {"waiting-job": {"state": "running", "attempts": [{
+                    "job_state": "queued", "host_id": "ulanqab", "started_at": now - 60,
+                }]}},
+            },
+            "foreign": {
+                "queue_name": "foreign queue", "controller_alive": False, "updated_at": now,
+                "terminal": True, "tasks": {"failed-job": {"state": "failed", "attempts": [{
+                    "failure_kind": "quota exhausted", "exit_code": 3, "host_id": "other-host",
+                    "out_dir": "/foreign-output/" + "x" * 1024, "external_job_id": "foreign-job-id",
+                }]}},
+            },
+            "old-finished": {"queue_name": "old finished", "terminal": True, "updated_at": now - 90000},
+        }
+        entries = {}
+        for name, summary in fixtures.items():
+            run_dir = self.temp / (name + "'path")
+            run_dir.mkdir()
+            (run_dir / "summary.json").write_text(json.dumps(summary))
+            entries[name] = {"run_id": name, "run_dir": str(run_dir), "workspace_root": str(self.temp),
+                             "conversation_id": "other" if name == "foreign" else "cid"}
+        (directory / "dispatch_runs.json").write_text(json.dumps({"runs": entries}))
+        (directory / "dispatch_leases.json").write_text(json.dumps({"hosts": {"hangzhou-dlc-ppu": {
+            entries["single"]["run_dir"]: {"run_id": "single", "gpu_ids": [0, 1]},
+        }}}))
+
+        def add_codex_run():
+            self.add_run(2, phase="running", workspace="project")
+
+        self.run_node_monitor(r"""
+run(async () => {
+  let blockAll;
+  let failCurrent;
+  let heldSignal;
+  let release;
+  let rejectCurrent;
+  const page = boot(monitorUrl(), undefined, async (path, signal) => {
+    if (blockAll && path.startsWith("/api/dispatch?scope=all")) {
+      heldSignal = signal;
+      await new Promise((resolve) => { release = resolve; });
+    }
+    if (failCurrent && path.startsWith("/api/dispatch?scope=current")) {
+      await new Promise((_, reject) => { rejectCurrent = reject; });
+    }
+  });
+  await settle();
+  const { ids, document, window } = page;
+  const list = ids.get("dispatch-content");
+  const detail = ids.get("dispatch-detail");
+  const tasks = ids.get("dispatch-tasks");
+  const paths = ids.get("dispatch-paths");
+  const byClass = (node, tag, cls) => node.querySelectorAll(tag).find((el) => el.classList.contains(cls));
+  const card = (name) => list.querySelectorAll("button").find((el) => el.dataset.dispatchKey.endsWith("::" + name));
+  const archive = () => byClass(list, "details", "dispatch-stale-group");
+  const scope = (name) => button(page, "scopes", "scope", name);
+  const dispatchRequests = () => page.requests.filter((entry) => entry.path.startsWith("/api/dispatch?"));
+  assert.match(ids.get("dispatch-summary").textContent, /进行中 1 · 近24h结束 1 · 待核实 2/);
+  assert.match(card("active").textContent, /排队中 1/);
+  assert.doesNotMatch(card("active").textContent, /运行中 1/);
+  assert.equal(card("active").querySelectorAll("span").find((el) => el.className === "dispatch-segment").dataset.tone, "warm");
+  assert.equal(card("old-finished"), undefined);
+  assert.equal(ids.get("detail").hidden, false);
+  const selectedCodexRun = () => ids.get("runs").querySelectorAll("button")
+    .find((el) => el.attributes["aria-pressed"] === "true");
+  const initialCodexId = selectedCodexRun().dataset.runId;
+  assert.match(card("single").textContent, /train-single全部完成已完成 1\/1任务结束于 13\.7h 前hangzhou-dlc-ppu/);
+  assert.equal(archive().open, false);
+  assert.equal(archive().children[0].textContent, "历史待核实 (1)");
+  assert.match(card("stale").textContent, /已完成 21\/29就绪 8更新于 6\.7d 前ulanqab/);
+
+  window.matchMedia = () => ({ matches: true });
+  ids.get("switcher-bar").click();
+  card("single").click();
+  assert.equal(ids.get("detail").hidden, true);
+  assert.equal(detail.hidden, false);
+  assert.equal(ids.get("switcher-title").textContent, "train-single");
+  assert.equal(ids.get("switcher-bar").attributes["aria-expanded"], "false");
+  assert.equal(document.activeElement, ids.get("switcher-bar"));
+  assert.equal(card("single").attributes["aria-pressed"], "true");
+  assert.equal(tasks.querySelectorAll("details")[0].open, true);
+  assert.match(ids.get("dispatch-detail-header").textContent, /全部完成.*已完成 1 \/ 1/);
+  assert.equal(byClass(card("single"), "span", "dispatch-segment").dataset.tone, "good");
+  assert.match(tasks.textContent, /train-singlehangzhou-dlc-ppu · 2×8 GPUsdlc-1235h 33m#1/);
+  assert.match(tasks.textContent, /尝试\/退出码#1 \/ 0/);
+  assert.match(tasks.textContent, /执行主机输出目录 \(out_dir\)\/remote\/results/);
+  assert.equal(tasks.querySelectorAll("pre")[0].textContent, "<img src=x onerror=alert(1)>");
+  assert.equal(tasks.querySelectorAll("img").length, 0);
+  const copy = tasks.querySelectorAll("button").find((el) => el.attributes["aria-label"] === "复制远端 Job ID");
+  await copy.click();
+  assert.equal(page.clipboard.at(-1), "dlc-123");
+  assert.equal(copy.textContent, "已复制");
+  page.runTimeout(1600);
+  assert.equal(copy.textContent, "复制");
+  const tasksTab = button(page, "dispatch-tabs", "tab", "tasks");
+  const hostsTab = button(page, "dispatch-tabs", "tab", "hosts");
+  tasksTab.dispatch("keydown", { key: "ArrowRight" });
+  assert.equal(hostsTab.attributes["aria-selected"], "true");
+  assert.equal(document.activeElement, hostsTab);
+  assert.match(ids.get("dispatch-hosts").textContent, /hangzhou-dlc-ppu1 项任务.*2 \/ 8 · 8 GPU\/Pod.*GPU 0, 1.*quota changed/);
+  button(page, "dispatch-tabs", "tab", "paths").click();
+  assert.equal(paths.hidden, false);
+  const command = paths.querySelectorAll("code").find((el) => el.textContent.startsWith("remote_dispatch.sh"));
+  assert.ok(command.textContent.endsWith("single'\\''path'"));
+
+  archive().open = true;
+  card("stale").click();
+  assert.match(detail.textContent, /最后一次快照记录控制器已失联（最后更新于 6\.7d 前）。以下为当时状态，需核实远端作业。/);
+  assert.match(detail.textContent, /已完成 21 \/ 29/);
+  button(page, "dispatch-tasks", "filter", "waiting").click();
+  const expanded = tasks.querySelectorAll("details").find((row) => !row.hidden);
+  expanded.open = true;
+  const focus = expanded.querySelectorAll("summary")[0];
+  focus.focus();
+  tasks.scrollTop = 42;
+  bridge({ action: "addCodexRun" });
+  await page.poll();
+  await settle();
+  assert.equal(dispatchRequests().at(-1).status, 304);
+  assert.equal(detail.hidden, false);
+  assert.equal(ids.get("detail").hidden, true);
+  assert.equal(card("stale").attributes["aria-pressed"], "true");
+  assert.equal(archive().open, true);
+  assert.equal(expanded.open, true);
+  assert.equal(document.activeElement, focus);
+  assert.equal(tasks.scrollTop, 42);
+  assert.equal(button(page, "dispatch-tasks", "filter", "waiting").attributes["aria-pressed"], "true");
+
+  archive().open = false;
+  card("crossing").click();
+  const crossing = card("crossing");
+  const row = tasks.querySelectorAll("details")[0];
+  page.tickDispatch(Date.now() / 1000 + 240);
+  assert.equal(archive().children[0].textContent, "历史待核实 (2)");
+  assert.equal(archive().open, false);
+  assert.ok(archive().contains(crossing));
+  assert.equal(crossing.attributes["aria-pressed"], "true");
+  assert.equal(detail.hidden, false);
+  assert.equal(tasks.querySelectorAll("details")[0], row);
+  assert.match(detail.textContent, /最后更新于 1\.0d 前/);
+
+  scope("all").click();
+  await settle();
+  assert.equal(detail.hidden, false);
+  assert.equal(card("crossing").attributes["aria-pressed"], "true");
+  card("foreign").click();
+  const truncatedCopy = tasks.querySelectorAll("button")
+    .find((el) => el.attributes["aria-label"] === "复制执行主机输出目录 (out_dir)");
+  assert.equal(truncatedCopy.disabled, true);
+  assert.match(truncatedCopy.parentNode.textContent, /已截断/);
+  button(page, "dispatch-tabs", "tab", "paths").click();
+  assert.match(paths.textContent, /failed-job失败other-host · 退出码 3quota exhausted/);
+  assert.match(detail.textContent, /foreign-job-id/);
+  assert.match(detail.textContent, /\/foreign-output\//);
+  assert.match(detail.textContent, /remote_dispatch\.sh status/);
+  failCurrent = true;
+  scope("current").click();
+  assert.equal(detail.hidden, false);
+  assert.equal(ids.get("dispatch-tabs").hidden, true);
+  assert.match(ids.get("dispatch-detail-header").textContent, /正在读取所选范围的调度详情/);
+  assert.equal(ids.get("switcher-title").textContent, "Dispatch");
+  assert.doesNotMatch(detail.textContent, /foreign-job-id|foreign-output|foreign queue|remote_dispatch\.sh status/);
+  await settle();
+  assert.ok(rejectCurrent);
+  rejectCurrent(new Error("request failed"));
+  await settle();
+  assert.equal(detail.hidden, false);
+  assert.match(ids.get("dispatch-detail-header").textContent, /所选范围的调度详情读取失败/);
+  assert.doesNotMatch(detail.textContent, /foreign-job-id|foreign-output|foreign queue|remote_dispatch\.sh status/);
+  failCurrent = false;
+  await page.poll();
+  await settle();
+  assert.equal(detail.hidden, true);
+  assert.equal(ids.get("detail").hidden, false);
+  assert.equal(card("foreign"), undefined);
+  assert.equal(selectedCodexRun().dataset.runId, initialCodexId);
+
+  blockAll = true;
+  scope("all").click();
+  await settle();
+  assert.ok(release);
+  scope("current").click();
+  await settle();
+  assert.equal(heldSignal.aborted, true);
+  assert.match(dispatchRequests().at(-1).path, /scope=current/);
+  assert.equal(dispatchRequests().at(-1).headers["If-None-Match"], undefined);
+  card("single").click();
+  release();
+  await settle();
+  assert.match(dispatchRequests().at(-1).path, /scope=all/);
+  assert.equal(card("foreign"), undefined);
+  assert.equal(detail.hidden, false);
+  assert.equal(card("single").attributes["aria-pressed"], "true");
+  ids.get("runs").querySelectorAll("button").find((el) => el.dataset.runId === initialCodexId).click();
+  assert.equal(detail.hidden, true);
+  assert.equal(ids.get("detail").hidden, false);
+});
+""", {"addCodexRun": add_codex_run})
+
+    def test_dispatch_waiting_filter_and_live_focus_follow_visible_task_controls(self):
+        run_dir = self.temp / "dispatch"
+        run_dir.mkdir()
+        now = time.time()
+        summary = {"controller_alive": True, "updated_at": now, "tasks": {
+            "execute": {"state": "running", "attempts": [{"external_job_id": "execute-job"}]},
+            "remote-queue": {"state": "running", "attempts": [{"job_state": "queued", "external_job_id": "queue-job"}]},
+            "ready": {"state": "ready"},
+            "finished": {"state": "ok"},
+        }}
+        (self.registry.parents[1] / "dispatch_runs.json").write_text(json.dumps({"runs": {
+            "dispatch": {"run_id": "dispatch", "run_dir": str(run_dir), "conversation_id": "cid"},
+        }}))
+
+        def write_summary():
+            (run_dir / "summary.json").write_text(json.dumps(summary))
+
+        def update_summary():
+            summary["updated_at"] += 1
+            write_summary()
+
+        def remove_job_id():
+            del summary["tasks"]["remote-queue"]["attempts"][0]["external_job_id"]
+            update_summary()
+
+        def remove_task():
+            del summary["tasks"]["remote-queue"]
+            update_summary()
+
+        write_summary()
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const { ids, document } = page;
+  ids.get("dispatch-content").querySelectorAll("button")[0].click();
+  const tasks = ids.get("dispatch-tasks");
+  const filters = () => tasks.querySelectorAll("button").filter((node) => node.dataset.filter);
+  const visible = () => tasks.querySelectorAll("details").filter((row) => !row.hidden);
+  const wait = () => button(page, "dispatch-tasks", "filter", "waiting");
+  const waitingRow = () => visible().find((row) => row.dataset.taskId === "remote-queue");
+  const jobCopy = () => waitingRow().querySelectorAll("button")
+    .find((node) => node.attributes["aria-label"] === "复制远端 Job ID");
+  const taskSummary = () => waitingRow().querySelectorAll("summary")[0];
+  const assertFocus = (target) => {
+    assert.equal(document.activeElement, target);
+    assert.equal(target.focusOptions.preventScroll, true);
+  };
+  async function update(action = "updateSummary") {
+    bridge({ action });
+    await page.poll();
+    await settle();
+    assert.equal(page.requests.filter((entry) => entry.path.startsWith("/api/dispatch?")).at(-1).status, 200);
+  }
+
+  assert.match(ids.get("dispatch-detail-header").textContent, /运行中 1.*排队中 1.*就绪 1.*已完成 1/);
+  assert.deepEqual(filters().map((node) => node.textContent), [
+    "全部 4", "运行中 1", "异常 0", "等待中 2", "已完成 1",
+  ]);
+  button(page, "dispatch-tasks", "filter", "active").click();
+  assert.deepEqual(visible().map((row) => row.dataset.taskId), ["execute"]);
+  wait().click();
+  assert.deepEqual(visible().map((row) => row.dataset.taskId).sort(), ["ready", "remote-queue"]);
+
+  const firstFilter = wait();
+  firstFilter.focus();
+  await update();
+  assert.notEqual(wait(), firstFilter);
+  assertFocus(wait());
+  assert.equal(wait().attributes["aria-pressed"], "true");
+
+  waitingRow().open = true;
+  taskSummary().focus();
+  await update();
+  assertFocus(taskSummary());
+  assert.equal(waitingRow().open, true);
+
+  jobCopy().focus();
+  await update();
+  assertFocus(jobCopy());
+  await update("removeJobId");
+  assert.equal(jobCopy(), undefined);
+  assertFocus(taskSummary());
+  await update("removeTask");
+  assertFocus(button(page, "dispatch-tasks", "filter", "all"));
+
+  const pathsTab = button(page, "dispatch-tabs", "tab", "paths");
+  pathsTab.click();
+  pathsTab.focus();
+  await update();
+  assert.equal(document.activeElement, pathsTab);
+  assert.equal(pathsTab.attributes["aria-selected"], "true");
+  const pathCopy = () => ids.get("dispatch-paths").querySelectorAll("button")
+    .find((node) => node.attributes["aria-label"] === "复制CLI 查看命令");
+  pathCopy().focus();
+  await update();
+  assertFocus(pathCopy());
+});
+""", {"updateSummary": update_summary, "removeJobId": remove_job_id, "removeTask": remove_task})
+
+    def test_dispatch_reports_anomalies_omitted_from_task_and_legacy_details(self):
+        now = time.time()
+        fixtures = {
+            "capped": {"tasks": {
+                **{f"complete-{i}": {"state": ["done", "ok", "completed", "succeeded"][i % 4]}
+                   for i in range(64)},
+                "cancelled-task": {"state": "cancelled"},
+                "canceled-task": {"state": "canceled"},
+            }},
+            "legacy": {"task_counts": {"failed": 1, "stalled": 2, "blocked_dep": 1, "cancelled": 1}},
+            "clear": {"tasks": {"complete-task": {"state": "done"}}},
+        }
+        entries = {}
+        for name, fixture in fixtures.items():
+            run_dir = self.temp / name
+            run_dir.mkdir()
+            (run_dir / "summary.json").write_text(json.dumps({"updated_at": now, "terminal": True, **fixture}))
+            entries[name] = {"run_id": name, "run_dir": str(run_dir), "conversation_id": "cid"}
+        (self.registry.parents[1] / "dispatch_runs.json").write_text(json.dumps({"runs": entries}))
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const card = (id) => page.ids.get("dispatch-content").querySelectorAll("button")
+    .find((node) => node.dataset.dispatchKey.endsWith("::" + id));
+  const paths = page.ids.get("dispatch-paths");
+  const showPaths = (id) => {
+    card(id).click();
+    button(page, "dispatch-tabs", "tab", "paths").click();
+    return paths.textContent;
+  };
+  assert.match(card("capped").textContent, /已完成 64\/66/);
+  const capped = showPaths("capped");
+  assert.match(capped, /共 2 条异常或取消记录，当前显示 0 条。受 64 条任务明细上限影响，另有 2 条明细未显示。/);
+  assert.doesNotMatch(capped, /暂无异常或取消记录/);
+  const legacy = showPaths("legacy");
+  assert.match(legacy, /共 5 条异常或取消记录，当前显示 0 条。另有 5 条明细未显示。/);
+  assert.doesNotMatch(legacy, /暂无异常或取消记录|上限/);
+  assert.match(showPaths("clear"), /暂无异常或取消记录/);
+});
+""")
+
     def test_shipped_dispatch_panel_renders_text_and_reuses_etag(self):
         directory = self.registry.parents[1]
         self.gpu_cluster.write_text(json.dumps({"version": "1", "hosts": {
@@ -583,8 +1088,10 @@ class MonitorHTTPTests(TempDirTestCase):
             "training": {"run_id": "training", "run_dir": str(run_dir), "conversation_id": "cid"},
             "other": {"run_id": "other", "run_dir": str(other_dir), "conversation_id": "separate"},
         }}))
-        (other_dir / "summary.json").write_text(json.dumps({"queue_name": "other queue", "controller_alive": False}))
         now = time.time()
+        (other_dir / "summary.json").write_text(json.dumps({
+            "queue_name": "other queue", "controller_alive": False, "updated_at": now,
+        }))
         summary = {
             "queue_name": "daily", "updated_at": now, "controller_alive": True, "task_counts": {"running": 1},
             "host_gpu_summary": {
@@ -678,12 +1185,12 @@ run(async () => {
   assert.equal(neutral.attributes.viewBox, "0 0 1 1");
   assert.equal(neutral.querySelectorAll("rect").length, 1);
 
-  assert.match(dispatch.textContent, /dailytrainingrunning 1trainrunningbatch · 2×8 GPUsremote-1/);
-  assert.match(dispatch.textContent, /<img src=x onerror=alert\(1\)>/);
-  assert.match(dispatch.textContent, /近期失败 1priorbatch · quota exhausted/);
-  assert.equal(dispatch.querySelectorAll("img").length, 0);
-  assert.deepEqual(dispatch.querySelectorAll("strong").map((node) => node.textContent), ["daily", "train", "prior"]);
-  assert.equal(dispatch.querySelectorAll("code")[0].className, "dispatch-job");
+  assert.match(dispatch.textContent, /daily运行中已完成 0\/1运行中 1/);
+  const card = nodes(dispatch, "button", "dispatch-card")[0];
+  card.click();
+  assert.match(ids.get("dispatch-tasks").textContent, /任务明细未记录（仅保留汇总计数）/);
+  assert.match(ids.get("dispatch-paths").textContent, /prior失败batch · 退出码 —quota exhausted/);
+  assert.deepEqual(dispatch.querySelectorAll("strong").map((node) => node.textContent), ["daily"]);
   assert.equal(nodes(dispatch, "span", "pill")[0].dataset.tone, "live");
 
   drawer.open = true;
@@ -725,7 +1232,7 @@ run(async () => {
   assert.equal(requestHistory("/api/gpu").at(-1).path, "/api/gpu");
   assert.equal(requestHistory("/api/gpu").at(-1).status, 304);
   assert.match(requestHistory("/api/dispatch").at(-1).path, /scope=all/);
-  assert.match(dispatch.textContent, /other queue控制器失联 · 待核实/);
+  assert.match(dispatch.textContent, /other queue控制器失联/);
   assert.equal(dispatchPanel.open, true);
   assert.equal(ids.get("dispatch-count").textContent, "0");
 
@@ -1086,6 +1593,235 @@ run(async () => {
 });
 """)
 
+    def test_palette_keyboard_navigation_moves_focus_before_committing(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  const key = "codexMonitor.palette";
+  const stored = new Map([[key, "dawn"]]);
+  const storage = { getItem: (name) => stored.get(name), setItem: (name, value) => stored.set(name, value) };
+  const { ids, document } = boot(monitorUrl(), undefined, undefined, undefined, storage);
+  const toggle = ids.get("palette-toggle");
+  const menu = ids.get("palette-menu");
+  const picker = toggle.parentNode;
+  const options = menu.querySelectorAll("button");
+  const assertFocus = (index) => assert.equal(document.activeElement, options[index]);
+  const sendKey = (node, key, shiftKey = false) => {
+    let handled = false;
+    node.dispatch("keydown", { key, shiftKey, preventDefault() { handled = true; } });
+    return handled;
+  };
+  assert.ok(options.every((option) => option.getAttribute("tabindex") === "-1"));
+  toggle.click();
+  assert.equal(menu.hidden, false);
+  assertFocus(2);
+  assert.equal(sendKey(menu, "Tab"), false);
+  assert.equal(menu.hidden, true);
+
+  assert.equal(sendKey(toggle, "ArrowUp"), true);
+  assertFocus(4);
+  assert.equal(sendKey(menu, "Tab", true), false);
+  assert.equal(menu.hidden, true);
+  assert.equal(sendKey(toggle, "ArrowDown"), true);
+  assertFocus(0);
+  for (const [key, destination] of [["ArrowUp", 4], ["ArrowDown", 0], ["ArrowDown", 1], ["End", 4], ["Home", 0]]) {
+    assert.equal(sendKey(menu, key), true);
+    assertFocus(destination);
+    assert.deepEqual(options.map((option) => option.getAttribute("aria-checked")), ["false", "false", "true", "false", "false"]);
+    assert.equal(document.documentElement.dataset.palette, "dawn");
+    assert.equal(stored.get("codexMonitor.palette"), "dawn");
+  }
+  document.activeElement.click();
+  assert.equal(document.documentElement.dataset.palette, "linear");
+  assert.equal(stored.get(key), "linear");
+  assert.equal(options[0].getAttribute("aria-checked"), "true");
+  assert.equal(document.activeElement, toggle);
+  assert.equal(menu.hidden, true);
+
+  toggle.click();
+  assert.equal(sendKey(document, "Escape"), true);
+  assert.equal(menu.hidden, true);
+  assert.equal(document.activeElement, toggle);
+
+  const refresh = ids.get("refresh");
+  toggle.click();
+  picker.dispatch("focusout", { relatedTarget: options[1] });
+  assert.equal(menu.hidden, false);
+  refresh.focus();
+  picker.dispatch("focusout", { relatedTarget: refresh });
+  assert.equal(menu.hidden, true);
+  assert.equal(document.activeElement, refresh);
+  toggle.click();
+  refresh.focus();
+  document.dispatch("click", { target: refresh });
+  assert.equal(menu.hidden, true);
+  assert.equal(document.activeElement, refresh);
+  await settle();
+});
+""")
+
+    def test_copy_feedback_announces_restores_and_ignores_stale_requests(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  const { ids, window, navigator, document } = page;
+  const status = ids.get("sr-status");
+  assert.equal(status.parentNode.className, "app-shell");
+  assert.equal(status.getAttribute("role"), "status");
+  assert.equal(status.getAttribute("aria-live"), "polite");
+  assert.equal(status.getAttribute("aria-atomic"), "true");
+
+  const { copyButton } = window.CodexMonitorRender;
+  const copy = copyButton("run-123", "复制 Run ID");
+  const feedback = (label, state) => {
+    assert.equal(copy.textContent, label);
+    assert.equal(copy.dataset.copyState, state);
+    assert.equal(status.textContent, label);
+  };
+  await copy.click();
+  assert.deepEqual(page.clipboard, ["run-123"]);
+  feedback("已复制", "copied");
+  page.runTimeout(1600);
+  assert.equal(copy.textContent, "复制 Run ID");
+  assert.equal(Object.hasOwn(copy.dataset, "copyState"), false);
+
+  const writes = [];
+  navigator.clipboard.writeText = () => new Promise((resolve, reject) => writes.push({ resolve, reject }));
+  document.execCommand = (command) => {
+    assert.equal(command, "copy");
+    assert.equal(document.activeElement.value, "run-123");
+    return false;
+  };
+  copy.focus();
+  const earlier = copy.click();
+  const later = copy.click();
+  writes[1].reject();
+  await later;
+  feedback("复制失败", "error");
+  assert.equal(document.activeElement, copy);
+  writes[0].resolve();
+  await earlier;
+  feedback("复制失败", "error");
+  page.runTimeout(1600);
+  assert.equal(copy.textContent, "复制 Run ID");
+  assert.equal(Object.hasOwn(copy.dataset, "copyState"), false);
+  assert.equal(status.textContent, "复制失败");
+
+  const pathCopy = copyButton("/dispatch/run-123");
+  copy.focus();
+  const runIdClick = copy.click();
+  const pathClick = pathCopy.click();
+  writes[3].resolve();
+  await pathClick;
+  assert.equal(pathCopy.textContent, "已复制");
+  assert.equal(pathCopy.dataset.copyState, "copied");
+  assert.equal(status.textContent, "已复制");
+  writes[2].reject();
+  await runIdClick;
+  assert.equal(copy.textContent, "复制失败");
+  assert.equal(copy.dataset.copyState, "error");
+  assert.equal(pathCopy.textContent, "已复制");
+  assert.equal(status.textContent, "已复制");
+  page.runTimeout(1600);
+  page.runTimeout(1600);
+  assert.equal(pathCopy.textContent, "复制");
+  assert.equal(copy.textContent, "复制 Run ID");
+  assert.equal(Object.hasOwn(pathCopy.dataset, "copyState"), false);
+  assert.equal(Object.hasOwn(copy.dataset, "copyState"), false);
+  await settle();
+});
+""")
+
+    def test_mobile_switcher_count_stays_with_selected_run_type_during_polling(self):
+        run_dir = self.temp / "dispatch"
+        run_dir.mkdir()
+        archive_dir = self.temp / "archived-dispatch"
+        archive_dir.mkdir()
+        (self.registry.parents[1] / "dispatch_runs.json").write_text(json.dumps({"runs": {
+            "pouch": {"run_id": "pouch", "run_dir": str(run_dir), "conversation_id": "cid"},
+            "archived": {"run_id": "archived", "run_dir": str(archive_dir), "conversation_id": "cid"},
+        }}))
+        now = time.time()
+        (run_dir / "summary.json").write_text(json.dumps({
+            "queue_name": "Pouch500 泛化评测", "controller_alive": True,
+            "created_at": now - 3600, "updated_at": now - 120,
+        }))
+        (archive_dir / "summary.json").write_text(json.dumps({
+            "queue_name": "Archived run", "terminal": True, "updated_at": now - 600,
+        }))
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  const { ids, window, document } = page;
+  window.matchMedia = () => ({ matches: true });
+  await settle();
+  const codexCount = ids.get("run-count");
+  const switcherCount = ids.get("switcher-count");
+  assert.equal(codexCount.textContent, "0 项");
+  assert.equal(switcherCount.textContent, "0 项");
+  const card = ids.get("dispatch-content").querySelectorAll("button")
+    .find((row) => row.className === "dispatch-card" && row.textContent.includes("Pouch500"));
+  card.click();
+  assert.equal(document.activeElement, ids.get("switcher-bar"));
+  assert.equal(ids.get("switcher-title").textContent, "Pouch500 泛化评测");
+  assert.equal(codexCount.textContent, "0 项");
+  assert.equal(ids.get("dispatch-count").textContent, "1");
+  assert.equal(switcherCount.textContent, "2 个调度");
+  assert.equal(switcherCount.hidden, false);
+  const header = ids.get("dispatch-detail-header");
+  const metadata = header.querySelectorAll("span").find((node) => node.className === "dispatch-detail-time");
+  const clock = header.querySelectorAll("span").find((node) => node.className === "dispatch-clock");
+  const [updatedAt] = clock.querySelectorAll("time");
+  assert.equal(metadata.querySelectorAll("time").length, 0);
+  assert.deepEqual(metadata.children.map((node) => node.textContent), [
+    "创建于 " + new Date((Number(updatedAt.dataset.ts) - 3480) * 1000).toLocaleString(),
+    "更新于 " + new Date(Number(updatedAt.dataset.ts) * 1000).toLocaleString(),
+  ]);
+  const labels = metadata.textContent;
+  page.tickDispatch(Number(updatedAt.dataset.ts) + 3600);
+  assert.match(clock.textContent, /更新于 1\.0h 前/);
+  assert.equal(metadata.textContent, labels);
+
+  bridge({ action: "addCodex" });
+  await page.poll();
+  await settle();
+  assert.equal(codexCount.textContent, "1 项");
+  assert.equal(switcherCount.textContent, "2 个调度");
+  const run = ids.get("runs").querySelectorAll("button").find((row) => row.className === "run");
+  run.click();
+  assert.equal(switcherCount.textContent, "1 项");
+  assert.equal(switcherCount.hidden, false);
+  await settle();
+});
+""", actions={"addCodex": self.add_run})
+
+    def test_stylesheet_gates_hover_and_keeps_accessible_feedback_without_motion(self):
+        _, body = self.get("/static/style.css", token=None)
+        css = body.decode()
+
+        def media(condition):
+            return re.search(rf"^@media {re.escape(condition)} \{{\n(.*?)^\}}", css, re.M | re.S).group(1)
+
+        hover = media("(hover: hover) and (pointer: fine)")
+        reduced = media("(prefers-reduced-motion: reduce)")
+        rest = css.replace(hover, "").replace(reduced, "")
+        self.assertNotIn(":hover", rest)
+        self.assertRegex(hover, r"\.event-command-shell > \.copy \{ opacity: 0; transform: scale\(0\.96\);")
+        self.assertRegex(hover, r"\.event-command-shell:hover > \.copy \{ opacity: 1;")
+        self.assertRegex(rest, r"\.event-command-shell > \.copy \{[^}]*opacity: 1;")
+        self.assertRegex(rest, r"\.event-command-shell:focus-within > \.copy \{ opacity: 1;")
+        self.assertRegex(rest, r"--cm-focus-ring: color-mix\(in srgb, var\(--cm-accent\) 62%, var\(--cm-fg\)\);")
+        self.assertRegex(rest, r":focus-visible \{\s*outline: 2px solid var\(--cm-focus-ring\);\s*outline-offset: 1px;")
+        self.assertRegex(rest, r":focus-visible \{\s*outline-offset: -2px;")
+        self.assertRegex(reduced, r"\.event-command-shell > \.copy \{ transform: none;")
+        self.assertRegex(reduced, r"\.event-command-shell:is\(:hover, :focus-within\) > \.copy \{ transform: none;")
+        self.assertIn("transition: opacity 120ms ease", reduced)
+        self.assertNotRegex(reduced, r"(?:animation|transition\s*:[^;]*transform)\b")
+        self.assertRegex(rest, r'#refresh\[data-refreshing="true"\], \.gpu-probe-btn\.spinning \{[^}]*'
+                               r"color: var\(--cm-live-text\);[^}]*border-color: var\(--cm-live-border\);")
+        self.assertRegex(rest, r'\.copy\[data-copy-state="copied"\] \{[^}]*background: var\(--cm-good-bg\);')
+        self.assertRegex(rest, r'\.copy\[data-copy-state="error"\] \{[^}]*background: var\(--cm-bad-bg\);')
+        self.assertNotRegex(css, r"transition:\s*all\b")
+
     def test_antigravity_theme_switches_scheme_from_computed_background(self):
         self.run_node_monitor(r"""
 run(async () => {
@@ -1435,6 +2171,7 @@ run(async () => {
         events = directory / "events.jsonl"
         events.write_bytes(b"".join(map(line, [
             {"type": "turn.started"},
+            item("item.completed", "reasoning", id="r0", summary=[{"text": " \n"}]),
             item("item.completed", "reasoning", id="r1", summary=[{"text": "Plan approach\nExtra reasoning"}]),
             item("item.completed", "command_execution", id="c1", command='/bin/zsh -lc "echo hi"',
                  exit_code=0, aggregated_output="hi\n"),
@@ -1493,6 +2230,7 @@ run(async () => {
     assert.match(chip.textContent, /1$/);
     chip.click();
     assert.deepEqual(types(), ["event-" + category]);
+    if (category === "reasoning") assert.match(chip.textContent, /^思考\s*1$/);
   }
   button(page, "event-filters", "filter", "all").click();
   assert.equal(page.requests.length, before);
@@ -1652,11 +2390,174 @@ run(async () => {
   assert.equal(markdown.querySelectorAll("code")[0].textContent, "render.js");
   assert.equal(body.children.length, 1);
 
+  const leadingBlanks = R.renderEvent({ kind: "reasoning", text: "\n\n**Plan**\n\nBody" });
+  assert.equal(leadingBlanks.children[0].textContent, "思考摘要 · Plan");
+  assert.equal(leadingBlanks.children[1].querySelectorAll("p").at(-1).textContent, "Body");
+
+  const heading = R.renderEvent({ kind: "reasoning", text: "**Factoring n²+n−2**" });
+  assert.equal(heading.children[0].textContent, "思考摘要 · Factoring n²+n−2");
+  assert.equal(heading.children[1].querySelectorAll("strong")[0].textContent, "Factoring n²+n−2");
+
   const truncated = R.renderEvent({ kind: "reasoning", text: "*Check* `render.js`", truncated: true });
   assert.equal(truncated.children[0].textContent, "思考摘要 · Check render.js");
   const note = truncated.children[1].children.at(-1);
   assert.equal(note.textContent, "已截断");
   assert.equal(note.dataset.tone, "warm");
+});
+""")
+
+    def test_math_response_renders_native_mathml_in_reply_and_stream(self):
+        _, run_dir = self.add_run(1, phase="done")
+        response = (
+            r"No. Suppose a nonzero solution exists, and divide \(a,b,c\) by their gcd so that \(\gcd(a,b,c)=1\). "
+            r"Squares modulo \(3\) are \(0\) or \(1\), so \(a^2+b^2\equiv 0\pmod 3\) forces \(3\mid a\) and "
+            r"\(3\mid b\). Thus \(9\mid a^2+b^2=3c^2\), which implies \(3\mid c\) as well. "
+            r"This contradicts \(\gcd(a,b,c)=1\)."
+        )
+        (run_dir / "events.jsonl").write_bytes(b"".join(map(line, [
+            {"type": "turn.started"},
+            item("item.completed", "agent_message", id="m1", text=response),
+            item("item.completed", "agent_message", id="m2", text=response),
+            {"type": "turn.completed"},
+        ])))
+        self.run_node_monitor("const response = " + json.dumps(response) + ";\n" + r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const R = page.window.CodexMonitorRender;
+  const reasoning = R.renderEvent({ kind: "reasoning", text: String.raw`Check \(x^2\) and $y_1$.` });
+  const [summary, body] = reasoning.children;
+  assert.equal(summary.textContent, "思考摘要 · Check x^2 and y_1.");
+  assert.equal(summary.querySelectorAll("math").length, 0);
+  assert.equal(body.querySelectorAll("math").length, 2);
+  const displayReasoning = R.renderEvent({ kind: "reasoning", text: "$$\nx^2+y^2\n$$" });
+  assert.equal(displayReasoning.children[0].textContent, "思考摘要 · x^2+y^2");
+
+  button(page, "detail-tabs", "tab", "reply").click();
+  await settle();
+  const mathNS = "http://www.w3.org/1998/Math/MathML";
+  for (const root of [R.renderMarkdown(response), page.ids.get("narrations-content"), page.ids.get("reply-content")]) {
+    const maths = root.querySelectorAll("math");
+    assert.equal(maths.length, 11);
+    assert.ok(maths.every((math) => math.namespace === mathNS && !math.getAttribute("display")));
+    assert.deepEqual(root.querySelectorAll("msup").map((node) => node.children.map((child) => child.textContent)),
+      [["a", "2"], ["b", "2"], ["a", "2"], ["b", "2"], ["c", "2"]]);
+    assert.equal(root.querySelectorAll("mi").filter((node) => node.textContent === "gcd"
+      && node.getAttribute("mathvariant") === "normal").length, 2);
+    const operators = root.querySelectorAll("mo").map((node) => node.textContent);
+    assert.equal(operators.filter((value) => value === "∣").length, 4);
+    assert.ok(operators.includes("≡"));
+    const mod = root.querySelectorAll("mrow").find((node) => node.textContent === "(mod3)");
+    assert.deepEqual(mod.children.map((node) => [node.tag, node.textContent, node.getAttribute("width")]),
+      [["mspace", "", "0.5em"], ["mo", "(", null], ["mi", "mod", null], ["mspace", "", "0.25em"],
+        ["mn", "3", null], ["mo", ")", null]]);
+    assert.doesNotMatch(root.textContent, /\\(?:[()]|equiv|pmod|mid)/);
+  }
+});
+""")
+
+    def test_math_display_delimiters_and_latex_structures(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const R = page.window.CodexMonitorRender;
+  const root = R.renderMarkdown(String.raw`Before
+   $$\frac{1}{2}+\sqrt{x}$$
+Between
+\[\sqrt[3]{y}+\binom{n}{k}\]
+$$
+\sum_{i=1}^n x_i+\lim_{x\to 0}x
+$$
+   \[
+   \begin{pmatrix}a&b\\c&d\end{pmatrix}
+   \]
+After`);
+  assert.deepEqual(root.children.map((node) => node.className || node.textContent),
+    ["Before", "md-math-block", "Between", "md-math-block", "md-math-block", "md-math-block", "After"]);
+  const [fraction, radicals, limits, matrix] = root.querySelectorAll("math");
+  for (const math of [fraction, radicals, limits, matrix]) {
+    assert.equal(math.getAttribute("display"), "block");
+    assert.equal(math.parentNode.className, "md-math-block");
+  }
+  assert.equal(fraction.querySelectorAll("mfrac")[0].textContent, "12");
+  assert.equal(fraction.querySelectorAll("msqrt")[0].textContent, "x");
+  assert.equal(radicals.querySelectorAll("mroot")[0].textContent, "y3");
+  assert.equal(radicals.querySelectorAll("mfrac")[0].getAttribute("linethickness"), "0");
+  assert.deepEqual(limits.querySelectorAll("munderover")[0].children.map((node) => node.textContent), ["∑", "i=1", "n"]);
+  assert.equal(limits.querySelectorAll("munder")[0].textContent, "limx→0");
+  assert.deepEqual(matrix.querySelectorAll("mtd").map((node) => node.textContent), ["a", "b", "c", "d"]);
+  assert.equal(matrix.querySelectorAll("mtr").length, 2);
+  assert.deepEqual(matrix.querySelectorAll("mo").map((node) => node.textContent), ["(", ")"]);
+
+  const inline = R.renderMarkdown(String.raw`**\(a^2_b*x\)** and \(\sum_i^n\).
+- $$\frac{x}{y}$$ and \[\mathbb{R}+\alpha\]
+
+| A | B |
+| --- | --- |
+\[\left| x \right|+\left\|y\right\|\] | $z_{i+1}$ |`);
+  assert.equal(inline.querySelectorAll("math").length, 6);
+  assert.ok(inline.querySelectorAll("math").every((node) => !node.getAttribute("display")));
+  assert.equal(inline.querySelectorAll("strong")[0].querySelectorAll("math").length, 1);
+  assert.deepEqual(inline.querySelectorAll("msubsup").map((node) => node.textContent), ["ab2", "∑in"]);
+  assert.equal(inline.querySelectorAll("li")[0].querySelectorAll("math").length, 2);
+  assert.match(inline.textContent, /ℝ\+α/);
+  assert.deepEqual(inline.querySelectorAll("td").map((node) => node.textContent), ["|x|+‖y‖", "zi+1"]);
+
+  const aligned = R.renderMarkdown(String.raw`\(\left.\begin{aligned}a&=b\\c&=d\end{aligned}\right]\)`);
+  assert.deepEqual(aligned.querySelectorAll("mtd").map((node) => node.textContent), ["a", "=b", "c", "=d"]);
+  assert.equal(aligned.querySelectorAll("mo").at(-1).textContent, "]");
+  const commands = R.renderMarkdown(String.raw`\(\hat{x}+\underline{y}+\operatorname{argmax}+\text{<img src=x>}+\pmod{7}\)`);
+  assert.equal(commands.querySelectorAll("mover")[0].getAttribute("accent"), "true");
+  assert.equal(commands.querySelectorAll("munder")[0].getAttribute("accentunder"), "true");
+  assert.equal(commands.querySelectorAll("mtext")[0].textContent, "<img src=x>");
+  assert.equal(commands.querySelectorAll("img").length, 0);
+  assert.match(commands.textContent, /argmax\+<img src=x>\+\(mod7\)/);
+});
+""")
+
+    def test_math_preserves_currency_shell_code_and_source_line_boundaries(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const R = page.window.CodexMonitorRender;
+  const literals = ["$100 and $200", "$HOME", "awk $1", String.raw`\$5`, "$ x$", "$x $", "2$x$", "$x$5",
+    "$x\n+y$", String.raw`\(x` + "\n" + String.raw`+y\)`];
+  const root = R.renderMarkdown(literals.join("\n\n") + "\n\n" +
+    "`\\(x^2\\)`\n\n```text\n$$x^2$$\n```\n\n~~~\n\\[y\\]\n~~~");
+  assert.equal(root.querySelectorAll("math").length, 0);
+  assert.deepEqual(root.querySelectorAll("p").map((node) => node.textContent),
+    [...literals.map((value) => value.replace("\n", " ")), "\\(x^2\\)"]);
+  assert.deepEqual(root.querySelectorAll("code").map((node) => node.textContent), ["\\(x^2\\)", "$$x^2$$", "\\[y\\]"]);
+  const escaped = R.renderMarkdown(String.raw`\(x\\) gives an escaped closing marker. \(y\)`);
+  assert.equal(escaped.querySelectorAll("math").length, 1);
+  assert.equal(escaped.querySelectorAll("math")[0].textContent, "y");
+});
+""")
+
+    def test_malformed_and_over_limit_math_falls_back_to_source(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const R = page.window.CodexMonitorRender;
+  const delimited = (source) => "\\(" + source + "\\)";
+  const malformed = [
+    String.raw`\(\frac{1\)`,
+    String.raw`\(\left(x\)`,
+    String.raw`\(\begin{cases}x&y\end{matrix}\)`,
+    String.raw`\(x^^2\)`,
+    String.raw`\(\)`,
+    String.raw`\(unclosed`,
+    delimited("{".repeat(25) + "x" + "}".repeat(25)),
+    delimited("x".repeat(2049)),
+  ];
+  const root = R.renderMarkdown(malformed.join("\n\n") + "\n\n$$\n\\frac{1\n$$");
+  assert.equal(root.querySelectorAll("math").length, 0);
+  assert.deepEqual(root.querySelectorAll("p").map((node) => node.textContent), [...malformed, "$$\n\\frac{1\n$$"]);
+  const boundary = R.renderMarkdown(delimited("{".repeat(24) + "x" + "}".repeat(24)) + " " + delimited("x".repeat(2048)));
+  assert.deepEqual(boundary.querySelectorAll("math").map((node) => node.textContent.length), [1, 2048]);
 });
 """)
 

@@ -205,6 +205,11 @@ def _validate_profiles(profiles: dict) -> None:
             if downgrade not in speeds or downgrade == "ultrafast":
                 raise ValueError("invalid model ultrafast downgrade speed")
 
+    for model, capability in models.items():
+        if ("default_reasoning_summary" in capability
+                and capability["default_reasoning_summary"] not in ("none", "auto", "concise", "detailed")):
+            raise ValueError(f"invalid models.{model}.default_reasoning_summary")
+
     if "context_handoff" in profiles:
         _validate_context_handoff(profiles["context_handoff"])
 
@@ -328,6 +333,10 @@ def resolve_execution_profile(
         speed = capabilities["downgrade_ultrafast_to"]
         warnings.append(f"warning: {resolved_model} does not support ultrafast; downgrading speed to {speed}")
     return resolved_model, resolved_effort, speed, warnings
+
+
+def default_reasoning_summary(profiles: dict, *, model: str) -> str | None:
+    return profiles["models"].get(model, {}).get("default_reasoning_summary")
 
 
 def resolve_verbosity(

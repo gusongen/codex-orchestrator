@@ -16,7 +16,15 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
+from glob import escape as escape_glob
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import proxy_bypass_environment
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.9 and 3.10
+    tomllib = None
 
 from . import compact_stdout, env, live_state, non_git, schema_check, supervisor, verify
 from .live_state import reject_json_constant
@@ -26,6 +34,10 @@ from . import __version__
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 RUNS_DIR = Path("/tmp/codex-orchestrator")
 RESUME_BLOAT_TOKEN_THRESHOLD = 500_000
+HTTPS_PROXY_MODEL_PROVIDER = "openai_http"
+_PROXY_VARIABLES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+_TOP_LEVEL_CONFIG_KEY = re.compile(r"""^([A-Za-z0-9_-]+|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')[ \t]*=""")
+_REASONING_SUMMARY_OVERRIDE_KEYS = {"model_reasoning_summary", "model", "model_provider"}
 _SESSION_SEARCH_EXCLUDED_DIRS = {"attempts", "_worktrees", ".git", "__pycache__", "node_modules"}
 MODES = ("consult", "implement", "review", "resume", "research", "critique", "analyze")
 
@@ -349,6 +361,7 @@ class PriorSession:
     status: str
     summary_path: str
     effort: str = ""
+    model_provider: str = ""
 
 
 def _session_summaries(root: Path, *, max_depth: int):
@@ -496,10 +509,11 @@ def prior_session(thread_id, *, inherit_dirs, out_dir: Path | None = None,
             uncached = tokens.get("uncached_input")
             if type(uncached) is not int or uncached < 0:
                 uncached = _uncached_input(tokens.get("input"), tokens.get("cached"))
+            model_provider = data.get("model_provider")
             return PriorSession(found_id, model, add_dirs, input_tokens,
                                 input_tokens if uncached is None else uncached,
                                 status if isinstance(status, str) else "", _immutable_summary_path(path, data),
-                                effort=effort)
+                                effort=effort, model_provider=model_provider if isinstance(model_provider, str) else "")
     return None
 
 
@@ -612,6 +626,118 @@ class Run:
     prior: PriorSession | None
     bloat_reasons: list[str]
     provenance: dict = field(default_factory=dict)
+    model_provider: str = ""
+    reasoning_summary: str | None = None
+
+
+def _codex_home() -> Path:
+    home = os.environ.get("CODEX_HOME")
+    return Path(home) if home else Path.home() / ".codex"
+
+
+def _user_config_sets_model_provider() -> bool:
+    try:
+        config = (_codex_home() / "config.toml").read_text(encoding="utf-8")
+        if tomllib is not None:
+            return "model_provider" in tomllib.loads(config)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+    # Tokenize strings and comments as units so a multiline value cannot look
+    # like a root key or table header on Python versions without tomllib.
+    tokens = re.finditer(
+        r"""^[ \t]*(?P<key>[\w-]+|"(?:\\.|[^"\\\n])*"|'[^'\n]*')[ \t]*="""
+        r'''|"""(?:\\[\s\S]|"(?!"")|[^"\\])*"""{1,3}'''
+        r"|'''[\s\S]*?'''(?:'{1,2})?"
+        r"""|"(?:\\.|[^"\\\n])*"|'[^'\n]*'|\#[^\n]*|[\[\]]""",
+        config, re.MULTILINE,
+    )
+    depth = 0
+    for token in tokens:
+        if depth == 0 and live_state._parse_config_scalar(token["key"] or "") == "model_provider":
+            return True
+        if token[0] == "[":
+            if depth == 0 and not config[config.rfind("\n", 0, token.start()) + 1:token.start()].strip():
+                break
+            depth += 1
+        elif token[0] == "]":
+            depth -= 1
+    return False
+
+
+def _rollout_model_provider(thread_id: str) -> str:
+    if "/" in thread_id:
+        return ""
+    pattern = f"rollout-*-{escape_glob(thread_id)}.jsonl"
+    try:
+        for rollout in (_codex_home() / "sessions").rglob(pattern):
+            try:
+                if not rollout.is_file():
+                    continue
+                with rollout.open("rb") as stream:
+                    record = json.loads(stream.readline())
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and record.get("type") == "session_meta":
+                payload = record.get("payload")
+                provider = payload.get("model_provider") if isinstance(payload, dict) else None
+                if isinstance(provider, str):
+                    return provider
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return ""
+
+
+def _loopback_proxy_applies() -> bool:
+    proxy = next((value for key in _PROXY_VARIABLES if (value := os.environ.get(key, "").strip())), "")
+    if not proxy:
+        return False
+    try:
+        host = "::1" if proxy == "::1" else urlsplit(proxy if "://" in proxy else "//" + proxy).hostname
+    except ValueError:
+        return False
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return False
+    no_proxy = os.environ.get("NO_PROXY", "").strip() or os.environ.get("no_proxy", "").strip()
+    bypass = {"no": no_proxy}
+    return not all(proxy_bypass_environment(f"{domain}:443", bypass)
+                   for domain in ("chatgpt.com", "api.openai.com"))
+
+
+def _config_override_key(config: str) -> str | None:
+    match = _TOP_LEVEL_CONFIG_KEY.match(config.lstrip())
+    return live_state._parse_config_scalar(match[1]) if match else None
+
+
+def _resolve_model_provider(opts: Options, prior: PriorSession | None) -> str:
+    if opts.profile or any(_config_override_key(config) == "model_provider" for config in opts.config):
+        return ""
+    if not opts.ignore_user_config and _user_config_sets_model_provider():
+        return ""
+    if opts.mode == "resume":
+        if prior is not None:
+            provider = prior.model_provider
+        else:
+            provider = _rollout_model_provider(opts.id) if opts.id else ""
+        return HTTPS_PROXY_MODEL_PROVIDER if provider == HTTPS_PROXY_MODEL_PROVIDER else ""
+    transport = os.environ.get("CODEX_ORCH_TRANSPORT", "auto").strip().lower()
+    if transport == "https" or (transport in ("", "auto") and _loopback_proxy_applies()):
+        return HTTPS_PROXY_MODEL_PROVIDER
+    return ""
+
+
+def _resolve_reasoning_summary(opts: Options, config: dict, model: str, prior: PriorSession | None) -> str | None:
+    from . import profiles
+
+    if not opts.ignore_user_config or any(
+        _config_override_key(value) in _REASONING_SUMMARY_OVERRIDE_KEYS for value in opts.config
+    ):
+        return None
+    if model == "inherit" or (opts.mode == "resume" and not opts.model
+                              and (opts.fast or prior is None or prior.model != model)):
+        return None
+    summary = profiles.default_reasoning_summary(config, model=model)
+    return None if summary == "none" else summary
 
 
 def preflight(options):
@@ -751,7 +877,8 @@ def preflight(options):
         print(f"warning: resuming thread {prior.thread_id} despite {', '.join(bloat_reasons)}; "
               "prefer a fresh implement/consult run to avoid context bloat.", file=sys.stderr)
     run = Run(options, target, out, is_git, executable, model, effort, speed, speed_explicit, verbosity, host,
-              prior, bloat_reasons)
+              prior, bloat_reasons, model_provider=_resolve_model_provider(options, prior),
+              reasoning_summary=_resolve_reasoning_summary(options, config, model, prior))
     run.provenance = live_state.extract_wrapper_provenance(run, config)
     return run
 
@@ -999,6 +1126,8 @@ def codex_command(run, attempt, target):
         configs.append("mcp_servers={}")
     if run.effort != "inherit":
         configs.append(f'model_reasoning_effort="{run.effort}"')
+    if run.reasoning_summary is not None:
+        configs.append(f'model_reasoning_summary="{run.reasoning_summary}"')
     if run.speed in ("fast", "ultrafast") or (run.speed_explicit and run.speed == "default"):
         configs.append(f'service_tier="{run.speed}"')
     if opts.mode == "resume" and opts.sandbox == "workspace-write" and opts.add_dir:
@@ -1009,6 +1138,14 @@ def codex_command(run, attempt, target):
         configs.extend(('web_search="disabled"', "features.apps=false"))
     if run.verbosity != "inherit":
         configs.append(f'model_verbosity="{run.verbosity}"')
+    if run.model_provider == HTTPS_PROXY_MODEL_PROVIDER:
+        configs.extend((
+            'model_provider="openai_http"',
+            'model_providers.openai_http.name="OpenAI HTTPS"',
+            'model_providers.openai_http.wire_api="responses"',
+            'model_providers.openai_http.requires_openai_auth=true',
+            'model_providers.openai_http.supports_websockets=false',
+        ))
     for config in [*configs, *opts.config]:
         command += ["-c", config]
     if opts.mode == "implement":
@@ -1505,6 +1642,7 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
         "status": status, "exit_code": exit_code, **meta,
         "invocation_id": opts.invocation_id or uuid.uuid4().hex,
         "mode": opts.mode, "model": run.model, "effort": run.effort, "speed": run.speed,
+        "model_provider": run.model_provider or None,
         "provenance": run.provenance,
         "verbosity": run.verbosity,
         "clarity_footer": opts.review_engine != "native-review" and not opts.no_clarity_footer,

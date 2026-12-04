@@ -55,6 +55,8 @@ The bundled profile declares routing, `timeout_by_mode`, `max_cmds_by_mode`, and
 
 `summary["effort"]` records the routed effort after applying any explicit CLI `--effort`. Raw `-c` passthrough overrides affect the Codex invocation only.
 
+Under the default isolated config, the bundled profiles request `model_reasoning_summary="detailed"` for `gpt-6.2-sol` and `gpt-6.2-astra`, as verified with `codex-cli 0.172.0`. An explicit `-c model_reasoning_summary=...` (`"none"`, `"auto"`, `"concise"`, or `"detailed"`), a `-c model=...` or `-c model_provider=...` override, or `--use-user-config`, `--profile`, or `--with-mcp` suppresses the wrapper default. Resume requires an explicit `--model` or a model recovered from verified prior metadata. `codex_monitor` displays completed, non-empty Codex reasoning summaries in the stream under `思考`.
+
 `speed_by_mode` applies in normal routing when the caller leaves both model and effort implicit and the mode has an entry. The bundled profile has no `resume` speed entry. With implicit speed, an explicit `--model` or `--effort`, or a mode without a speed entry, routes through the resolved model's `low_medium_speed`, `high_speed`, or `max_speed` for the resolved effort. An implicit `max_speed` of `default`, including when `max_speed` is omitted, leaves out `service_tier`. Explicit `--speed default` emits `-c service_tier="default"`.
 
 `timeout_by_mode` falls back to its `default` entry, then to 0 when the map or entry is absent. In the single runner, `--timeout 0` disables the wall timeout unless a trusted repository contract sets `max_timeout_s`, which still applies. In the parallel runner, an omitted timeout or a value of 0 delegates to each worker's single-runner timeout policy.
@@ -87,6 +89,8 @@ Non-Git snapshots track executable bits as `100755` or `100644` and report mode-
 * **Opt-In Cross-Model TDD (`--tdd`)**: Two-snapshot protocol (`base_oid -> test_snapshot_commit`, requiring a non-empty frozen test set via `--tdd-test-dir` or `--tdd-test-path`): verify true RED before launching Codex -> run Codex relative to `test_snapshot_commit` with exact-path + glob `protected_paths` enforcement -> verify true GREEN requiring positive collected test execution count (`collected > 0`) with `failed == 0`, `errors == 0`, a consistent zero exit status, and zero unexpected skips (unless `--tdd-allow-skips`).
 
 ## 6. Security, Stdout Hygiene & Native Composition
+
+The single runner selects `openai_http` for eligible new runs behind a loopback proxy when either OpenAI endpoint remains proxied. `CODEX_ORCH_TRANSPORT` defaults to `auto` and accepts `https` to force HTTPS-only transport or `default` to retain Codex's transport selection. Explicit provider or profile settings take precedence. For resume, the runner uses the provider recorded in the prior summary or the local rollout metadata for an external thread ID.
 
 * Offline worker defaults set `web_search="disabled"` and `features.apps=false`.
 * **Credential Isolation**: `codex_orch.env.build_child_env` strips host SSH/cloud/platform tokens while preserving Codex auth and runtime essentials; `ensure_private_dir` rejects symlinks and verifies POSIX owner + `0700` mode; secrets are redacted from diagnostics.

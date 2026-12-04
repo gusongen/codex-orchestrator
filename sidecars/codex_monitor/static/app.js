@@ -29,7 +29,7 @@ const paletteLabels = {
 const paletteStorageKey = "codexMonitor.palette";
 const paletteToggle = $("palette-toggle");
 const paletteMenu = $("palette-menu");
-const paletteOptions = paletteMenu.querySelectorAll("button");
+const paletteOptions = Array.from(paletteMenu.querySelectorAll("button"));
 const eventFilters = new Map();
 const tabButtons = Array.from($("detail-tabs").querySelectorAll("button"));
 const seenRunIds = new Set();
@@ -43,7 +43,12 @@ let runs = [];
 let nextCursor = null;
 let pages = [];
 let loadedPages = 1;
-let selectedId = null;
+const state = {
+  selection: { kind: "codex", runId: null },
+  lastCodexRunId: null,
+  dispatchPayload: null,
+  dispatchEtag: null,
+};
 let view = null;
 let timer;
 let listRequest;
@@ -75,7 +80,11 @@ let replyMode = "rendered";
 let followLatest = true;
 
 function selectedRun() {
-  return runs.find((run) => run.run_id === selectedId);
+  return runs.find((run) => run.run_id === codexSelectionId());
+}
+
+function codexSelectionId() {
+  return state.selection.kind === "codex" ? state.selection.runId : null;
 }
 
 function epoch(seconds) {
@@ -104,7 +113,7 @@ function startAge(run, now) {
 function updateBudget(run) {
   const target = rows.get(run.run_id)?.budget;
   if (!target) return;
-  const count = run.run_id === selectedId && view.cursor.generation !== null
+  const count = run.run_id === codexSelectionId() && view.cursor.generation !== null
     ? view.cursor.count : budgets.get(run.run_id)?.count;
   target.replaceChildren(...R.renderProgress(count, run.max_cmds));
   target.hidden = !target.childElementCount;
@@ -128,7 +137,7 @@ function renderRow(run) {
     row = { button, clock: el("span", "clock"), budget: el("span", "budget") };
     rows.set(run.run_id, row);
   }
-  row.button.setAttribute("aria-pressed", String(run.run_id === selectedId));
+  row.button.setAttribute("aria-pressed", String(run.run_id === codexSelectionId()));
   const status = unifiedStatus(run);
   const title = el("strong", "truncate");
   setDisplayTitle(title, run);
@@ -204,7 +213,8 @@ function showRuns() {
   if (focused && list.contains(focused)) focused.focus({ preventScroll: true });
   const total = runs.length + (nextCursor ? "+" : "") + " 项";
   const count = filtered ? matches.length + " / " + total : total;
-  $("run-count").textContent = $("switcher-count").textContent = count;
+  $("run-count").textContent = count;
+  showSwitcher();
   showLoadMore();
 }
 
@@ -225,9 +235,21 @@ function showSidebarState() {
 }
 
 function showSwitcher(run = selectedRun()) {
-  const open = drawerOpen || !run;
+  const isDispatch = state.selection.kind === "dispatch";
+  const open = drawerOpen || !(run || isDispatch);
   $("sidebar").dataset.open = String(open);
   $("switcher-bar").setAttribute("aria-expanded", String(open));
+  const count = $("switcher-count");
+  if (isDispatch) {
+    const dispatchRunsCount = state.dispatchPayload?.runs.length ?? 0;
+    count.hidden = dispatchRunsCount === 0;
+    count.textContent = dispatchRunsCount ? `${dispatchRunsCount} 个调度` : "";
+    const dispatch = dispatchInspector?.run;
+    $("switcher-title").replaceChildren(el("span", "truncate", dispatch ? R.dispatchTitle(dispatch) : "Dispatch"));
+    return;
+  }
+  count.hidden = false;
+  count.textContent = $("run-count").textContent;
   const status = run && unifiedStatus(run);
   const nodes = [];
   if (status?.pulsing || status?.tone === "bad") nodes.push(R.dot(status));
@@ -246,7 +268,8 @@ function showSwitcher(run = selectedRun()) {
 function showBanner() {
   const active = runs.filter((run) => !terminal(run));
   const banner = $("live-banner");
-  banner.hidden = !userPinnedHistory || !active.length || active.some((run) => run.run_id === selectedId);
+  banner.hidden = state.selection.kind === "dispatch" || !userPinnedHistory || !active.length
+    || active.some((run) => run.run_id === codexSelectionId());
   if (!banner.hidden) banner.textContent = "有 " + active.length + " 个运行中任务 — 点击切换";
 }
 
@@ -514,7 +537,7 @@ function selectRun(id, { userInitiated = false } = {}) {
     userPinnedHistory = Boolean(run && terminal(run));
     drawerOpen = false;
   }
-  if (id === selectedId) {
+  if (state.selection.kind === "codex" && id === codexSelectionId()) {
     showSwitcher(run);
     showBanner();
     return;
@@ -523,8 +546,12 @@ function selectRun(id, { userInitiated = false } = {}) {
   budgetRequest?.abort();
   artifactRequest?.abort();
   detailRequest = budgetRequest = artifactRequest = null;
-  const previousId = selectedId;
-  selectedId = id;
+  const previousId = codexSelectionId();
+  state.selection = { kind: "codex", runId: id };
+  if (id !== null) state.lastCodexRunId = id;
+  dispatchInspector = null;
+  dispatchList?.select(null);
+  $("dispatch-detail").hidden = true;
   resetView();
   for (const run of runs) {
     if (run.run_id !== id && run.run_id !== previousId) continue;
@@ -759,25 +786,185 @@ async function triggerGpuProbe(hosts, reason) {
 }
 
 let dispatchRequest = null;
-let dispatchETag = null;
+let dispatchList = null;
+let dispatchInspector = null;
+let dispatchError = false;
+const dispatchHeader = $("dispatch-detail-header");
+const dispatchTabList = $("dispatch-tabs");
+const dispatchTabs = Array.from(dispatchTabList.querySelectorAll("button"));
+const dispatchPanels = dispatchTabs.map((button) => $("dispatch-" + button.dataset.tab));
+
+function setDispatchTab(index) {
+  dispatchTabs.forEach((button, i) => {
+    const selected = i === index;
+    button.setAttribute("aria-selected", String(selected));
+    button.setAttribute("tabindex", selected ? "0" : "-1");
+    dispatchPanels[i].hidden = !selected;
+  });
+}
+
+dispatchTabs.forEach((button, index) => {
+  button.addEventListener("click", () => setDispatchTab(index));
+  button.addEventListener("keydown", (event) => {
+    const shortcuts = new Map([
+      ["ArrowRight", (index + 1) % dispatchTabs.length],
+      ["ArrowLeft", (index + dispatchTabs.length - 1) % dispatchTabs.length],
+      ["Home", 0], ["End", dispatchTabs.length - 1],
+    ]);
+    if (!shortcuts.has(event.key)) return;
+    event.preventDefault();
+    const next = shortcuts.get(event.key);
+    setDispatchTab(next);
+    dispatchTabs[next].focus();
+  });
+});
+
+function clearDispatchDetail(message) {
+  dispatchInspector = null;
+  dispatchTabList.hidden = true;
+  for (const panel of dispatchPanels) {
+    panel.replaceChildren();
+    panel.hidden = true;
+  }
+  if (message) {
+    const status = el("p", "dispatch-meta", message);
+    status.setAttribute("role", "status");
+    dispatchHeader.replaceChildren(status);
+  } else dispatchHeader.replaceChildren();
+}
+
+function captureDispatchFocus() {
+  const focused = document.activeElement;
+  const container = [dispatchHeader, ...dispatchPanels].find((node) => node.contains(focused));
+  const control = focused?.dataset.dispatchFocus;
+  if (!container || !control) return null;
+  const row = Array.from(container.querySelectorAll("details")).find((node) => node.contains(focused));
+  const taskId = row?.dataset.taskId;
+  return () => {
+    const currentRow = taskId === undefined ? null : Array.from(container.querySelectorAll("details"))
+      .find((node) => node.dataset.taskId === taskId && !node.hidden);
+    const summary = currentRow?.querySelectorAll("summary")[0];
+    const buttons = Array.from((currentRow ?? container).querySelectorAll("button"));
+    const replacement = control === "summary" ? summary : buttons.find((button) =>
+      button.dataset.dispatchFocus === control && !button.disabled &&
+      (taskId === undefined || currentRow?.open));
+    const fallback = Array.from(container.querySelectorAll("button")).find((button) => button.dataset.filter)
+      ?? (container === dispatchHeader ? dispatchTabs.find((_, i) => !dispatchPanels[i].hidden) : container);
+    (replacement ?? summary ?? fallback)?.focus({ preventScroll: true });
+  };
+}
+
+function showDispatchDetail(run) {
+  const sameRun = dispatchInspector?.key === R.dispatchKey(run);
+  const leases = Object.fromEntries(Object.entries(state.dispatchPayload?.leases?.hosts ?? {})
+    .filter(([, entries]) => Object.hasOwn(entries, run.run_dir))
+    .map(([host, entries]) => [host, entries[run.run_dir]]));
+  const signature = JSON.stringify([run, leases]);
+  if (sameRun && dispatchInspector.signature === signature) return;
+  const restoreFocus = sameRun ? captureDispatchFocus() : null;
+  const tasks = $("dispatch-tasks");
+  const openTasks = new Map();
+  if (sameRun) {
+    for (const row of tasks.querySelectorAll("details")) openTasks.set(row.dataset.taskId, row.open);
+  }
+  const filter = sameRun
+    ? Array.from(tasks.querySelectorAll("div")).find((node) => node.className === "dispatch-filters")?.dataset.selected
+    : null;
+  const detail = R.renderDispatchDetail(run, leases, { openTasks, filter: filter ?? "all" });
+  dispatchHeader.replaceChildren(detail.header);
+  dispatchPanels.forEach((panel, i) => {
+    panel.replaceChildren(detail[dispatchTabs[i].dataset.tab]);
+    if (!sameRun) panel.scrollTop = 0;
+  });
+  if (!sameRun) setDispatchTab(0);
+  dispatchTabList.hidden = false;
+  restoreFocus?.();
+  dispatchInspector = { key: R.dispatchKey(run), run, signature };
+  R.updateDispatchTimes($("dispatch-detail"), Date.now() / 1000);
+}
+
+function selectDispatch(key) {
+  const run = state.dispatchPayload?.runs.find((candidate) => R.dispatchKey(candidate) === key);
+  if (!run) return;
+  const previousId = codexSelectionId();
+  detailRequest?.abort();
+  artifactRequest?.abort();
+  detailRequest = artifactRequest = null;
+  state.selection = { kind: "dispatch", key };
+  rows.get(previousId)?.button.setAttribute("aria-pressed", "false");
+  drawerOpen = false;
+  dispatchList?.select(key);
+  showDispatchDetail(run);
+  $("detail").hidden = $("detail-empty").hidden = true;
+  $("dispatch-detail").hidden = false;
+  showSwitcher();
+  showBanner();
+  if (window.matchMedia?.("(width < 720px)").matches) $("switcher-bar").focus({ preventScroll: true });
+}
+
+function tickDispatch(now = Date.now() / 1000) {
+  const key = state.selection.kind === "dispatch" ? state.selection.key : null;
+  dispatchList?.update(now, key);
+  showDispatchSummary();
+  if (dispatchList) R.updateDispatchTimes(dispatchList.root, now);
+  if (key !== null) R.updateDispatchTimes($("dispatch-detail"), now);
+}
+
+function showDispatchSummary() {
+  const node = $("dispatch-summary");
+  const label = dispatchError ? "读取失败" : (dispatchList?.summary || "读取中");
+  if (node.textContent !== label) node.textContent = label;
+}
 
 async function pollDispatch() {
-  const content = $("dispatch-content");
-  if (!content || dispatchRequest) return;
+  if (dispatchRequest) return;
   const controller = new AbortController();
   dispatchRequest = controller;
   const { signal } = controller;
   try {
-    const headers = dispatchETag ? { "If-None-Match": dispatchETag } : {};
+    const headers = state.dispatchEtag ? { "If-None-Match": state.dispatchEtag } : {};
     const response = await get("/api/dispatch", scopeParams(), signal, headers);
-    if (response.status === 304 || !response.ok || signal.aborted) return;
+    if (signal.aborted) return;
+    if (response.status === 304) {
+      dispatchError = false;
+      showDispatchSummary();
+      return;
+    }
+    if (!response.ok) throw new Error("Dispatch unavailable");
     const payload = await response.json();
     if (signal.aborted) return;
-    content.replaceChildren(R.renderDispatch(payload));
+    dispatchError = false;
+    state.dispatchPayload = payload;
+    const content = $("dispatch-content");
+    const focused = document.activeElement;
+    const focusedKey = content.contains(focused) ? focused?.dataset.dispatchKey : null;
+    dispatchList = R.renderDispatch(payload, selectDispatch, dispatchList?.archive.open);
+    content.replaceChildren(dispatchList.root);
     $("dispatch-count").textContent = String(payload.active_count ?? 0);
-    dispatchETag = response.headers.get("ETag");
+    if (state.selection.kind === "dispatch") {
+      const run = payload.runs.find((candidate) => R.dispatchKey(candidate) === state.selection.key);
+      if (run) {
+        showDispatchDetail(run);
+        showSwitcher();
+      } else {
+        const fallback = runs.find((candidate) => candidate.run_id === state.lastCodexRunId)
+          ?? runs.find((candidate) => !terminal(candidate)) ?? runs[0];
+        selectRun(fallback?.run_id ?? null);
+      }
+    }
+    tickDispatch();
+    state.dispatchEtag = response.headers.get("ETag");
+    if (focusedKey) content.querySelectorAll("button").forEach((card) => {
+      if (card.dataset.dispatchKey === focusedKey) card.focus({ preventScroll: true });
+    });
   } catch {
-    if (!signal.aborted && !dispatchETag) content.textContent = "暂时无法读取调度状态";
+    if (!signal.aborted) {
+      dispatchError = true;
+      showDispatchSummary();
+      if (state.selection.kind === "dispatch" && !dispatchInspector) {
+        clearDispatchDetail("所选范围的调度详情读取失败，刷新后可重试。");
+      }
+    }
   } finally {
     if (dispatchRequest === controller) dispatchRequest = null;
   }
@@ -832,6 +1019,7 @@ async function pollDetail() {
   try {
     await drain(run, cursor, controller.signal, (page, reset) => {
       const current = selectedRun();
+      if (!current || current.run_id !== run.run_id) return;
       if (reset) resetView(view);
       let eventFilesChanged = false;
       if (page) {
@@ -855,19 +1043,19 @@ async function pollDetail() {
 
 async function pollBudgets() {
   if (budgetRequest) return;
-  const queue = runs.filter((run) => run.run_id !== selectedId && budgets.get(run.run_id)?.stamp !== eventStamp(run));
+  const queue = runs.filter((run) => run.run_id !== codexSelectionId() && budgets.get(run.run_id)?.stamp !== eventStamp(run));
   if (!queue.length) return;
   const controller = new AbortController();
   budgetRequest = controller;
   async function worker() {
     while (queue.length && !controller.signal.aborted) {
       const run = queue.shift();
-      if (run.run_id === selectedId) continue;
+      if (run.run_id === codexSelectionId()) continue;
       const cursor = { ...(budgets.get(run.run_id) ?? cleanCursor()) };
       try {
         if (run.has_events) await drain(run, cursor, controller.signal);
         else Object.assign(cursor, cleanCursor(), { stamp: eventStamp(run) });
-        if (!controller.signal.aborted && run.run_id !== selectedId) {
+        if (!controller.signal.aborted && run.run_id !== codexSelectionId()) {
           budgets.set(run.run_id, cursor);
           updateBudget(run);
         }
@@ -916,7 +1104,8 @@ function applyPages(nextPages, fromLoadMore = false) {
     for (const id of cache.keys()) if (!visible.has(id)) cache.delete(id);
   }
   showRuns();
-  const selected = visible.get(selectedId);
+  if (state.selection.kind === "dispatch") return;
+  const selected = visible.get(codexSelectionId());
   if (!selected) {
     userPinnedHistory = false;
     selectRun((newestActive ?? runs[0])?.run_id ?? null);
@@ -964,12 +1153,12 @@ async function poll() {
     pollDetail();
     pollArtifacts();
     pollBudgets();
-    pollDispatch();
   } catch (error) {
     if (!signal.aborted) setStatus("error", error.message === "访问未授权" ? error.message : "连接中断");
   } finally {
     if (!signal.aborted && listRequest === controller) {
       listRequest = null;
+      pollDispatch();
       schedulePoll();
     }
   }
@@ -1011,9 +1200,13 @@ function refresh(clear = false) {
   if (clear) {
     dispatchRequest?.abort();
     dispatchRequest = null;
-    dispatchETag = null;
-    $("dispatch-content")?.replaceChildren();
-    if ($("dispatch-count")) $("dispatch-count").textContent = "0";
+    state.dispatchEtag = null;
+    state.dispatchPayload = null;
+    dispatchList = null;
+    dispatchError = false;
+    $("dispatch-content").replaceChildren();
+    showDispatchSummary();
+    $("dispatch-count").textContent = "0";
     artifactRequest?.abort();
     moreRequest?.abort();
     artifactRequest = moreRequest = null;
@@ -1028,7 +1221,10 @@ function refresh(clear = false) {
     rows.clear();
     userPinnedHistory = false;
     drawerOpen = false;
-    selectRun(null);
+    const isDispatch = state.selection.kind === "dispatch";
+    clearDispatchDetail(isDispatch ? "正在读取所选范围的调度详情…" : null);
+    if (isDispatch) showSwitcher();
+    else selectRun(null);
     showRuns();
     setStatus("waiting", "连接中");
   }
@@ -1047,9 +1243,13 @@ function showPalette() {
   }
 }
 
-function setPaletteMenuOpen(open) {
+function setPaletteMenuOpen(open, option) {
   paletteMenu.hidden = !open;
   paletteToggle.setAttribute("aria-expanded", String(open));
+  if (open) {
+    const focused = option ?? paletteOptions.find((item) => item.getAttribute("aria-checked") === "true") ?? paletteOptions[0];
+    focused.focus({ preventScroll: true });
+  }
 }
 
 function wireToggle(id, attribute, activate) {
@@ -1117,6 +1317,30 @@ sidebarToggle.addEventListener("click", () => {
 showSidebarState();
 showPalette();
 paletteToggle.addEventListener("click", () => setPaletteMenuOpen(paletteMenu.hidden));
+paletteToggle.addEventListener("keydown", (event) => {
+  if (!paletteMenu.hidden || !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+  event.preventDefault();
+  setPaletteMenuOpen(true, event.key === "ArrowDown" ? paletteOptions[0] : paletteOptions.at(-1));
+});
+paletteMenu.addEventListener("keydown", (event) => {
+  const length = paletteOptions.length;
+  const current = paletteOptions.indexOf(document.activeElement);
+  let next;
+  switch (event.key) {
+    case "ArrowDown": next = (current + 1) % length; break;
+    case "ArrowUp": next = (current > 0 ? current : length) - 1; break;
+    case "Home": next = 0; break;
+    case "End": next = length - 1; break;
+    case "Tab":
+      // Resume native tab navigation from the menu button in either direction.
+      paletteToggle.focus({ preventScroll: true });
+      setPaletteMenuOpen(false);
+      return;
+    default: return;
+  }
+  event.preventDefault();
+  paletteOptions[next].focus({ preventScroll: true });
+});
 for (const option of paletteOptions) {
   option.addEventListener("click", () => {
     palette = option.dataset.palette;
@@ -1126,9 +1350,15 @@ for (const option of paletteOptions) {
     paletteToggle.focus({ preventScroll: true });
   });
 }
-document.addEventListener("click", (event) => {
-  if (!paletteMenu.hidden && !paletteToggle.parentNode.contains(event.target)) setPaletteMenuOpen(false);
+const palettePicker = paletteToggle.parentNode;
+palettePicker.addEventListener("focusout", (event) => {
+  if (!paletteMenu.hidden && !palettePicker.contains(event.relatedTarget)) setPaletteMenuOpen(false);
 });
+function dismissPaletteOutside(event) {
+  if (!paletteMenu.hidden && !palettePicker.contains(event.target)) setPaletteMenuOpen(false);
+}
+document.addEventListener("pointerdown", dismissPaletteOutside);
+document.addEventListener("click", dismissPaletteOutside);
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || paletteMenu.hidden) return;
   event.preventDefault();
@@ -1155,7 +1385,8 @@ $("switcher-bar").addEventListener("click", () => {
   showSwitcher();
 });
 window.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || event.defaultPrevented || !drawerOpen || !selectedRun()
+  if (event.key !== "Escape" || event.defaultPrevented || !drawerOpen
+      || !(state.selection.kind === "dispatch" || selectedRun())
       || window.matchMedia?.("(width < 720px)").matches === false) return;
   const focused = document.activeElement;
   if (focused === $("run-search")) return;
@@ -1240,4 +1471,5 @@ window.addEventListener("message", (event) => {
 syncThemeScheme();
 setInterval(updateClocks, 1000);
 setInterval(updateGpuAge, 15000);
+setInterval(tickDispatch, 30000);
 poll();

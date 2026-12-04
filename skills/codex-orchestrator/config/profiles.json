@@ -84,6 +84,7 @@
     "gpt-6.2-sol": {
       "supports_ultrafast": true,
       "supports_verbosity": true,
+      "default_reasoning_summary": "detailed",
       "low_medium_speed": "ultrafast",
       "high_speed": "ultrafast",
       "max_speed": "default"
@@ -92,6 +93,7 @@
       "supports_ultrafast": false,
       "downgrade_ultrafast_to": "fast",
       "supports_verbosity": true,
+      "default_reasoning_summary": "detailed",
       "low_medium_speed": "fast",
       "high_speed": "fast",
       "max_speed": "fast"

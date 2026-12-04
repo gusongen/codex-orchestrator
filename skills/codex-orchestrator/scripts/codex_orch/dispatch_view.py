@@ -3,6 +3,7 @@
 import json
 import math
 import re
+from collections import Counter
 from pathlib import Path
 
 from .env import redact_secrets
@@ -13,6 +14,18 @@ ACTIVE_TASK_FIELDS = ("id", "state", "host", "nodes", "gpus", "external_job_id",
 CAPACITY_FIELDS = ("total_gpus", "free_gpus", "leased_gpus", "external_busy_gpus",
                    "free_pods", "total_pods", "pod_gpu", "active_managed_jobs")
 FAILURE_FIELDS = ("id", "host", "failure_reason", "last_log_line")
+TASK_LIMIT = 64
+TASK_PRIORITY = {
+    state: priority
+    for priority, states in enumerate((
+        ("failed", "stalled", "blocked_dep"),
+        ("running", "submitting", "queued", "starting"),
+        ("ready", "pending"),
+        ("completed", "succeeded", "done", "ok"),
+        ("cancelled", "canceled"),
+    ))
+    for state in states
+}
 _CREDENTIAL = re.compile(
     r"""(?i)(?<![\w-])["']?(?:x-sidecar-token|(?:[\w-]+[_-])?(?:token|api[_-]key|password|secret))"""
     r"""["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;]+)"""
@@ -47,6 +60,20 @@ def number(value, default=None):
     return default
 
 
+def timestamp(value):
+    if type(value) not in (int, float):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def integer(value, default=None):
+    return value if type(value) is int else default
+
+
 def safe_text(value, limit=None, *, secret=None):
     if not isinstance(value, str):
         return None
@@ -74,6 +101,17 @@ def compact_tasks(rows, fields, limit=None, *, secret=None):
     return tasks
 
 
+def display_state(state, attempt):
+    return "queued" if state == "running" and attempt.get("job_state") == "queued" else state
+
+
+def latest_attempt(task):
+    attempts = task.get("attempts")
+    if isinstance(attempts, list) and attempts:
+        return object_fields(attempts[-1]), len(attempts)
+    return {}, 0
+
+
 def task_details(tasks, specs):
     resources = {task["id"]: task for task in (specs if isinstance(specs, list) else [])
                  if isinstance(task, dict)
@@ -82,15 +120,14 @@ def task_details(tasks, specs):
     for task_id, task in object_fields(tasks).items():
         task = object_fields(task)
         state = task.get("state")
-        attempts = task.get("attempts")
-        attempt = object_fields(attempts[-1]) if isinstance(attempts, list) and attempts else {}
+        attempt, _ = latest_attempt(task)
         if not isinstance(state, str):
             continue
         spec = resources.get(task_id, {})
         row = {"id": task_id, "host": attempt.get("host_id"),
                "last_log_line": attempt.get("last_log_line", "")}
         if state in ACTIVE_TASK_STATES:
-            active.append(dict(row, state="queued" if state == "running" and attempt.get("job_state") == "queued" else state,
+            active.append(dict(row, state=display_state(state, attempt),
                                nodes=spec.get("nodes", 1), gpus=spec.get("gpus"),
                                external_job_id=attempt.get("external_job_id")))
         elif state in ("failed", "stalled"):
@@ -103,6 +140,96 @@ def task_details(tasks, specs):
 
 def gpu_ids(values):
     return [value for value in values if type(value) is int and value >= 0] if isinstance(values, list) else []
+
+
+def execution_host(task, attempt):
+    for host in (attempt.get("host_id"), task.get("completed_host")):
+        if isinstance(host, str) and host:
+            return host
+    return None
+
+
+def project_task(task_id, task, state, attempt, attempt_count, *, secret):
+    ids = gpu_ids(attempt.get("gpu_ids"))
+    metadata = object_fields(task.get("metadata"))
+    row = {
+        "id": safe_text(task_id, 256, secret=secret),
+        "state": safe_text(state, 64, secret=secret),
+        "raw_state": safe_text(task.get("state"), 64, secret=secret) or "",
+        "attempt_count": attempt_count,
+        "retries_used": max(0, integer(task.get("retries_used"), 0)),
+        "host": safe_text(execution_host(task, attempt), 256, secret=secret),
+        "gpu_ids": ids[:32],
+        "nodes": integer(attempt.get("nodes"), integer(task.get("nodes"), integer(metadata.get("nodes")))),
+        "gpus": len(ids) if ids else integer(task.get("gpus"), integer(metadata.get("gpus"))),
+        "job_state": safe_text(attempt.get("job_state"), 64, secret=secret),
+        "started_at": timestamp(attempt.get("started_at")),
+        "finished_at": timestamp(attempt.get("finished_at")),
+        "exit_code": integer(attempt.get("exit_code")),
+        "failure_kind": safe_text(attempt.get("failure_kind"), 200, secret=secret),
+        "cancel_reason": safe_text(attempt.get("cancel_reason"), 200, secret=secret),
+        "last_log_change_at": timestamp(attempt.get("last_log_change_at")),
+        "last_log_line": safe_text(attempt.get("last_log_line"), 200, secret=secret),
+    }
+    for key, limit in (("external_job_id", 256), ("out_dir", 1024), ("attempt_dir", 1024)):
+        value = safe_text(attempt.get(key), secret=secret)
+        row[key] = value[:limit] if value is not None else None
+        row[key + "_truncated"] = value is not None and len(value) > limit
+    return row
+
+
+def run_task_details(tasks, counts, *, secret):
+    recorded = isinstance(tasks, (dict, list))
+    if isinstance(tasks, dict):
+        entries = tasks.items()
+    elif isinstance(tasks, list):
+        entries = ((object_fields(task).get("id"), task) for task in tasks)
+    else:
+        entries = ()
+
+    display_counts = Counter()
+    hosts = Counter()
+    finished_at = None
+    ordered = []
+    for task_id, task in entries:
+        task = object_fields(task)
+        task_id = task_id if isinstance(task_id, str) else ""
+        raw_state = task.get("state")
+        attempt, attempt_count = latest_attempt(task)
+        state = display_state(raw_state if isinstance(raw_state, str) else "unknown", attempt)
+        display_counts[safe_text(state, secret=secret)] += 1
+        host = execution_host(task, attempt)
+        if host is not None:
+            hosts[host] += 1
+        end = timestamp(attempt.get("finished_at"))
+        if end is not None and (finished_at is None or end > finished_at):
+            finished_at = end
+        ordered.append((TASK_PRIORITY.get(state, 5), task_id, state, task, attempt, attempt_count))
+
+    if not recorded:
+        for state, count in counts.items():
+            if type(count) is int and count >= 0:
+                display_counts[safe_text(state, secret=secret)] += count
+    ordered.sort(key=lambda row: (row[0], row[1]))
+    total = len(ordered) if recorded else sum(display_counts.values())
+    host_counts = Counter()
+    for host, count in hosts.items():
+        host_counts[safe_text(host, 256, secret=secret)] += count
+    sorted_hosts = sorted(host_counts, key=lambda host: (-host_counts[host], host))
+    rows = [project_task(task_id, task, state, attempt, attempt_count, secret=secret)
+            for _, task_id, state, task, attempt, attempt_count in ordered[:TASK_LIMIT]]
+    return {
+        "task_total": total,
+        "display_counts": dict(display_counts),
+        "primary_task_id": (rows[0]["id"] or None) if recorded and total == 1 else None,
+        "execution_hosts": sorted_hosts[:4],
+        "execution_host_count": len(hosts),
+        "execution_host_task_counts": dict(host_counts),
+        "last_task_finished_at": finished_at,
+        "tasks": rows,
+        "tasks_truncated": total > len(rows),
+        "tasks_recorded": recorded,
+    }
 
 
 def gpu_histogram(value):
@@ -219,6 +346,9 @@ def lease_details(hosts, run_paths=None, *, secret=None):
 def run_details(run_dir, entry, summary, *, secret=None):
     counts = object_fields(summary.get("task_counts", entry.get("task_counts")))
     terminal = summary.get("terminal", entry.get("terminal")) is True
+    alive = summary.get("controller_alive")
+    safe_counts = {safe_text(key, secret=secret): count for key, count in counts.items()
+                   if type(count) is int and count >= 0}
 
     def text(key):
         return safe_text(summary.get(key), secret=secret) or safe_text(entry.get(key), secret=secret)
@@ -228,14 +358,16 @@ def run_details(run_dir, entry, summary, *, secret=None):
         "queue_name": text("queue_name"),
         "workspace_root": text("workspace_root"),
         "run_dir": safe_text(str(run_dir), secret=secret),
-        "controller_alive": summary.get("controller_alive") is True,
+        "controller_alive": alive is True,
         "terminal": terminal,
-        "stale_controller": not terminal and summary.get("controller_alive") is False,
-        "task_counts": {safe_text(key, secret=secret): count for key, count in counts.items()
-                        if type(count) is int and count >= 0},
+        "stale_controller": not terminal and alive is False,
+        "task_counts": safe_counts,
         "hosts": host_details(summary.get("host_gpu_summary", summary.get("hosts", entry.get("hosts"))),
                               secret=secret),
         "active_tasks": compact_tasks(summary.get("active_tasks"), ACTIVE_TASK_FIELDS, secret=secret),
         "recent_failures": compact_tasks(summary.get("recent_failures"), FAILURE_FIELDS, 5, secret=secret),
         "updated_at": number(summary.get("updated_at"), number(entry.get("updated_at"), 0)),
+        "created_at": timestamp(summary.get("created_at")),
+        "controller_status": "alive" if alive is True else "lost" if alive is False else "unknown",
+        **run_task_details(summary.get("tasks"), counts, secret=secret),
     }
