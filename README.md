@@ -38,6 +38,8 @@ In v4.5.0, `implement` defaults to `gpt-6.2-sol high ultrafast`, low verbosity, 
 
 Custom profiles can set `effort_by_mode`, `speed_by_mode`, `timeout_by_mode`, `max_cmds_by_mode`, and model-specific `max_speed`. The bundled `stdout_mode_by_mode` uses `facts` for `implement`, `compact` for `review`, `critique`, `research`, `analyze`, and `resume`, and `auto` for `consult` and the default. Short consult replies up to 4096 bytes stay inline. Full receipts remain in `last_message.md` and `summary.json`. Worker receipts and facts output report uncached input for resume decisions. The `context_handoff` defaults use 240K and 340K absolute caps with 45% and 65% ratios, and the read-noise threshold and rearm delta are both 8. [CLI reference](./skills/codex-orchestrator/references/cli-reference.md)
 
+For the sidebar shortcut, collapsible task details, and opt-in personal DLC job inventory, see the [Codex Monitor setup guide](sidecars/codex_monitor/README.md).
+
 ## Key Capabilities
 
 | Pillar | What It Solves | Highlights |

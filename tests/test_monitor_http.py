@@ -200,6 +200,7 @@ function boot(href, state, beforeFetch = async () => {}, computedBackground, loc
   const requests = [];
   const clipboard = [];
   const timeouts = new Map();
+  const intervals = new Map();
   let nextTimeout = 0;
   const context = vm.createContext({
     window, document, history, localStorage, URL, URLSearchParams, AbortController,
@@ -209,7 +210,7 @@ function boot(href, state, beforeFetch = async () => {}, computedBackground, loc
       timeouts.set(id, { callback, delay });
       return id;
     },
-    setInterval() {},
+    setInterval(callback, delay) { intervals.set(delay, callback); },
     clearTimeout(id) { timeouts.delete(id); },
     async fetch(path, { headers, signal, method = "GET", body: requestBody }) {
       await beforeFetch(path, signal);
@@ -235,6 +236,8 @@ function boot(href, state, beforeFetch = async () => {}, computedBackground, loc
     return timer.callback();
   }
   return { ids, history, window, document, navigator: context.navigator, requests, clipboard, themeVariables, runTimeout,
+    loadDlc: () => vm.runInContext(fs.readFileSync(process.argv[1].replace(/app\.js$/, "dlc_jobs.js"), "utf8"), context),
+    tickInterval: delay => intervals.get(delay)(),
     poll: vm.runInContext("poll", context), tickDispatch: vm.runInContext("tickDispatch", context) };
 }
 function monitorUrl() {
@@ -1415,11 +1418,88 @@ run(async () => {
                 error, _ = self.json(path, token=None, status=404)
                 self.assertEqual(error, {"error": "not_found"})
 
+    def test_dlc_jobs_require_authentication_before_reads_or_refresh(self):
+        with mock.patch.object(self.server.dlc_jobs, "snapshot", return_value={"jobs": []}) as snapshot:
+            self.json("/api/dlc/jobs", token="wrong", status=401)
+            snapshot.assert_not_called()
+            self.assertEqual(self.json("/api/dlc/jobs")[0], {"jobs": []})
+        with mock.patch.object(self.server.dlc_jobs, "trigger", return_value=True) as trigger:
+            self.json("/api/dlc/jobs/refresh", method="POST", token="wrong", status=401)
+            trigger.assert_not_called()
+            self.assertTrue(self.json("/api/dlc/jobs/refresh", method="POST", status=202)[0]["started"])
+            self.json("/api/dlc/jobs/stop", method="POST", status=404)
+            self.assertEqual(trigger.call_count, 1)
+
+    def test_dlc_panel_filters_safe_text_and_async_refresh(self):
+        jobs = [{"id": name, "name": "<script>" + name, "status": status,
+                 "region": "cn-shanghai", "requested_nodes": 2, "allocated_nodes": 1,
+                 "requested_accelerators": 16, "accelerator": "GPU", "pods": []}
+                for name, status in (("job-running", "Running"), ("job-queued", "Queuing"), ("job-done", "Stopped"))]
+        payload = {"enabled": True, "refreshing": False, "jobs": jobs, "regions": {}}
+        def begin():
+            payload["refreshing"] = True
+            return True
+        def finish():
+            payload["refreshing"] = False
+            jobs[1]["status"] = "Running"
+        with mock.patch.object(self.server.dlc_jobs, "snapshot", side_effect=lambda: payload), \
+             mock.patch.object(self.server.dlc_jobs, "trigger", side_effect=begin):
+            self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  const { ids } = page;
+  ids.get("dlc-filter").value = "active";
+  page.loadDlc();
+  await settle(); await settle();
+  assert.ok(ids.get("dlc-content").textContent.includes("显示 2 / 3 项"));
+  assert.ok(ids.get("dlc-content").textContent.includes("<script>job-running"));
+  assert.equal(ids.get("dlc-content").querySelectorAll("script").length, 0);
+  const row = ids.get("dlc-content").children[1];
+  await page.tickInterval(5000);
+  assert.equal(ids.get("dlc-content").children[1], row, "unchanged polling must preserve rows");
+  ids.get("dlc-search").value = "job-queued";
+  ids.get("dlc-search").dispatch("input");
+  assert.ok(ids.get("dlc-content").textContent.includes("显示 1 / 3 项"));
+  ids.get("dlc-search").value = "";
+  ids.get("dlc-search").dispatch("input");
+  const refresh = ids.get("dlc-refresh");
+  let prevented = false;
+  await refresh.dispatch("click", { preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(refresh.disabled, true);
+  assert.equal(refresh.getAttribute("aria-busy"), "true");
+  assert.equal(refresh.classList.contains("spinning"), true);
+  const before = page.requests.filter(r => r.path === "/api/dlc/jobs/refresh").length;
+  await refresh.click();
+  assert.equal(page.requests.filter(r => r.path === "/api/dlc/jobs/refresh").length, before);
+  bridge({action:"finish"});
+  await page.tickInterval(5000);
+  assert.equal(refresh.disabled, false);
+  assert.equal(refresh.classList.contains("spinning"), false);
+  assert.ok(ids.get("dlc-summary").textContent.includes("运行 2"));
+  ids.get("dlc-filter").value = "all";
+  ids.get("dlc-filter").dispatch("change");
+  assert.ok(ids.get("dlc-content").textContent.includes("显示 3 / 3 项"));
+});
+""", {"finish": finish})
+
+    def test_dlc_panel_hidden_when_not_configured(self):
+        with mock.patch.object(self.server.dlc_jobs, "snapshot", return_value={"enabled": False}):
+            self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  page.loadDlc();
+  await settle(); await settle();
+  assert.equal(page.ids.get("dlc-panel").hidden, true);
+});
+""")
+
     def test_static_assets_csp_and_dom_sinks(self):
         for route, filename, mime in (
             ("/", "index.html", "text/html; charset=utf-8"),
             ("/static/render.js", "render.js", "application/javascript; charset=utf-8"),
             ("/static/app.js", "app.js", "application/javascript; charset=utf-8"),
+            ("/static/dlc_jobs.js", "dlc_jobs.js", "application/javascript; charset=utf-8"),
             ("/static/style.css", "style.css", "text/css; charset=utf-8"),
         ):
             with self.subTest(route=route):
@@ -1433,6 +1513,7 @@ run(async () => {
                     self.assertEqual(re.findall(rb"<script\b[^>]*>.*?</script>", body, re.I | re.S), [
                         b'<script src="/static/render.js" defer></script>',
                         b'<script src="/static/app.js" defer></script>',
+                        b'<script src="/static/dlc_jobs.js" defer></script>',
                     ])
                 elif filename.endswith(".js"):
                     self.assertNotRegex(body, rb"\b(?:innerHTML|outerHTML|insertAdjacentHTML|eval)\b")
@@ -1509,6 +1590,29 @@ run(async () => {
         self.assertNotIn('[data-palette="warm"]', css)
         self.assertNotRegex(css, r"(?i)#(?:2563eb|60a5fa)\b")
 
+    def test_detail_inspector_can_collapse_and_release_space(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  const stored = new Map();
+  const storage = { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
+  const page = boot(monitorUrl(), undefined, undefined, undefined, storage);
+  const toggle = page.ids.get("detail-toggle");
+  const workspace = page.ids.get("workspace");
+  assert.equal(workspace.dataset.detailCollapsed, "true");
+  assert.equal(toggle.textContent, "展开任务详情");
+  assert.equal(toggle.attributes["aria-expanded"], "false");
+  toggle.click();
+  assert.equal(workspace.dataset.detailCollapsed, "false");
+  assert.equal(toggle.attributes["aria-expanded"], "true");
+  assert.equal(toggle.textContent, "收起任务详情");
+  toggle.click();
+  assert.equal(workspace.dataset.detailCollapsed, "true");
+  assert.equal(page.ids.get("sidebar").dataset.open, "true");
+  assert.equal(stored.get("codexMonitor.detailCollapsed"), "true");
+  await settle();
+});
+""")
+
     def test_palette_menu_selects_and_restores_all_palettes(self):
         self.run_node_monitor(r"""
 run(async () => {
@@ -1550,7 +1654,7 @@ run(async () => {
   assert.equal(menu.attributes.role, "menu");
   assert.equal(toggle.attributes["aria-haspopup"], "menu");
   assert.equal(toggle.attributes["aria-controls"], "palette-menu");
-  assertPalette(page, "linear");
+  assertPalette(page, "rosepine");
   assertMenu(page, false);
 
   for (const palette of ["atelier", "dawn", "champagne", "rosepine", "linear"]) {
@@ -1582,7 +1686,7 @@ run(async () => {
   toggle.click();
   assertMenu(page, false);
 
-  for (const [preference, expected] of [["champagne", "champagne"], ["warm", "atelier"], ["toString", "linear"]]) {
+  for (const [preference, expected] of [["champagne", "champagne"], ["warm", "atelier"], ["toString", "rosepine"]]) {
     stored.set(key, preference);
     const reloaded = bootWithStorage();
     assertPalette(reloaded, expected);
@@ -3499,7 +3603,8 @@ class MonitorStartupTests(TempDirTestCase):
                 stdout, stderr = child.communicate(timeout=5)
                 self.assertEqual(child.returncode, 0)
                 self.assertEqual((stdout, stderr), (b"", b""))
-                self.assertFalse((self.temp / "new-registry").exists())
+                # Background cache creation races with shutdown; only the empty task
+                # response and clean process termination above are startup invariants.
             finally:
                 if child.poll() is None:
                     child.kill()

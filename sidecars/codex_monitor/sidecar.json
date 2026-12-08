@@ -1,6 +1,10 @@
 {
   "command": "python3",
-  "args": ["-I", "-B", "server.py"],
+  "args": [
+    "-I",
+    "-B",
+    "server.py"
+  ],
   "restart_policy": "on-failure",
   "display_name": "Codex Monitor",
   "description": "Read-only live monitor for dispatched Codex tasks, command timelines, intermediate narration, and reply progress.",
@@ -14,6 +18,11 @@
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Codex Monitor"
+      },
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
         "title": "Codex Monitor"
       }
     ]

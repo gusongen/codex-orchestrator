@@ -1351,3 +1351,36 @@ details[open] > :is(.group-heading, .event-row > summary, .event-file-summary, .
   .event-command-shell > .copy { transform: none; }
   .event-command-shell:is(:hover, :focus-within) > .copy { transform: none; }
 }
+
+/* Local operator preference: deep purple surfaces and cyan resource bars. */
+:root[data-palette="rosepine"][data-theme], :root[data-palette="rosepine"] {
+  --cm-canvas: #171225; --cm-sidebar: #1d1730; --cm-surface: #211a34;
+  --cm-surface-raised: #2a2140; --cm-surface-well: #191329;
+  --cm-accent: #a998ed; --cm-good: #39d5e5; --cm-good-text: #67e8f9;
+}
+.gpu-bar-free { fill: #39d5e5; }
+.gpu-bar-busy { fill: #218291; }
+.gpu-node-list { margin-top: 10px; font-size: 11px; }
+.gpu-node-line { padding: 6px 0; border-bottom: 1px solid var(--cm-border-subtle); overflow-wrap: anywhere; }
+
+/* The inspector can release all of its space to the resource/task list. */
+.detail-toolbar { flex: none; display: flex; justify-content: flex-end; min-height: 30px;
+  padding: 2px 10px; border-bottom: 1px solid var(--cm-border-subtle); background: var(--cm-surface); }
+.workspace[data-detail-collapsed="true"] { grid-template-columns: minmax(0, 1fr); }
+.workspace[data-detail-collapsed="true"] > :is(#detail, #dispatch-detail, #detail-empty) { display: none; }
+.workspace[data-detail-collapsed="true"] > .sidebar { display: flex; flex: 1 1 0; height: auto; min-height: 0; border-right: 0; }
+
+/* Personal DLC job inventory shares the Monitor's theme and scroll budget. */
+.dlc-tools { display:flex; flex-wrap:wrap; gap:6px; padding:6px; }
+.dlc-tools input { flex:1 1 130px; min-width:80px; }
+.dlc-tools select, .dlc-tools input { color:var(--cm-fg); background:var(--cm-surface); border:1px solid var(--cm-border-subtle); border-radius:6px; padding:5px; }
+.dlc-content { max-height:540px; overflow:auto; padding:0 6px 6px; }
+.dlc-note { color:var(--cm-muted); font-size:11px; line-height:1.5; padding:3px 6px; overflow-wrap:anywhere; }
+.dlc-job { margin:5px 0; border:1px solid var(--cm-border-subtle); border-radius:7px; background:var(--cm-surface); }
+.dlc-job > summary { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:4px; padding:8px; cursor:pointer; list-style:none; }
+.dlc-name { overflow-wrap:anywhere; font-size:12px; font-weight:600; }
+.dlc-status { font-size:11px; color:var(--cm-muted); white-space:nowrap; }
+.dlc-status.is-running { color:#00ccdb; }
+.dlc-brief, .dlc-job > summary > .dlc-note { grid-column:1 / -1; font-size:11px; line-height:1.5; padding:0; }
+.dlc-job-details { font-size:11px; line-height:1.7; padding:8px; border-top:1px solid var(--cm-border-subtle); overflow-wrap:anywhere; }
+.dlc-pod { padding-top:4px; }

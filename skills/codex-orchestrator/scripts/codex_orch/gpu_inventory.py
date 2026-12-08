@@ -197,9 +197,11 @@ def _host_inventory(host_id, config, records, tasks, ssh_leases, secret):
     return dict(result, host_id=view.safe_text(host_id, secret=secret), backend=backend, accelerator=accelerator,
                 hardware_label=hardware_label(config), endpoint_configured=endpoint_configured,
                 monitor_probe=config.get("monitor_probe", "auto"), off_limits=off_limits,
+                summary_excluded=_adapter_config(config).get("monitor_summary_exclude") is True,
                 reachable=reachable, state=state,
                 source=source, probed_at=capacity.get("probed_at"), last_attempt_at=status.get("last_attempt_at"),
                 node_gpu_histogram=capacity.get("node_gpu_histogram"), gpus=gpus,
+                **view.monitor_metadata(capacity, secret=secret),
                 disk_free_gb=capacity.get("disk_free_gb"),
                 warning=_diagnostic(status.get("warning"), "GPU probe reported a warning", secret=secret),
                 error=_diagnostic(status.get("error"), "GPU probe failed", secret=secret),
@@ -237,7 +239,7 @@ def build_inventory(plugin_data_dir, *, cluster_path=None, probe_in_flight=False
         pool_key = resource_pool_key(host_id, config)
         if host["backend"] == "batch_cli":
             pool_tasks[pool_key].extend(tasks.get(host_id, ()))
-        if host["reachable"] is True:
+        if host["reachable"] is True and not host["summary_excluded"]:
             pools[pool_key].append(host)
 
     selected = []

@@ -58,9 +58,11 @@ let budgetRequest;
 let artifactRequest;
 let userPinnedHistory = false;
 let drawerOpen = false;
+let detailCollapsed = true;
+try { detailCollapsed = localStorage.getItem("codexMonitor.detailCollapsed") !== "false"; } catch {}
 let sidebarCollapsed = false;
 try { sidebarCollapsed = localStorage.getItem("codexMonitor.sidebarCollapsed") === "true"; } catch {}
-let palette = "linear";
+let palette = "rosepine";
 try {
   const stored = localStorage.getItem(paletteStorageKey);
   if (stored === "warm") {
@@ -225,6 +227,21 @@ function showLoadMore() {
   button.textContent = moreRequest ? "加载中…" : "加载更多";
 }
 
+function showDetailState() {
+  $("workspace").dataset.detailCollapsed = String(detailCollapsed);
+  const toggle = $("detail-toggle");
+  toggle.setAttribute("aria-expanded", String(!detailCollapsed));
+  toggle.textContent = detailCollapsed ? "展开任务详情" : "收起任务详情";
+  $("sidebar-toggle").disabled = detailCollapsed;
+}
+
+function setDetailCollapsed(collapsed) {
+  detailCollapsed = collapsed;
+  try { localStorage.setItem("codexMonitor.detailCollapsed", String(collapsed)); } catch {}
+  showDetailState();
+  showSwitcher();
+}
+
 function showSidebarState() {
   const toggle = $("sidebar-toggle");
   $("workspace").dataset.sidebarCollapsed = String(sidebarCollapsed);
@@ -236,7 +253,7 @@ function showSidebarState() {
 
 function showSwitcher(run = selectedRun()) {
   const isDispatch = state.selection.kind === "dispatch";
-  const open = drawerOpen || !(run || isDispatch);
+  const open = detailCollapsed || drawerOpen || !(run || isDispatch);
   $("sidebar").dataset.open = String(open);
   $("switcher-bar").setAttribute("aria-expanded", String(open));
   const count = $("switcher-count");
@@ -537,6 +554,8 @@ function selectRun(id, { userInitiated = false } = {}) {
     userPinnedHistory = Boolean(run && terminal(run));
     drawerOpen = false;
   }
+  if (id !== null && (userInitiated || state.selection.kind !== "codex" || id !== codexSelectionId())) setDetailCollapsed(false);
+  else if (id === null) setDetailCollapsed(true);
   if (state.selection.kind === "codex" && id === codexSelectionId()) {
     showSwitcher(run);
     showBanner();
@@ -891,6 +910,7 @@ function selectDispatch(key) {
   artifactRequest?.abort();
   detailRequest = artifactRequest = null;
   state.selection = { kind: "dispatch", key };
+  setDetailCollapsed(false);
   rows.get(previousId)?.button.setAttribute("aria-pressed", "false");
   drawerOpen = false;
   dispatchList?.select(key);
@@ -1315,6 +1335,8 @@ sidebarToggle.addEventListener("click", () => {
   showSidebarState();
 });
 showSidebarState();
+showDetailState();
+$("detail-toggle").addEventListener("click", () => setDetailCollapsed(!detailCollapsed));
 showPalette();
 paletteToggle.addEventListener("click", () => setPaletteMenuOpen(paletteMenu.hidden));
 paletteToggle.addEventListener("keydown", (event) => {

@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "cli": "aliyun",
+  "config_path": "~/.aliyun-personal/config.json",
+  "profile": "personal",
+  "expected_user_id": "REPLACE_WITH_YOUR_USER_ID",
+  "expected_account_id": "REPLACE_WITH_YOUR_ACCOUNT_ID",
+  "regions": ["cn-shanghai", "cn-hangzhou"],
+  "start_time": "2000-01-01T00:00:00Z",
+  "accelerator_labels": {}
+}

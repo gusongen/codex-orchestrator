@@ -275,6 +275,23 @@ def external_busy_gpus(total, free, leased):
     return None
 
 
+def monitor_metadata(capacity, secret=None):
+    capacity = object_fields(capacity)
+    rows = capacity.get("node_details")
+    rows = rows if isinstance(rows, list) else []
+    return {
+        **{key: safe_text(capacity.get(key), secret=secret)
+           for key in ("quota_name", "quota_id", "gpu_type", "capacity_source")},
+        "nodes_known": capacity.get("nodes_known") is True,
+        "actual_utilization_pct": number(capacity.get("actual_utilization_pct")),
+        "node_details": [
+            {**{key: safe_text(row.get(key), secret=secret) for key in ("name", "state", "gpu_type")},
+             **{key: number(row.get(key)) for key in ("total", "allocated", "free")}}
+            for row in rows[:1000] if isinstance(row, dict)
+        ],
+    }
+
+
 def batch_capacity(capacity, leased=None):
     capacity = object_fields(capacity)
     result = {key: number(capacity.get(key)) for key in (
@@ -290,7 +307,7 @@ def batch_capacity(capacity, leased=None):
             except ValueError:
                 continue
         result["free_gpus"] = free
-    return dict(result, node_gpu_histogram=histogram, leased_gpus=leased,
+    return dict(result, **monitor_metadata(capacity), node_gpu_histogram=histogram, leased_gpus=leased,
                 external_busy_gpus=external_busy_gpus(result["total_gpus"], result["free_gpus"], leased))
 
 
@@ -311,6 +328,7 @@ def host_fields(host, *, secret=None):
            for key in ("backend", "accelerator", "state", "warning", "error")},
         **{key: number(host.get(key, fallback.get(key))) for key in CAPACITY_FIELDS},
         "node_gpu_histogram": gpu_histogram(host.get("node_gpu_histogram", capacity.get("node_gpu_histogram"))),
+        **monitor_metadata(host if "node_details" in host else capacity, secret=secret),
         "reachable": reachable if type(reachable) is bool else None,
         "disk_free_gb": number(host.get("disk_free_gb")),
         "free_gpu_ids": gpu_ids(free_ids),

@@ -18,12 +18,13 @@ scripts_dir = str(Path(__file__).resolve().parents[2] / "skills" / "codex-orches
 if scripts_dir not in sys.path:
     sys.path.insert(0, scripts_dir)
 
-from codex_orch import dispatch_view, env, gpu_inventory, live_events, live_state
+from codex_orch import dispatch_view, env, gpu_inventory, live_events, live_state, dlc_jobs
 
 
 _STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/static/render.js": ("render.js", "application/javascript; charset=utf-8"),
+    "/static/dlc_jobs.js": ("dlc_jobs.js", "application/javascript; charset=utf-8"),
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
     "/static/style.css": ("style.css", "text/css; charset=utf-8"),
 }
@@ -213,7 +214,7 @@ class MonitorHandler(BaseHTTPRequestHandler):
             segment = unquote(parts[3])
             if segment not in {"", ".", ".."} and not any(char in segment for char in "/\\\0"):
                 run_route = parts[4]
-        if path not in {"/api/runs", "/api/dispatch", "/api/gpu"} and run_route is None:
+        if path not in {"/api/runs", "/api/dispatch", "/api/gpu", "/api/dlc/jobs"} and run_route is None:
             self._json(404, {"error": "not_found"})
             return
 
@@ -221,6 +222,10 @@ class MonitorHandler(BaseHTTPRequestHandler):
         supplied = self.headers.get("X-Sidecar-Token", _first(params, "token", ""))
         if not hmac.compare_digest(supplied.encode("utf-8"), self.server.ui_token):
             self._json(401, {"error": "unauthorized"})
+            return
+
+        if path == "/api/dlc/jobs":
+            self._json(200, self.server.dlc_jobs.snapshot())
             return
 
         if path == "/api/gpu":
@@ -247,6 +252,24 @@ class MonitorHandler(BaseHTTPRequestHandler):
             self._runs(params, filters)
 
     def do_POST(self):
+        if self.path.partition("?")[0] == "/api/dlc/jobs/refresh":
+            supplied = self.headers.get("X-Sidecar-Token", "")
+            if not hmac.compare_digest(supplied.encode("utf-8"), self.server.ui_token):
+                self._json(401, {"error": "unauthorized"})
+                return
+            if self.headers.get("Content-Length", "0") not in {"0", "2"} or self.headers.get("Transfer-Encoding"):
+                self._json(400, {"error": "invalid_body"})
+                return
+            if self.headers.get("Content-Length") == "2":
+                try:
+                    self.connection.settimeout(5)
+                    if self.rfile.read(2) != b"{}":
+                        raise ValueError("Invalid refresh request")
+                except (OSError, ValueError):
+                    self._json(400, {"error": "invalid_body"})
+                    return
+            self._json(202, {"started": self.server.dlc_jobs.trigger()})
+            return
         if self.path.partition("?")[0] != "/api/gpu/probe":
             self._json(404, {"error": "not_found"})
             return
@@ -402,6 +425,7 @@ def create_server(registry_dir, *, token, port=0, static_dir=None, cluster_path=
     server.cluster_path = cluster_path
     server._probe_launcher = subprocess.Popen if probe_launcher is None else probe_launcher
     server.static_dir = Path(static_dir) if static_dir is not None else Path(__file__).resolve().parent / "static"
+    server.dlc_jobs = dlc_jobs.JobInventory(server.registry_dir.parents[1] / "personal_dlc_jobs.json")
     server.liveness_cache = {}
     server.continuation_cache = {}
     return server
@@ -424,6 +448,23 @@ def main():
     except (OSError, ValueError, RuntimeError):
         print("[sidecar] could not initialize the loopback listener", file=sys.stderr)
         return 1
+
+    # Refresh in the ordinary sidecar process; no LLM invocation.
+    def refresh_inventory():
+        # UI probes cover initial load; defer the periodic worker until the first tick.
+        while not server._probe_stop.wait(60):
+            try:
+                server.trigger_gpu_probe(host_ids=None, reason="auto")
+            except Exception:
+                print("[sidecar] quota refresh failed", file=sys.stderr, flush=True)
+
+    Thread(target=refresh_inventory, daemon=True).start()
+
+    def refresh_jobs():
+        while not server._probe_stop.is_set():
+            server.dlc_jobs.trigger()
+            server._probe_stop.wait(60)
+    Thread(target=refresh_jobs, daemon=True).start()
 
     stopping = False
 

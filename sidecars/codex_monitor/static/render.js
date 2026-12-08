@@ -1423,11 +1423,12 @@ window.CodexMonitorRender = (() => {
       if (!endpoint_configured) return "缺少工作区绑定";
       return monitor_probe === "off" ? "已禁用探活" : "未探测";
     }
+    if (host.accelerator === "cpu") return "CPU 配额 · 无 GPU/PPU";
     if (free_gpus === 0 && !hasActiveGpu(host)) return "已满载";
     const parts = [];
     if (backend === "batch_cli") {
       if (free_pods != null) {
-        parts.push(`${free_pods} 整Pod`);
+        parts.push(`${free_pods} ${host.capacity_source === "personal_oauth_cli" ? "可调度整节点" : "整Pod"}`);
         const fragmented = free_gpus != null && pod_gpu > 0 ? free_gpus - free_pods * pod_gpu : 0;
         if (fragmented > 0) parts.push(`${fragmented} 碎片`);
       }
@@ -1444,9 +1445,10 @@ window.CodexMonitorRender = (() => {
   function updateGpuHost(row, host, onProbeHost) {
     const { summary, telemetry, detail, probe } = row;
     const batch = host.backend === "batch_cli";
-    const name = el("strong", "gpu-host-name", host.host_id);
-    name.title = host.host_id;
-    let chip = host.hardware_label || (batch ? "DLC" : host.accelerator === "ppu" ? "PPU" : "GPU");
+    const name = el("strong", "gpu-host-name", (host.quota_name || host.host_id));
+    name.title = host.quota_id || host.host_id;
+    let chip = host.gpu_type || host.hardware_label || (batch ? "DLC" : host.accelerator === "ppu" ? "PPU" : "GPU");
+    if (host.accelerator === "ppu") chip = `PPU·${chip}`;
     if (batch && chip !== "DLC") chip += "·DLC";
     let tone = "muted";
     if (host.reachable === false || host.error) tone = "bad";
@@ -1478,7 +1480,23 @@ window.CodexMonitorRender = (() => {
         chips.append(tag);
       }
     }
+    const nodeDetailsOpen = telemetry.querySelector?.(".gpu-node-list")?.open ?? false;
     telemetry.replaceChildren(el("div", "dispatch-meta", meta.filter(Boolean).join(" · ")));
+    if (batch) {
+      if (host.summary_excluded) telemetry.append(el("div", "dispatch-meta", "子配额 · 已包含在父池，汇总不重复计数"));
+      if (host.accelerator === "ppu") telemetry.append(el("div", "dispatch-meta", `PPU · 整节点按配置的 ${host.pod_gpu ?? "未知"} 卡计算；CPU/内存可调度性未验证`));
+      const allocated = host.total_gpus != null && host.free_gpus != null ? host.total_gpus - host.free_gpus : "未知";
+      telemetry.append(el("div", "dispatch-meta", `已分配资源 ${allocated}/${host.total_gpus ?? "未知"} 卡 · 实际计算利用率：未知（未提供指标）`));
+      telemetry.append(el("div", "dispatch-meta", `配额 ${host.quota_id ?? "未知"} · 更新 ${host.probed_at ? new Date(host.probed_at * 1000).toLocaleString() : "未知"}`));
+      if (host.free_pods == null) telemetry.append(el("div", "dispatch-meta", "节点可调度资源：未知或无权限"));
+      const nodes = el("details", "gpu-node-list");
+      nodes.open = nodeDetailsOpen;
+      nodes.append(el("summary", null, `节点详情 ${host.node_details?.length ?? 0} · 已分配 / 总卡数 · 空闲`));
+      for (const node of host.node_details ?? []) {
+        nodes.append(el("div", "gpu-node-line", `${node.name} · ${node.gpu_type} · ${node.state} · ${node.allocated ?? "未知"}/${node.total ?? "未知"} · 空闲 ${node.free ?? "未知"}`));
+      }
+      telemetry.append(nodes);
+    }
     if (chips.childElementCount) telemetry.append(chips);
     if (host.error || host.warning) {
       const alert = el("div", "dispatch-alert", host.error || host.warning);
@@ -1531,10 +1549,10 @@ window.CodexMonitorRender = (() => {
     const hosts = payload.hosts ?? [];
     const primary = [];
     const folded = [];
-    const counts = { unreachable: 0, full: 0, unknown: 0, unprobed: 0 };
-    const foldedState = (host) => host.reachable === false ? "unreachable"
+    const counts = { unreachable: 0, full: 0, unknown: 0, unprobed: 0, cpu: 0 };
+    const foldedState = (host) => host.accelerator === "cpu" ? "cpu" : host.reachable === false ? "unreachable"
       : host.reachable === true ? (host.free_gpus != null || host.free_pods != null ? "full" : "unknown") : "unprobed";
-    const foldedOrder = { unreachable: 0, full: 1, unknown: 2, unprobed: 3 };
+    const foldedOrder = { unreachable: 0, full: 1, unknown: 2, unprobed: 3, cpu: 4 };
     const byId = (a, b) => a.host_id.localeCompare(b.host_id);
     const ids = new Set();
     for (const host of hosts) {
@@ -1561,6 +1579,7 @@ window.CodexMonitorRender = (() => {
     const visible = primary.map(nodeFor);
     if (folded.length) {
       const parts = [`其余 ${folded.length} 个节点`];
+      if (counts.cpu) parts.push(`${counts.cpu} CPU 配额`);
       if (counts.full) parts.push(`${counts.full} 满载`);
       if (counts.unknown) parts.push(`${counts.unknown} 无配额`);
       if (counts.unreachable) parts.push(`${counts.unreachable} 不可达`);

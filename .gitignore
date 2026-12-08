@@ -6,3 +6,8 @@ __pycache__/
 *.swp
 .env
 .env.*
+
+# Private, host-local DLC Monitor configuration and cache
+dlc-monitor.json
+personal_dlc_jobs.json
+personal_dlc_jobs.tmp

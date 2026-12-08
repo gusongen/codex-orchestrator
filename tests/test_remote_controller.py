@@ -241,6 +241,31 @@ class ControllerDispatchTests(SimulatedDispatchTestBase):
                          {"total_gpus": 688, "free_gpus": 40, "leased_gpus": 32, "covered_hosts": 1})
         self.assertEqual((totals["total_gpus"], totals["free_gpus"], totals["leased_gpus"]), (688, 40, 32))
 
+    def test_inventory_preserves_redacted_node_details_without_double_counting_child_quota(self):
+        hosts = {
+            name: {"backend": "batch_cli", "accelerator": "ppu", "work_root": "/batch",
+                   "backend_config": {"config": {"resource_id": name,
+                                                 "monitor_summary_exclude": name == "child"}}}
+            for name in ("parent", "child")
+        }
+        self.cluster.write_text(json.dumps({"version": "1", "hosts": hosts}))
+        capacity = {"backend": "batch_cli", "reachable": True, "state": "ready",
+                    "total_gpus": 16, "free_gpus": 8, "probed_at": 200, "nodes_known": True,
+                    "quota_name": "example-quota", "gpu_type": "example-ppu", "node_details": [
+                        {"name": "node-example password=private-node-canary", "state": "Ready",
+                         "gpu_type": "example-ppu", "total": 16, "allocated": 8, "free": 8}]}
+        (self.root / gpu_inventory.CACHE_FILENAME).write_text(json.dumps({
+            "hosts": {name: capacity for name in hosts},
+        }))
+        inventory = gpu_inventory.build_inventory(self.root, cluster_path=self.cluster)
+        self.assertEqual(inventory["summary"]["total_gpus"], 16)
+        self.assertEqual(inventory["summary"]["free_gpus"], 8)
+        child = next(row for row in inventory["hosts"] if row["host_id"] == "child")
+        self.assertTrue(child["summary_excluded"])
+        self.assertTrue(child["nodes_known"])
+        self.assertEqual(child["node_details"][0]["allocated"], 8)
+        self.assertNotIn("private-node-canary", json.dumps(inventory))
+
     def test_inventory_worker_filters_targets_and_preserves_capacity_on_failure(self):
         self.cluster.write_text(json.dumps({"version": "1", "agents_md_path": "config/AGENTS.md", "hosts": {
             mode: self.host(mode, monitor_probe=mode) for mode in ("auto", "manual", "off")

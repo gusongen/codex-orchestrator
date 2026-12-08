@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/render.js" defer></script>
   <script src="/static/app.js" defer></script>
+  <script src="/static/dlc_jobs.js" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -64,7 +65,10 @@
       <span id="switcher-count" class="pill">0 项</span>
       <span class="chevron" aria-hidden="true"></span>
     </button>
-    <main id="workspace" class="workspace" data-sidebar-collapsed="false">
+    <div class="detail-toolbar">
+      <button id="detail-toggle" class="quiet-button" type="button" aria-controls="detail dispatch-detail detail-empty" aria-expanded="false">展开任务详情</button>
+    </div>
+    <main id="workspace" class="workspace" data-sidebar-collapsed="false" data-detail-collapsed="true">
       <aside id="sidebar" class="sidebar" data-open="true" aria-label="任务列表">
         <div class="sidebar-tools">
           <div class="sidebar-heading">
@@ -90,6 +94,23 @@
                 <button id="gpu-probe-btn" class="icon-button gpu-probe-btn" type="button" aria-label="探测集群算力" title="探测集群算力"></button>
               </summary>
               <div id="gpu-content" class="gpu-content"></div>
+            </details>
+            <details id="dlc-panel" class="infra-panel" open>
+              <summary class="infra-summary">
+                <span class="infra-title">我的 DLC 任务</span>
+                <span id="dlc-summary" class="gpu-summary" role="status">读取中</span>
+                <button id="dlc-refresh" class="icon-button gpu-probe-btn" type="button" aria-label="刷新 DLC 任务" title="刷新 DLC 任务"></button>
+              </summary>
+              <div class="dlc-tools">
+                <select id="dlc-filter" aria-label="DLC 任务状态筛选">
+                  <option value="active">活动任务</option><option value="all">全部历史</option>
+                  <option value="Running">运行中</option><option value="Queuing">排队中</option>
+                  <option value="terminal">已结束</option>
+                </select>
+                <input id="dlc-search" type="search" aria-label="搜索 DLC 任务" placeholder="任务名或 Job ID">
+              </div>
+              <div id="dlc-message" class="dlc-note" role="status"></div>
+              <div id="dlc-content" class="dlc-content"></div>
             </details>
             <details id="dispatch-panel" class="infra-panel dispatch-panel">
               <summary class="infra-summary">
