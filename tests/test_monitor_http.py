@@ -2012,6 +2012,24 @@ run(async () => {
 });
 """)
 
+    def test_shipped_monitor_preserves_host_managed_plugin_launch_url(self):
+        self.add_run(phase="done")
+        self.run_node_monitor(r"""
+run(async () => {
+  const token = process.argv[3];
+  const url = "plugin://codex-orchestrator--codex_monitor-1234/?token=" +
+    encodeURIComponent(token) + "&urlSync=1&conversationId=cid#runs";
+  const page = boot(url, { previous: 7 });
+  await settle();
+  assert.equal(page.window.location.href, url);
+  assert.deepEqual(page.history.state, { previous: 7 });
+  assert.equal(page.requests[0].path, "/api/runs?scope=current&conversationId=cid");
+  assert.equal(page.requests[0].headers["X-Sidecar-Token"], token);
+  assert.equal(page.requests[0].status, 200);
+  assert.equal(page.ids.get("run-count").textContent, "1 项");
+});
+""")
+
     def test_shipped_monitor_loads_and_revalidates_a_second_page_with_selection(self):
         fixtures = [self.add_run(number, phase="done") for number in range(1, 102)]
         last_id, last = fixtures[0]

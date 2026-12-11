@@ -8,7 +8,9 @@ try {
 } catch {}
 const token = boot.searchParams.get("token") || (typeof priorState?.token === "string" ? priorState.token : "");
 const conversationId = boot.searchParams.get("conversationId");
-if (boot.searchParams.has("token")) {
+// Antigravity owns plugin:// URL synchronization. Rewriting its launch URL can
+// leave the native view behind the host loading overlay. Only clean HTTP URLs.
+if (boot.searchParams.has("token") && boot.protocol !== "plugin:") {
   boot.searchParams.delete("token");
   try { history.replaceState({ ...(priorState ?? {}), token }, "", boot.pathname + boot.search + boot.hash); } catch {}
 }
