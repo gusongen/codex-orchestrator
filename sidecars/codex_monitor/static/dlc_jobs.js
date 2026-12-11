@@ -69,10 +69,10 @@
       title.title = job.name;
       summary.append(title, el('span', labels[job.status] || job.status || '未知', `dlc-status ${job.status === 'Running' ? 'is-running' : ''}`));
       const state = payload.regions?.[job.region];
-      const brief = el('div', `${regionName[job.region] || job.region} · 已分配 ${num(job.allocated_nodes)} 节点 · 申请 ${num(job.requested_nodes)} 节点 / ${num(job.requested_accelerators)} ${job.accelerator}`, 'dlc-brief');
+      const brief = el('div', `${regionName[job.region] || job.region} · ${job.gpu_model || "型号未知"} · 已分配 ${num(job.allocated_nodes)} 节点 · 申请 ${num(job.requested_nodes)} 节点 / ${num(job.requested_accelerators)} ${job.accelerator}`, 'dlc-brief');
       const progress = el('div', `${elapsed(job)}${state?.stale ? ' · 上次快照' : ''}`, 'dlc-note');
       const info = el('div', null, 'dlc-job-details');
-      for (const line of [job.id, `配额：${job.quota || '未知'} · 优先级 ${num(job.priority)}`,
+      for (const line of [job.id, `卡型：${job.gpu_model || "未知"} · 来源：${({job_spec:"任务规格",quota_inventory:"配额信息"})[job.gpu_model_source] || "未知"}`, `配额：${job.quota || '未知'} · 优先级 ${num(job.priority)}`,
         `工作空间：${job.workspace || '未知'} · 提交：${date(job.created_at)}`,
         `开始：${date(job.started_at)} · 结束：${date(job.finished_at)}`,
         '训练步数 / 百分比：未知（DLC API 未提供）', '实际计算利用率：未知',

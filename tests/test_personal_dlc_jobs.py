@@ -175,6 +175,45 @@ class JobsTests(unittest.TestCase):
             self.assertEqual(len(x.snapshot()["jobs"]), 2)
             self.assertTrue(x.snapshot()["regions"]["cn-shanghai"]["stale"])
 
+    def test_gpu_model_prefers_job_spec_over_quota(self):
+        j = job()
+        j['JobSpecs'] = [{'ResourceConfig': {'GPUType': 'MODEL-A'}}]
+        value = m.job_hardware(j, {'quota-example': 'MODEL-B'}, {'MODEL-A': 'Display A'})
+        self.assertEqual(value['gpu_type'], 'MODEL-A')
+        self.assertEqual(value['gpu_model'], 'Display A（MODEL-A）')
+        self.assertEqual(value['gpu_model_source'], 'job_spec')
+
+    def test_gpu_model_falls_back_to_quota_without_guessing_name(self):
+        j = job()
+        j['DisplayName'] = 'pretend-model-b-training'
+        self.assertIsNone(m.job_hardware(j)['gpu_model'])
+        value = m.job_hardware(j, {'quota-example': 'MODEL-A'})
+        self.assertEqual(value['gpu_model'], 'MODEL-A')
+        self.assertEqual(value['gpu_model_source'], 'quota_inventory')
+
+    def test_gpu_model_mixed_specs_remain_visible(self):
+        j = job()
+        j['JobSpecs'] = [{'ResourceConfig': {'GPUType': model}} for model in ['MODEL-A', 'MODEL-B']]
+        self.assertEqual(m.job_hardware(j)['gpu_type'], 'MODEL-A / MODEL-B')
+
+    def test_quota_models_require_fresh_unambiguous_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'cache.json'
+            path.write_text(json.dumps({'hosts': {
+                'valid': {'quota_id': 'quota-a', 'gpu_type': 'MODEL-A', 'probed_at': 990},
+                'old': {'quota_id': 'quota-b', 'gpu_type': 'MODEL-B', 'probed_at': 100},
+                'conflict-a': {'quota_id': 'quota-c', 'gpu_type': 'MODEL-A', 'probed_at': 990},
+                'conflict-b': {'quota_id': 'quota-c', 'gpu_type': 'MODEL-B', 'probed_at': 990}}}))
+            self.assertEqual(m.quota_model_inventory(path, now=1000), {'quota-a': 'MODEL-A'})
+
+    def test_gpu_model_labels_are_optional_and_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'models.json'
+            with mock.patch.dict(m.os.environ, {'CODEX_MONITOR_DLC_MODELS': str(path)}):
+                self.assertEqual(m.load_model_labels(), {})
+                path.write_text(json.dumps({'MODEL-A': 'Display A', 'MODEL-B': 123}))
+                self.assertEqual(m.load_model_labels(), {'MODEL-A': 'Display A'})
+
     def test_disabled_without_config_never_calls_cli(self):
         with (
             tempfile.TemporaryDirectory() as d,

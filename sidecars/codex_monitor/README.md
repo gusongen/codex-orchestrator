@@ -68,6 +68,21 @@ directory, mode `0600`. It contains only projected display fields, never job
 commands, environments, credential configurations, Pod IPs or OAuth tokens.
 Changing the account, profile or query scope invalidates the old cache.
 
+## GPU model labels
+
+Job cards show the GPU model from the job's `GPUType` / `JobSpecs.ResourceConfig.GPUType`.
+When the job API leaves those fields empty, the worker matches `ResourceId` to
+fresh quota metadata in `cluster_gpu_cache.json` (at most five minutes old).
+It does not infer hardware from the region or job name. Missing or conflicting
+metadata is displayed as unknown, and details identify whether the source is
+the job specification or quota inventory.
+
+For provider SKU codes, optionally place a private JSON map such as
+`{"EXAMPLE-SKU": "Friendly GPU name"}` in
+`~/.config/codex-orchestrator/dlc-monitor-models.json`, or set
+`CODEX_MONITOR_DLC_MODELS` to another private file. Display aliases keep the
+original API code visible in parentheses. This does not change resource requests.
+
 ## Resource adapters
 
 Existing `/api/gpu` probes can pass optional `quota_name`, `quota_id`, `gpu_type`,

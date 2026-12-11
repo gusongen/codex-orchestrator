@@ -116,7 +116,62 @@ def number(value):
         return None
 
 
-def project(job, region, detail=None, accelerator_labels=None):
+def load_model_labels():
+    """Optional display aliases; never infer physical hardware from a task name."""
+    path = Path(os.environ.get("CODEX_MONITOR_DLC_MODELS") or
+                "~/.config/codex-orchestrator/dlc-monitor-models.json").expanduser()
+    try:
+        if path.stat().st_size > 65536:
+            return {}
+        labels = json.loads(path.read_text())
+        if not isinstance(labels, dict):
+            return {}
+        return {key: value for key, value in labels.items()
+                if isinstance(key, str) and isinstance(value, str) and
+                0 < len(key) <= 128 and 0 < len(value.strip()) <= 128}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def quota_model_inventory(path, now=None):
+    """Reuse fresh /api/gpu probe data instead of adding cloud calls per job."""
+    now = time.time() if now is None else now
+    try:
+        rows = json.loads(Path(path).read_text()).get("hosts", {})
+        models = {}
+        for row in rows.values():
+            if not isinstance(row, dict):
+                continue
+            stamp = number(row.get("probed_at"))
+            qid, model = row.get("quota_id"), row.get("gpu_type")
+            if stamp is not None and 0 <= now - stamp <= 300 and isinstance(qid, str) and isinstance(model, str) and model.strip():
+                models.setdefault(qid, set()).add(model.strip()[:128])
+        return {qid: next(iter(types)) for qid, types in models.items() if len(types) == 1}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def job_hardware(job, quota_models=None, labels=None):
+    types = []
+    direct = job.get("GPUType")
+    if isinstance(direct, str) and direct.strip():
+        types.append(direct.strip()[:128])
+    for spec in job.get("JobSpecs") or []:
+        model = (spec.get("ResourceConfig") or {}).get("GPUType")
+        if isinstance(model, str) and model.strip() and model.strip()[:128] not in types:
+            types.append(model.strip()[:128])
+    source = "job_spec" if types else None
+    fallback = (quota_models or {}).get(str(job.get("ResourceId")))
+    if not types and fallback:
+        types.append(fallback)
+        source = "quota_inventory"
+    labels = labels or {}
+    display = [f"{labels[t]}（{t}）" if labels.get(t) and labels[t] != t else t for t in types]
+    return {"gpu_type": " / ".join(types) or None,
+            "gpu_model": " / ".join(display) or None, "gpu_model_source": source}
+
+
+def project(job, region, detail=None, accelerator_labels=None, quota_models=None, model_labels=None):
     specs = job.get("JobSpecs") or []
     requested = sum(number(s.get("PodCount")) or 0 for s in specs)
     requested = (
@@ -158,6 +213,7 @@ def project(job, region, detail=None, accelerator_labels=None):
     ):
         allocated = None
     return {
+        **job_hardware(job, quota_models, model_labels),
         "id": text(job.get("JobId")),
         "name": text(job.get("DisplayName")),
         "status": status,
@@ -190,7 +246,7 @@ def project(job, region, detail=None, accelerator_labels=None):
     }
 
 
-def list_region(region, query, config):
+def list_region(region, query, config, quota_models=None, model_labels=None):
     rows = []
     for page in range(1, 101):
         body = query(
@@ -242,7 +298,7 @@ def list_region(region, query, config):
                     job = candidate
             except Exception:
                 pass  # Keep list data, explicitly mark node/Pod details unknown.
-        return project(job, region, detail, config.get("accelerator_labels"))
+        return project(job, region, detail, config.get("accelerator_labels"), quota_models, model_labels)
 
     # Keep cloud reads in the sidecar's daemon worker so shutdown never waits
     # for a ThreadPoolExecutor global exit hook during an unreachable-host retry.
@@ -327,9 +383,11 @@ class JobInventory:
                 raise RuntimeError("个人身份不匹配，拒绝默认身份")
             with self.lock:
                 payload = copy.deepcopy(self.payload)
+            quota_models = quota_model_inventory(self.path.parent / "cluster_gpu_cache.json")
+            model_labels = load_model_labels()
             for region in self.config.get("regions", []):
                 try:
-                    jobs = list_region(region, self.query, self.config)
+                    jobs = list_region(region, self.query, self.config, quota_models, model_labels)
                     payload["jobs"] = [
                         j for j in payload["jobs"] if j["region"] != region
                     ] + jobs

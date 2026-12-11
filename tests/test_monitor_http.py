@@ -1433,7 +1433,8 @@ run(async () => {
     def test_dlc_panel_filters_safe_text_and_async_refresh(self):
         jobs = [{"id": name, "name": "<script>" + name, "status": status,
                  "region": "cn-shanghai", "requested_nodes": 2, "allocated_nodes": 1,
-                 "requested_accelerators": 16, "accelerator": "GPU", "pods": []}
+                 "requested_accelerators": 16, "accelerator": "GPU", "gpu_model": "Example Model",
+                 "gpu_model_source": "quota_inventory", "pods": []}
                 for name, status in (("job-running", "Running"), ("job-queued", "Queuing"), ("job-done", "Stopped"))]
         payload = {"enabled": True, "refreshing": False, "jobs": jobs, "regions": {}}
         def begin():
@@ -1453,6 +1454,7 @@ run(async () => {
   await settle(); await settle();
   assert.ok(ids.get("dlc-content").textContent.includes("显示 2 / 3 项"));
   assert.ok(ids.get("dlc-content").textContent.includes("<script>job-running"));
+  assert.ok(ids.get("dlc-content").textContent.includes("Example Model"));
   assert.equal(ids.get("dlc-content").querySelectorAll("script").length, 0);
   const row = ids.get("dlc-content").children[1];
   await page.tickInterval(5000);
