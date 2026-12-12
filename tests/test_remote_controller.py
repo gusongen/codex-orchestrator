@@ -304,6 +304,28 @@ class ControllerDispatchTests(SimulatedDispatchTestBase):
         self.assertEqual(cached["error"], "[REDACTED]")
         self.assertEqual(cache_path.stat().st_mode & 0o777, 0o600)
 
+    def test_inventory_respects_batch_adapter_timeout_without_changing_ssh_timeout(self):
+        batch = self.host("batch")
+        for key in ("ssh_target", "ssh_port"):
+            batch.pop(key, None)
+        batch.update(backend="batch_cli", backend_config={"adapter_argv": ["fake"], "timeout_s": 80})
+        self.cluster.write_text(json.dumps({"version": "1", "hosts": {
+            "batch": batch, "ssh": self.host("ssh"),
+        }}))
+        observed = {}
+
+        def backend(_controller, _run, host, *, workspace):
+            def probe(_attempts, **options):
+                observed[host.id] = options["timeout_s"]
+                return HostProbeSnapshot(host.id, True, gpus=[])
+            return SimpleNamespace(probe=probe)
+
+        with patch.object(controller_module.RemoteController, "_backend", backend), \
+                patch("codex_orch.remote.ssh_transport.SshTransport"):
+            receipt = gpu_inventory.probe_cluster_once(self.root, cluster_path=self.cluster, timeout_s=10)
+        self.assertEqual(receipt["probed_hosts"], 2)
+        self.assertEqual(observed, {"batch": 80, "ssh": 10})
+
     def test_overview_probes_inventory_in_parallel_and_merges_leases(self):
         workspace = self.root / "project"
         workspace.mkdir()

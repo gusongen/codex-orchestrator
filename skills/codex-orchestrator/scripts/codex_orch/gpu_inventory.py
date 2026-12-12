@@ -334,7 +334,8 @@ def _probe_hosts(targets, controller, workspace, leases, timeout_s, now, cache):
                                                  for pid in view.gpu_ids(record.get("managed_pgids"))}),
                            sibling_gpu_pgids={gpu: sorted(pgids) for gpu, pgids in gpu_pgids.items()})
         try:
-            snapshot = controller._backend(None, host, workspace=workspace).probe([], timeout_s=timeout_s, **options)
+            probe_timeout = host.backend_config.get("timeout_s", timeout_s) if host.backend == "batch_cli" else timeout_s
+            snapshot = controller._backend(None, host, workspace=workspace).probe([], timeout_s=probe_timeout, **options)
             error = None
             if not snapshot.ok:
                 error = ("[REDACTED]" if view.safe_text(snapshot.error) == "[REDACTED]" else

@@ -30,7 +30,7 @@ _STATIC = {
 }
 _CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
         "img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'")
-_PROBE_TIMEOUT_S = 30
+_PROBE_TIMEOUT_S = 100
 _PROBE_TERM_GRACE_S = 0.25
 _MAX_PROBE_BODY = 16 * 1024
 _PROBE_ENTRY = (
