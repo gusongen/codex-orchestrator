@@ -1072,6 +1072,33 @@ run(async () => {
 });
 """)
 
+    def test_missing_node_details_are_unknown_instead_of_zero(self):
+        self.gpu_cluster.write_text(json.dumps({"version": "1", "hosts": {
+            key: {"backend": "batch_cli", "work_root": "/example", "monitor_probe": "manual"}
+            for key in ("unknown", "empty")
+        }}))
+        now = time.time()
+        (self.registry.parents[1] / "cluster_gpu_cache.json").write_text(json.dumps({"hosts": {
+            key: {"backend": "batch_cli", "state": "ready", "reachable": True,
+                  "probed_at": now, "last_attempt_at": now, "total_gpus": 8, "free_gpus": 8,
+                  "nodes_known": key == "empty", "node_details": [],
+                  "warning": "GPU probe reported a warning" if key == "unknown" else None}
+            for key in ("unknown", "empty")
+        }}))
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const rows = page.ids.get("gpu-content").querySelectorAll("details");
+  const unknown = rows.find(node => node.dataset.hostId === "unknown");
+  const empty = rows.find(node => node.dataset.hostId === "empty");
+  assert.match(unknown.textContent, /节点详情未知/);
+  assert.doesNotMatch(unknown.textContent, /节点详情 0|GPU probe reported a warning/);
+  assert.match(unknown.textContent, /节点明细查询未成功/);
+  assert.match(empty.textContent, /节点详情 0/);
+});
+""")
+
     def test_shipped_dispatch_panel_renders_text_and_reuses_etag(self):
         directory = self.registry.parents[1]
         self.gpu_cluster.write_text(json.dumps({"version": "1", "hosts": {

@@ -1491,7 +1491,12 @@ window.CodexMonitorRender = (() => {
       if (host.free_pods == null) telemetry.append(el("div", "dispatch-meta", "节点可调度资源：未知或无权限"));
       const nodes = el("details", "gpu-node-list");
       nodes.open = nodeDetailsOpen;
-      nodes.append(el("summary", null, `节点详情 ${host.node_details?.length ?? 0} · 已分配 / 总卡数 · 空闲`));
+      const nodeCount = host.node_details?.length ?? 0;
+      const nodeCountKnown = host.nodes_known === true || nodeCount > 0;
+      nodes.append(el("summary", null, nodeCountKnown
+        ? `节点详情 ${nodeCount} · 已分配 / 总卡数 · 空闲`
+        : "节点详情未知 · 未获取节点明细"));
+      if (!nodeCountKnown) nodes.append(el("div", "dispatch-meta", "节点明细暂不可用，节点数量与可调度资源尚未确认。"));
       for (const node of host.node_details ?? []) {
         nodes.append(el("div", "gpu-node-line", `${node.name} · ${node.gpu_type} · ${node.state} · ${node.allocated ?? "未知"}/${node.total ?? "未知"} · 空闲 ${node.free ?? "未知"}`));
       }
@@ -1499,7 +1504,12 @@ window.CodexMonitorRender = (() => {
     }
     if (chips.childElementCount) telemetry.append(chips);
     if (host.error || host.warning) {
-      const alert = el("div", "dispatch-alert", host.error || host.warning);
+      const warning = host.warning === "GPU probe reported a warning"
+        ? (batch && host.nodes_known !== true
+          ? "节点明细查询未成功；节点数量和可调度整节点数暂未知。"
+          : "算力探测出现警告，具体原因未提供。")
+        : host.warning;
+      const alert = el("div", "dispatch-alert", host.error || warning);
       alert.dataset.tone = host.error ? "bad" : "warm";
       telemetry.append(alert);
     }
