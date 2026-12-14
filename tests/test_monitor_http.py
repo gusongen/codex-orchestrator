@@ -1512,6 +1512,27 @@ run(async () => {
 });
 """, {"finish": finish})
 
+    def test_background_dlc_refresh_does_not_spin_manual_button(self):
+        payload = {"enabled": True, "refreshing": True, "jobs": [], "regions": {}}
+        def finish():
+            payload["refreshing"] = False
+        with mock.patch.object(self.server.dlc_jobs, "snapshot", side_effect=lambda: payload):
+            self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  page.loadDlc();
+  await settle(); await settle();
+  const refresh = page.ids.get("dlc-refresh");
+  assert.equal(refresh.disabled, true);
+  assert.equal(refresh.getAttribute("aria-busy"), "true");
+  assert.equal(refresh.classList.contains("spinning"), false);
+  bridge({action:"finish"});
+  await page.tickInterval(5000);
+  assert.equal(refresh.disabled, false);
+  assert.equal(refresh.classList.contains("spinning"), false);
+});
+""", {"finish": finish})
+
     def test_dlc_panel_hidden_when_not_configured(self):
         with mock.patch.object(self.server.dlc_jobs, "snapshot", return_value={"enabled": False}):
             self.run_node_monitor(r"""

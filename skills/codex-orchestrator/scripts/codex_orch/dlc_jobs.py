@@ -80,7 +80,7 @@ class PersonalCLI:
             config["profile"],
         ]
 
-    def __call__(self, product, action, args=()):
+    def __call__(self, product, action, args=(), *, deadline=None):
         if (product, action) not in {
             ("sts", "GetCallerIdentity"),
             ("pai-dlc", "ListJobs"),
@@ -88,19 +88,23 @@ class PersonalCLI:
         }:
             raise ValueError("Monitor CLI is read-only")
         for attempt in range(3):
+            remaining = deadline - time.monotonic() if deadline is not None else 15
+            if remaining <= 0:
+                raise TimeoutError("个人 CLI 查询超时；保留上次数据")
             try:
                 result = subprocess.run(
                     [*self.command, product, action, *args, *self.auth],
                     capture_output=True,
                     text=True,
-                    timeout=15,
+                    timeout=min(15, remaining),
                 )
                 if result.returncode == 0:
                     return json.loads(result.stdout)
             except (subprocess.TimeoutExpired, OSError, ValueError):
                 pass
             if attempt < 2:
-                time.sleep(attempt + 1)
+                remaining = deadline - time.monotonic() if deadline is not None else attempt + 1
+                time.sleep(max(0, min(attempt + 1, remaining)))
         raise RuntimeError("个人 CLI 查询失败（认证、权限或网络）；未使用默认身份")
 
 
@@ -372,10 +376,12 @@ class JobInventory:
         return True
 
     def _refresh(self):
+        deadline = time.monotonic() + 30
+        query = (lambda product, action, args=(): self.query(product, action, args, deadline=deadline)) if isinstance(self.query, PersonalCLI) else self.query
         try:
             if not self.enabled:
                 return
-            identity = self.query("sts", "GetCallerIdentity")
+            identity = query("sts", "GetCallerIdentity")
             if (
                 str(identity.get("UserId")) != self.config["expected_user_id"]
                 or str(identity.get("AccountId")) != self.config["expected_account_id"]
@@ -387,7 +393,7 @@ class JobInventory:
             model_labels = load_model_labels()
             for region in self.config.get("regions", []):
                 try:
-                    jobs = list_region(region, self.query, self.config, quota_models, model_labels)
+                    jobs = list_region(region, query, self.config, quota_models, model_labels)
                     payload["jobs"] = [
                         j for j in payload["jobs"] if j["region"] != region
                     ] + jobs

@@ -11,13 +11,15 @@
   let payload = {jobs:[], regions:{}};
   let pending = false;
   let requesting = false;
+  let manualRefreshing = false;
   let loadFailed = false;
   const refreshButton = $('dlc-refresh');
   refreshButton.append(window.CodexMonitorRender.icon('refresh'));
   function refreshState() {
     const busy = requesting || Boolean(payload.refreshing && !loadFailed);
     refreshButton.disabled = busy;
-    refreshButton.classList.toggle('spinning', busy);
+    if (!busy) manualRefreshing = false;
+    refreshButton.classList.toggle('spinning', busy && (requesting || manualRefreshing));
     refreshButton.setAttribute('aria-busy', String(busy));
     refreshButton.setAttribute('aria-label', busy ? '正在刷新 DLC 任务' : '刷新 DLC 任务');
     refreshButton.title = busy ? '正在刷新 DLC 任务' : '刷新 DLC 任务';
@@ -115,6 +117,7 @@
     event?.stopPropagation();
     if (payload.enabled === false || requesting || payload.refreshing && !loadFailed) return;
     requesting = true;
+    manualRefreshing = true;
     refreshState();
     $('dlc-message').textContent = '正在刷新个人 DLC 任务…';
     try {

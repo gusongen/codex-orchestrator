@@ -55,6 +55,18 @@ class JobsTests(unittest.TestCase):
             self.assertEqual(run.call_args_list[0].args, run.call_args_list[1].args)
             self.assertIn("/example/aliyun/config.json", run.call_args.args[0])
 
+    def test_expired_refresh_deadline_starts_no_cli(self):
+        with mock.patch.object(m.time, "monotonic", return_value=11), mock.patch.object(m.subprocess, "run") as run:
+            with self.assertRaises(TimeoutError):
+                m.PersonalCLI(CONFIG)("pai-dlc", "ListJobs", deadline=10)
+            run.assert_not_called()
+
+    def test_cli_request_is_capped_by_remaining_refresh_budget(self):
+        good = mock.Mock(returncode=0, stdout='{"Jobs":[]}')
+        with mock.patch.object(m.time, "monotonic", return_value=8), mock.patch.object(m.subprocess, "run", return_value=good) as run:
+            m.PersonalCLI(CONFIG)("pai-dlc", "ListJobs", deadline=10)
+            self.assertEqual(run.call_args.kwargs["timeout"], 2)
+
     def test_real_bindings_override_zero_node_count(self):
         j = job()
         d = {
